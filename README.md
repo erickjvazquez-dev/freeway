@@ -122,7 +122,7 @@ git push, resource limits, metrics, and running across more than one machine.
 ```sh
 cargo test          # unit tests plus end-to-end tests against a real server
 ./.ccf/gate.sh      # format check, lints as errors, tests
-./.ccf/hooks/qa.sh  # deploys real containers; needs a running Docker engine
+./.ccf/hooks/qa.sh  # dashboard in a headless browser, then real containers (needs Docker)
 ```
 
 ## License

@@ -50,3 +50,5 @@ decision or action from the owner and are not for the loop to settle.
 - [x] Reverse proxy by hostname; custom domains; environments; variables with references.
 - [x] Volumes, private networking, rollback, postgres and redis templates.
 - [x] End-to-end tests against a real server (process runtime).
+- [x] QA hooks: dashboard in a headless browser; static, Node and redis deploys on real containers.
+- [x] A service deleted mid-deploy does not leave its app running (regression test).

@@ -9,6 +9,9 @@ export PATH="/c/Users/erick/.cargo/bin:$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")/../.."
 ROOT="$(pwd)"
 
+# The dashboard check needs no container engine, so it always runs first.
+./.ccf/hooks/dashboard.sh || exit 1
+
 if ! docker info >/dev/null 2>&1; then
   echo "QA: SKIPPED — no container engine is running"
   exit 0
