@@ -6,6 +6,7 @@ pub mod db;
 pub mod deploy;
 pub mod proxy;
 pub mod runtime;
+pub mod secrets;
 
 use crate::model::{Environment, Project, ServerInfo, Service};
 use db::Db;
@@ -30,6 +31,9 @@ pub struct Config {
     pub container_cli: String,
     pub health_timeout_secs: u64,
     pub max_upload_mb: usize,
+    /// Shut down when standard input closes. For supervisors and tests that
+    /// hold a pipe to the server and want a clean stop without signals.
+    pub stop_on_stdin_close: bool,
 }
 
 pub struct AppState {
@@ -136,11 +140,47 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Resolves when the server is asked to stop: Ctrl-C, a termination signal
+/// (Unix), or standard input closing when that option is on.
+async fn shutdown_requested(watch_stdin: bool) {
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+    if watch_stdin {
+        // A plain thread: it may stay blocked in a read forever, and must not hold up exit.
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 256];
+            let mut stdin = std::io::stdin();
+            while matches!(stdin.read(&mut buf), Ok(n) if n > 0) {}
+            let _ = closed_tx.send(());
+        });
+    } else {
+        std::mem::forget(closed_tx);
+    }
+    #[cfg(unix)]
+    let terminated = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminated = std::future::pending::<()>();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminated => {}
+        _ = closed_rx => {}
+    }
+}
+
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
     for sub in ["builds", "logs", "volumes"] {
         std::fs::create_dir_all(cfg.data_dir.join(sub))?;
     }
-    let db = Db::open(&cfg.data_dir.join("freeway.db"))?;
+    let cipher = secrets::Cipher::load_or_create(&cfg.data_dir.join("secret.key"))
+        .map_err(anyhow::Error::msg)?;
+    let db = Db::open(&cfg.data_dir.join("freeway.db"), cipher)?;
 
     let docker = match cfg.runtime.as_str() {
         "docker" => true,
@@ -223,7 +263,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     tokio::select! {
         r = async { axum::serve(api_listener, api).await } => r?,
         r = async { axum::serve(proxy_listener, proxy).await } => r?,
-        _ = tokio::signal::ctrl_c() => println!("shutting down"),
+        _ = shutdown_requested(st.cfg.stop_on_stdin_close) => println!("shutting down"),
     }
     st.runtime.stop_all_processes().await;
     Ok(())

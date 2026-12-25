@@ -42,6 +42,9 @@ struct ServerArgs {
     /// Largest accepted upload, in MiB.
     #[arg(long, env = "FREEWAY_MAX_UPLOAD_MB", default_value_t = 200)]
     max_upload_mb: usize,
+    /// Shut down cleanly when standard input closes (for supervisors that hold a pipe).
+    #[arg(long)]
+    stop_on_stdin_close: bool,
 }
 
 #[derive(Args, Default)]
@@ -203,6 +206,7 @@ fn main() {
                 container_cli: a.container_cli,
                 health_timeout_secs: a.health_timeout,
                 max_upload_mb: a.max_upload_mb,
+                stop_on_stdin_close: a.stop_on_stdin_close,
             }))
         }),
         Cmd::StaticServe { dir } => runtime().and_then(|rt| rt.block_on(staticserve::serve(dir))),

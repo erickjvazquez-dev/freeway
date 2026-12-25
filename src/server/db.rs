@@ -1,5 +1,6 @@
 //! SQLite storage. Every query is short, so one connection behind a mutex is enough.
 
+use super::secrets::Cipher;
 use crate::model::*;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::{
@@ -10,7 +11,7 @@ use std::{
 
 type R<T> = rusqlite::Result<T>;
 
-pub struct Db(Mutex<Connection>);
+pub struct Db(Mutex<Connection>, Cipher);
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -43,7 +44,8 @@ CREATE TABLE IF NOT EXISTS services(
 CREATE TABLE IF NOT EXISTS variables(
   service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
-  key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(service_id, environment_id, key));
+  key TEXT NOT NULL, value TEXT NOT NULL, enc INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(service_id, environment_id, key));
 CREATE TABLE IF NOT EXISTS deployments(
   id TEXT PRIMARY KEY,
   service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
@@ -119,11 +121,59 @@ fn domain_row(r: &Row) -> R<Domain> {
     })
 }
 
+/// What a sealed variable is bound to: it only opens for this exact row.
+fn var_context(service_id: &str, env_id: &str, key: &str) -> String {
+    format!("{service_id}/{env_id}/{key}")
+}
+
 impl Db {
-    pub fn open(path: &Path) -> R<Self> {
+    pub fn open(path: &Path, cipher: Cipher) -> R<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Db(Mutex::new(conn)))
+        // Databases made before variables were encrypted lack the marker column.
+        let has_marker = conn
+            .prepare("SELECT 1 FROM pragma_table_info('variables') WHERE name='enc'")?
+            .exists([])?;
+        if !has_marker {
+            conn.execute_batch("ALTER TABLE variables ADD COLUMN enc INTEGER NOT NULL DEFAULT 0")?;
+        }
+        let db = Db(Mutex::new(conn), cipher);
+        db.encrypt_plain_variables()?;
+        Ok(db)
+    }
+
+    /// Encrypt any variable still stored as plain text (from an older version).
+    fn encrypt_plain_variables(&self) -> R<()> {
+        let plain = self.list(
+            "SELECT service_id,environment_id,key,value FROM variables WHERE enc=0",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )?;
+        if plain.is_empty() {
+            return Ok(());
+        }
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        for (service_id, env_id, key, value) in &plain {
+            let sealed = self.1.seal(&var_context(service_id, env_id, key), value);
+            tx.execute(
+                "UPDATE variables SET value=?, enc=1 WHERE service_id=? AND environment_id=? AND key=?",
+                params![sealed, service_id, env_id, key],
+            )?;
+        }
+        tx.commit()?;
+        drop(c);
+        // The old text would otherwise stay readable in freed pages and the write-ahead log.
+        self.c().execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+        )
     }
 
     fn c(&self) -> MutexGuard<'_, Connection> {
@@ -315,7 +365,15 @@ impl Db {
             [service_id, env_id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )?;
-        Ok(rows.into_iter().collect())
+        rows.into_iter()
+            .map(|(key, sealed)| {
+                let value = self
+                    .1
+                    .open(&var_context(service_id, env_id, &key), &sealed)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+                Ok((key, value))
+            })
+            .collect()
     }
 
     pub fn update_variables(&self, service_id: &str, env_id: &str, u: &VariablesUpdate) -> R<()> {
@@ -329,9 +387,9 @@ impl Db {
         }
         for (key, value) in &u.set {
             tx.execute(
-                "INSERT INTO variables VALUES(?,?,?,?)
-                 ON CONFLICT(service_id,environment_id,key) DO UPDATE SET value=excluded.value",
-                params![service_id, env_id, key, value],
+                "INSERT INTO variables VALUES(?,?,?,?,1)
+                 ON CONFLICT(service_id,environment_id,key) DO UPDATE SET value=excluded.value, enc=1",
+                params![service_id, env_id, key, self.1.seal(&var_context(service_id, env_id, key), value)],
             )?;
         }
         tx.commit()
@@ -485,5 +543,194 @@ impl Db {
 
     pub fn delete_domain(&self, id: &str) -> R<usize> {
         self.c().execute("DELETE FROM domains WHERE id=?", [id])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cipher(byte: u8) -> Cipher {
+        Cipher::from_key(&[byte; 32]).unwrap()
+    }
+
+    fn set(pairs: &[(&str, &str)]) -> VariablesUpdate {
+        VariablesUpdate {
+            set: pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            unset: vec![],
+        }
+    }
+
+    /// A database with one project, its production environment and one service.
+    fn seeded(path: &Path, key: u8) -> (Db, String, String) {
+        let db = Db::open(path, cipher(key)).unwrap();
+        let project = db.create_project("p").unwrap();
+        let env = db.environment(&project.id, "production").unwrap().unwrap();
+        let svc = Service {
+            id: new_id(),
+            project_id: project.id,
+            name: "web".into(),
+            image: None,
+            repo: None,
+            branch: None,
+            start_command: None,
+            build_command: None,
+            port: None,
+            healthcheck_path: None,
+            volume_path: None,
+            created_at: now(),
+        };
+        db.insert_service(&svc).unwrap();
+        (db, svc.id, env.id)
+    }
+
+    /// Every byte SQLite has on disk for this database.
+    fn on_disk(path: &Path) -> Vec<u8> {
+        let mut all = Vec::new();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            all.extend(std::fs::read(name).unwrap_or_default());
+        }
+        all
+    }
+
+    fn contains(haystack: &[u8], needle: &str) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes())
+    }
+
+    #[test]
+    fn variables_are_not_readable_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let (db, svc, env) = seeded(&path, 1);
+        db.update_variables(
+            &svc,
+            &env,
+            &set(&[("API_KEY", "s3cr3t-value-42"), ("B", "two")]),
+        )
+        .unwrap();
+        db.update_variables(&svc, &env, &set(&[("API_KEY", "s3cr3t-value-43")]))
+            .unwrap();
+        let vars = db.variables(&svc, &env).unwrap();
+        assert_eq!(vars["API_KEY"], "s3cr3t-value-43");
+        assert_eq!(vars["B"], "two");
+        let disk = on_disk(&path);
+        assert!(
+            contains(&disk, "API_KEY"),
+            "names stay readable so they can be listed"
+        );
+        assert!(
+            !contains(&disk, "s3cr3t-value-4"),
+            "values must not be stored as plain text"
+        );
+    }
+
+    #[test]
+    fn unset_removes_and_values_are_per_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, svc, env) = seeded(&dir.path().join("t.db"), 1);
+        let project = db.service(&svc).unwrap().unwrap().project_id;
+        let staging = db.create_environment(&project, "staging").unwrap();
+        db.update_variables(&svc, &env, &set(&[("A", "prod"), ("GONE", "x")]))
+            .unwrap();
+        db.update_variables(&svc, &staging.id, &set(&[("A", "staging")]))
+            .unwrap();
+        db.update_variables(
+            &svc,
+            &env,
+            &VariablesUpdate {
+                set: Default::default(),
+                unset: vec!["GONE".into(), "NEVER".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            db.variables(&svc, &env)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [("A".to_string(), "prod".to_string())]
+        );
+        assert_eq!(db.variables(&svc, &staging.id).unwrap()["A"], "staging");
+    }
+
+    #[test]
+    fn a_different_key_file_cannot_read_the_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let (db, svc, env) = seeded(&path, 1);
+        db.update_variables(&svc, &env, &set(&[("A", "1")]))
+            .unwrap();
+        drop(db);
+        let other = Db::open(&path, cipher(2)).unwrap();
+        assert!(other.variables(&svc, &env).is_err());
+        let same = Db::open(&path, cipher(1)).unwrap();
+        assert_eq!(same.variables(&svc, &env).unwrap()["A"], "1");
+    }
+
+    #[test]
+    fn a_sealed_value_copied_to_another_row_does_not_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, svc, env) = seeded(&dir.path().join("t.db"), 1);
+        db.update_variables(
+            &svc,
+            &env,
+            &set(&[("ADMIN_PASSWORD", "hunter2"), ("PUBLIC_NOTE", "hello")]),
+        )
+        .unwrap();
+        // Someone who can write the database, but has no key, swaps two values.
+        db.c()
+            .execute(
+                "UPDATE variables SET value=(SELECT value FROM variables WHERE key='ADMIN_PASSWORD') WHERE key='PUBLIC_NOTE'",
+                [],
+            )
+            .unwrap();
+        assert!(db.variables(&svc, &env).is_err());
+    }
+
+    #[test]
+    fn plain_text_from_an_older_database_is_encrypted_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let (db, svc, env) = seeded(&path, 1);
+        drop(db);
+        // Rebuild the table the way the first version made it, holding plain text.
+        let raw = Connection::open(&path).unwrap();
+        raw.execute_batch(
+            "DROP TABLE variables;
+             CREATE TABLE variables(service_id TEXT NOT NULL, environment_id TEXT NOT NULL,
+               key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(service_id, environment_id, key));",
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO variables VALUES(?,?,'OLD','legacy-plain-value-7')",
+            params![svc, env],
+        )
+        .unwrap();
+        drop(raw);
+        assert!(contains(&on_disk(&path), "legacy-plain-value-7"));
+
+        let db = Db::open(&path, cipher(1)).unwrap();
+        assert_eq!(
+            db.variables(&svc, &env).unwrap()["OLD"],
+            "legacy-plain-value-7"
+        );
+        drop(db);
+        assert!(
+            !contains(&on_disk(&path), "legacy-plain-value-7"),
+            "no plain copy may be left behind"
+        );
+        // Opening again changes nothing.
+        let db = Db::open(&path, cipher(1)).unwrap();
+        assert_eq!(
+            db.variables(&svc, &env).unwrap()["OLD"],
+            "legacy-plain-value-7"
+        );
     }
 }

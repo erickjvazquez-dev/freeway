@@ -20,51 +20,90 @@ struct Server {
     http: reqwest::blocking::Client,
 }
 
+/// Start a server on the given data folder; returns it with its API and proxy addresses.
+fn spawn_server(data: &Path) -> (Child, String, String) {
+    let _ = std::fs::remove_file(data.join("server.json"));
+    let child = Command::new(BIN)
+        .args([
+            "server",
+            "--api-addr",
+            "127.0.0.1:0",
+            "--proxy-addr",
+            "127.0.0.1:0",
+        ])
+        .args([
+            "--runtime",
+            "process",
+            "--health-timeout",
+            "20",
+            "--stop-on-stdin-close",
+            "--data-dir",
+        ])
+        .arg(data)
+        // Closing this pipe is how the test asks the server to shut down cleanly.
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let info: Value = loop {
+        if let Ok(text) = std::fs::read_to_string(data.join("server.json")) {
+            if let Ok(v) = serde_json::from_str(&text) {
+                break v;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the server did not start"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    (
+        child,
+        format!("http://{}", info["api"].as_str().unwrap()),
+        format!("http://{}", info["proxy"].as_str().unwrap()),
+    )
+}
+
+/// Ask a server to shut down and wait for it. Falls back to killing it.
+fn stop_server(child: &mut Child) -> bool {
+    drop(child.stdin.take());
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(15) {
+        if let Ok(Some(_)) = child.try_wait() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
 impl Server {
     fn start() -> Server {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let child = Command::new(BIN)
-            .args([
-                "server",
-                "--api-addr",
-                "127.0.0.1:0",
-                "--proxy-addr",
-                "127.0.0.1:0",
-            ])
-            .args([
-                "--runtime",
-                "process",
-                "--health-timeout",
-                "20",
-                "--data-dir",
-            ])
-            .arg(&data)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let started = Instant::now();
-        let info: Value = loop {
-            if let Ok(text) = std::fs::read_to_string(data.join("server.json")) {
-                if let Ok(v) = serde_json::from_str(&text) {
-                    break v;
-                }
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(30),
-                "the server did not start"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let (child, api, proxy) = spawn_server(&data);
         Server {
             child,
-            api: format!("http://{}", info["api"].as_str().unwrap()),
-            proxy: format!("http://{}", info["proxy"].as_str().unwrap()),
+            api,
+            proxy,
             token: std::fs::read_to_string(data.join("admin-token")).unwrap(),
             http: reqwest::blocking::Client::new(),
             dir,
         }
+    }
+
+    /// Shut the server down cleanly and start it again on the same data.
+    fn restart(&mut self) {
+        assert!(
+            stop_server(&mut self.child),
+            "the server did not shut down when asked"
+        );
+        let (child, api, proxy) = spawn_server(&self.data());
+        (self.child, self.api, self.proxy) = (child, api, proxy);
     }
 
     fn data(&self) -> PathBuf {
@@ -145,18 +184,8 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // Deleting the projects stops the apps; killing the server alone would leave them running.
-        if let (200, Value::Array(projects)) = self.api("GET", "/projects", None) {
-            for p in projects {
-                self.api(
-                    "DELETE",
-                    &format!("/projects/{}", p["id"].as_str().unwrap()),
-                    None,
-                );
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // A clean shutdown stops the apps; killing the server would leave them running.
+        stop_server(&mut self.child);
     }
 }
 
@@ -228,6 +257,15 @@ fn deploy_update_configure_and_stop() {
         .cli(&app, &["variables", "set", "BAD-KEY=1"])
         .status
         .success());
+    // The value is stored encrypted: no file in the data folder holds it as text.
+    for file in ["freeway.db", "freeway.db-wal"] {
+        let bytes = std::fs::read(s.data().join(file)).unwrap_or_default();
+        assert!(
+            !bytes.windows(11).any(|w| w == b"hello world"),
+            "{file} holds a variable in plain text"
+        );
+    }
+    assert!(s.data().join("secret.key").exists());
 
     // A custom domain reaches the same app.
     s.ok(&app, &["domain", "www.example.test"]);
@@ -483,4 +521,51 @@ fn deleting_a_service_stops_a_deployment_in_progress() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn a_restarted_server_brings_its_apps_back() {
+    let mut s = Server::start();
+    s.login();
+    let app = s.app("web", &[("index.html", "survives restarts")]);
+    s.ok(&app, &["init", "again"]);
+    s.ok(&app, &["up"]);
+    s.ok(&app, &["variables", "set", "KEPT=yes"]);
+    let link: Value =
+        serde_json::from_str(&std::fs::read_to_string(app.join(".freeway.json")).unwrap()).unwrap();
+    let service = link["service"].as_str().unwrap().to_string();
+    let port_of = |s: &Server| {
+        s.api("GET", &format!("/services/{service}"), None).1["active"]["host_port"]
+            .as_u64()
+            .unwrap() as u16
+    };
+    let old_port = port_of(&s);
+
+    s.restart();
+    // Shutting down stopped the app: nothing listens on its old port any more...
+    let started = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", old_port)).is_ok() && port_of(&s) != old_port {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the app outlived the server"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // ...and the new server started it again and routes to it. The address and
+    // token changed with the restart, so log in again.
+    s.login();
+    let started = Instant::now();
+    while s.site("web.again.localhost", "/") != (200, "survives restarts".into()) {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the app did not come back"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(s.ok(&app, &["status"]).contains("active"));
+    assert!(
+        s.ok(&app, &["variables"]).contains("KEPT=yes"),
+        "variables must survive, readable with the same key file"
+    );
+    assert!(s.ok(&app, &["logs"]).contains("Restarting with the server"));
 }

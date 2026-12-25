@@ -108,12 +108,14 @@ because it is plain HTTP and its token gives full control.
 - Under the `docker` runtime apps are isolated as far as containers isolate.
   Under the `process` runtime they run as the server's own user.
 - App ports are bound to loopback; the proxy is the only way in.
-- **Variables are stored unencrypted** in the SQLite file. Protect the data folder.
+- Variables are encrypted in the database. The key is the file `secret.key` in the data
+  folder: back it up with the database, and keep it private. Without it the variables
+  cannot be read. Someone who can read the whole data folder can read the variables.
 
 ## What is missing
 
 Tracked in [GOAL.md](GOAL.md). The larger gaps: TLS and automatic certificates,
-WebSocket proxying, encrypted variables, more than one access level, deploy on
+WebSocket proxying, more than one access level, deploy on
 git push, resource limits, metrics, and running across more than one machine.
 
 ## Development

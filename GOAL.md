@@ -9,12 +9,12 @@ decision or action from the owner and are not for the loop to settle.
 
 ## TOP PRIORITY
 
-- [ ] SEC-1 Encrypt variables at rest (key file in the data folder, outside the database).
+
 - [ ] SEC-2 Token management: create, list and revoke tokens from the CLI and API; show the admin token only once.
 - [ ] SEC-3 Rate-limit failed logins on the API.
 - [ ] P1 Proxy WebSocket and other upgraded connections.
 - [ ] P1 Docker end-to-end test in the gate when an engine is available (today: `.ccf/hooks/qa.sh` only).
-- [ ] P1 Process runtime: children must not outlive a killed server (Windows job object, Unix parent-death signal); then test server restart recovery.
+- [ ] P1 Process runtime: children must not outlive a server that is killed outright (Windows job object, Unix parent-death signal). A clean stop already stops them.
 
 ## Next
 
@@ -52,3 +52,5 @@ decision or action from the owner and are not for the loop to settle.
 - [x] End-to-end tests against a real server (process runtime).
 - [x] QA hooks: dashboard in a headless browser; static, Node and redis deploys on real containers.
 - [x] A service deleted mid-deploy does not leave its app running (regression test).
+- [x] SEC-1 Variables are encrypted at rest (XChaCha20-Poly1305, key file beside the database, bound to their row).
+- [x] Clean shutdown on Ctrl-C, SIGTERM or stdin close; a restarted server brings its apps back (tested).
