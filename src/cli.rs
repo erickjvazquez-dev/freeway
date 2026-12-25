@@ -255,7 +255,10 @@ fn follow(client: &Client, dep_id: &str, until_live: bool) -> Result<String> {
             return Ok(chunk.status);
         }
         if chunk.data.is_empty() {
-            std::thread::sleep(Duration::from_millis(500));
+            // Short while a deployment is moving, so the command returns
+            // promptly; relaxed when tailing a live app's log.
+            let moving = !matches!(chunk.status.as_str(), "active");
+            std::thread::sleep(Duration::from_millis(if moving { 60 } else { 500 }));
         }
     }
 }

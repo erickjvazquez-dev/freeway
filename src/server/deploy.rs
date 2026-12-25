@@ -232,6 +232,7 @@ async fn wait_healthy(
 ) -> Result<(), String> {
     let started = Instant::now();
     let limit = Duration::from_secs(st.cfg.health_timeout_secs);
+    let mut pause = Duration::from_millis(10);
     loop {
         if !st.runtime.is_running(dep_id).await {
             return Err("the app exited while starting; see its logs".into());
@@ -262,7 +263,10 @@ async fn wait_healthy(
                 ),
             });
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Most apps answer within a few milliseconds of starting, so check
+        // often at first and ease off for slow starters.
+        tokio::time::sleep(pause).await;
+        pause = (pause * 3 / 2).min(Duration::from_millis(250));
     }
 }
 
@@ -419,6 +423,15 @@ async fn pipeline(
         .db
         .active_for_service(&svc.id, Some(&env.id))
         .map_err(es)?;
+    // Written before the status changes, so a client that sees "active" and
+    // then reads the rest of the log always gets this line.
+    logline(
+        &log,
+        &format!(
+            "==> Live at {}",
+            st.public_url(&st.default_host(&svc, &proj, &env))
+        ),
+    );
     st.db.set_status(&dep.id, "active", None).map_err(es)?;
     for old in &previous {
         st.db.set_status(&old.id, "removed", None).map_err(es)?;
@@ -427,13 +440,6 @@ async fn pipeline(
     for old in &previous {
         st.runtime.stop(&old.id).await;
     }
-    logline(
-        &log,
-        &format!(
-            "==> Live at {}",
-            st.public_url(&st.default_host(&svc, &proj, &env))
-        ),
-    );
     prune_builds(st, &svc.id);
     Ok(())
 }

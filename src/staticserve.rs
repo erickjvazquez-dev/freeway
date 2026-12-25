@@ -1,6 +1,7 @@
 //! A small static file server. The process runtime uses it to serve static
 //! sites, so a folder with an `index.html` deploys with nothing else installed.
 
+use axum::body::Bytes;
 use axum::{
     body::Body,
     extract::State,
@@ -8,7 +9,12 @@ use axum::{
     response::{IntoResponse, Response},
     Router,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 fn percent_decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
@@ -75,24 +81,113 @@ pub fn resolve(root: &std::path::Path, raw_path: &str) -> Option<PathBuf> {
     (real.starts_with(root) && real.is_file()).then_some(real)
 }
 
-async fn handle(State(root): State<Arc<PathBuf>>, req: Request<Body>) -> Response {
+/// Files are kept in memory for a moment so a busy site is not read from
+/// disk on every request. A change on disk shows up within `FRESH_FOR`.
+const FRESH_FOR: Duration = Duration::from_secs(1);
+/// Larger files are always read from disk.
+const MAX_CACHED_FILE: usize = 1024 * 1024;
+/// When the cache holds this much, it is emptied and starts again.
+const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 4096;
+
+#[derive(Clone)]
+struct Cached {
+    body: Bytes,
+    content_type: &'static str,
+    read_at: Instant,
+}
+
+#[derive(Default)]
+pub struct Cache {
+    files: HashMap<String, Cached>,
+    bytes: usize,
+}
+
+impl Cache {
+    fn get(&self, path: &str, now: Instant) -> Option<Cached> {
+        self.files
+            .get(path)
+            .filter(|c| now.duration_since(c.read_at) < FRESH_FOR)
+            .cloned()
+    }
+
+    fn put(&mut self, path: &str, entry: Cached) {
+        if entry.body.len() > MAX_CACHED_FILE {
+            return;
+        }
+        if let Some(old) = self.files.remove(path) {
+            self.bytes -= old.body.len();
+        }
+        // Many spellings of one path, or many files, could otherwise grow without limit.
+        if self.bytes + entry.body.len() > MAX_CACHE_BYTES || self.files.len() >= MAX_CACHE_ENTRIES
+        {
+            self.files.clear();
+            self.bytes = 0;
+        }
+        self.bytes += entry.body.len();
+        self.files.insert(path.to_string(), entry);
+    }
+}
+
+pub struct Site {
+    root: PathBuf,
+    cache: Mutex<Cache>,
+}
+
+impl Site {
+    pub fn new(root: PathBuf) -> Self {
+        Site {
+            root,
+            cache: Mutex::default(),
+        }
+    }
+
+    /// The body and content type for a request path, or `None` for "not found".
+    async fn load(self: &Arc<Self>, path: &str) -> Option<(Bytes, &'static str)> {
+        let hit = self.cache.lock().unwrap().get(path, Instant::now());
+        if let Some(c) = hit {
+            return Some((c.body, c.content_type));
+        }
+        let (site, owned) = (self.clone(), path.to_string());
+        // Path checks and the read are blocking file-system calls.
+        let (body, content_type) = tokio::task::spawn_blocking(move || {
+            let file = resolve(&site.root, &owned)?;
+            let body = Bytes::from(std::fs::read(&file).ok()?);
+            Some((body, content_type(&file)))
+        })
+        .await
+        .ok()??;
+        let entry = Cached {
+            body: body.clone(),
+            content_type,
+            read_at: Instant::now(),
+        };
+        self.cache.lock().unwrap().put(path, entry);
+        Some((body, content_type))
+    }
+}
+
+async fn handle(State(site): State<Arc<Site>>, req: Request<Body>) -> Response {
     if req.method() != Method::GET && req.method() != Method::HEAD {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    let Some(file) = resolve(&root, req.uri().path()) else {
-        return (StatusCode::NOT_FOUND, "Not found").into_response();
-    };
-    match tokio::fs::read(&file).await {
-        Ok(bytes) => (
+    match site.load(req.uri().path()).await {
+        Some((body, content_type)) => (
             [
-                (header::CONTENT_TYPE, content_type(&file)),
+                (header::CONTENT_TYPE, content_type),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             ],
-            bytes,
+            body,
         )
             .into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "Not found").into_response(),
+        None => (StatusCode::NOT_FOUND, "Not found").into_response(),
     }
+}
+
+pub fn router(root: PathBuf) -> Router {
+    Router::new()
+        .fallback(handle)
+        .with_state(Arc::new(Site::new(root)))
 }
 
 pub async fn serve(dir: PathBuf) -> anyhow::Result<()> {
@@ -104,8 +199,7 @@ pub async fn serve(dir: PathBuf) -> anyhow::Result<()> {
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     println!("serving {} on {}", root.display(), listener.local_addr()?);
-    let app = Router::new().fallback(handle).with_state(Arc::new(root));
-    axum::serve(listener, app).await?;
+    axum::serve(listener, router(root)).await?;
     Ok(())
 }
 
@@ -145,6 +239,179 @@ mod tests {
             "/%zz",
         ] {
             assert!(resolve(&root, bad).is_none(), "{bad} should not resolve");
+        }
+    }
+
+    fn entry(len: usize, read_at: Instant) -> Cached {
+        Cached {
+            body: Bytes::from(vec![0u8; len]),
+            content_type: "text/plain",
+            read_at,
+        }
+    }
+
+    #[test]
+    fn cache_serves_fresh_entries_only() {
+        let mut cache = Cache::default();
+        let t0 = Instant::now();
+        cache.put("/a", entry(10, t0));
+        assert!(cache.get("/a", t0).is_some());
+        assert!(cache
+            .get("/a", t0 + FRESH_FOR - Duration::from_millis(1))
+            .is_some());
+        assert!(
+            cache.get("/a", t0 + FRESH_FOR).is_none(),
+            "a stale entry must be read again"
+        );
+        assert!(cache.get("/b", t0).is_none());
+    }
+
+    #[test]
+    fn cache_stays_within_its_limits() {
+        let t0 = Instant::now();
+        let mut cache = Cache::default();
+        cache.put("/big", entry(MAX_CACHED_FILE + 1, t0));
+        assert!(
+            cache.get("/big", t0).is_none(),
+            "large files are not cached"
+        );
+        assert_eq!(cache.bytes, 0);
+
+        // Replacing an entry does not count its bytes twice.
+        cache.put("/a", entry(100, t0));
+        cache.put("/a", entry(40, t0));
+        assert_eq!((cache.bytes, cache.files.len()), (40, 1));
+
+        // Too many entries: the cache starts over instead of growing.
+        for i in 0..MAX_CACHE_ENTRIES + 10 {
+            cache.put(&format!("/f{i}"), entry(1, t0));
+        }
+        assert!(cache.files.len() <= MAX_CACHE_ENTRIES);
+        assert_eq!(
+            cache.bytes,
+            cache.files.values().map(|c| c.body.len()).sum::<usize>()
+        );
+
+        // Too many bytes: same.
+        let mut cache = Cache::default();
+        for i in 0..(MAX_CACHE_BYTES / MAX_CACHED_FILE) + 2 {
+            cache.put(&format!("/f{i}"), entry(MAX_CACHED_FILE, t0));
+        }
+        assert!(cache.bytes <= MAX_CACHE_BYTES);
+        assert_eq!(
+            cache.bytes,
+            cache.files.values().map(|c| c.body.len()).sum::<usize>()
+        );
+    }
+
+    /// Send one request to the site's router without opening a socket.
+    async fn fetch(app: &Router, method: &str, path: &str) -> (StatusCode, String, String) {
+        use tower::ServiceExt;
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let kind = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, kind, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn serves_over_http_and_picks_up_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("index.html"), "one").unwrap();
+        std::fs::write(root.join("app.JS"), "js").unwrap();
+        std::fs::write(root.join("data.bin"), "bin").unwrap();
+        let app = router(root.clone());
+
+        assert_eq!(
+            fetch(&app, "GET", "/").await,
+            (
+                StatusCode::OK,
+                "text/html; charset=utf-8".into(),
+                "one".into()
+            )
+        );
+        assert_eq!(
+            fetch(&app, "GET", "/app.JS").await.1,
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            fetch(&app, "GET", "/data.bin").await.1,
+            "application/octet-stream"
+        );
+        assert_eq!(fetch(&app, "HEAD", "/").await.0, StatusCode::OK);
+        assert_eq!(
+            fetch(&app, "POST", "/").await.0,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            fetch(&app, "GET", "/missing").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            fetch(&app, "GET", "/../index.html").await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        // A second request is answered from memory; after the freshness
+        // window a change on disk is served.
+        std::fs::write(root.join("index.html"), "two").unwrap();
+        assert_eq!(fetch(&app, "GET", "/").await.2, "one");
+        tokio::time::sleep(FRESH_FOR + Duration::from_millis(50)).await;
+        assert_eq!(fetch(&app, "GET", "/").await.2, "two");
+        // A file deleted after being cached stops being served once stale.
+        std::fs::remove_file(root.join("index.html")).unwrap();
+        tokio::time::sleep(FRESH_FOR + Duration::from_millis(50)).await;
+        assert_eq!(fetch(&app, "GET", "/").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn content_types() {
+        for (name, want) in [
+            ("a.html", "text/html; charset=utf-8"),
+            ("a.htm", "text/html; charset=utf-8"),
+            ("a.css", "text/css; charset=utf-8"),
+            ("a.mjs", "text/javascript; charset=utf-8"),
+            ("a.json", "application/json"),
+            ("a.map", "application/json"),
+            ("a.svg", "image/svg+xml"),
+            ("a.png", "image/png"),
+            ("a.jpg", "image/jpeg"),
+            ("a.jpeg", "image/jpeg"),
+            ("a.gif", "image/gif"),
+            ("a.webp", "image/webp"),
+            ("a.ico", "image/x-icon"),
+            ("a.txt", "text/plain; charset=utf-8"),
+            ("a.xml", "application/xml"),
+            ("a.wasm", "application/wasm"),
+            ("a.woff", "font/woff"),
+            ("a.woff2", "font/woff2"),
+            ("a.pdf", "application/pdf"),
+            ("a.PNG", "image/png"),
+            ("noext", "application/octet-stream"),
+            ("a.zzz", "application/octet-stream"),
+        ] {
+            assert_eq!(content_type(std::path::Path::new(name)), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn percent_decoding() {
+        assert_eq!(percent_decode("/a%20b").as_deref(), Some("/a b"));
+        assert_eq!(percent_decode("plain").as_deref(), Some("plain"));
+        for bad in ["%", "%2", "%zz", "%ff"] {
+            assert!(percent_decode(bad).is_none(), "{bad}");
         }
     }
 }
