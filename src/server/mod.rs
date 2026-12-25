@@ -4,6 +4,7 @@
 pub mod api;
 pub mod db;
 pub mod deploy;
+pub mod listen;
 pub mod proxy;
 pub mod runtime;
 pub mod secrets;
@@ -14,7 +15,6 @@ use runtime::Runtime;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
 };
@@ -33,10 +33,17 @@ pub struct Config {
     pub max_upload_mb: usize,
     /// The most program output stored per deployment.
     pub max_log_bytes: u64,
+    /// Seconds a client has to send a complete request head.
+    pub header_timeout_secs: u64,
+    /// Open connections allowed per listener.
+    pub max_connections: usize,
     /// Shut down when standard input closes. For supervisors and tests that
     /// hold a pipe to the server and want a clean stop without signals.
     pub stop_on_stdin_close: bool,
 }
+
+/// How long an app may send nothing in the middle of a response.
+pub const UPSTREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub struct AppState {
     pub cfg: Config,
@@ -58,6 +65,23 @@ pub fn hash_token(token: &str) -> String {
 }
 
 impl AppState {
+    pub fn new(cfg: Config, db: Db, runtime: Runtime, proxy_port: u16) -> reqwest::Result<Self> {
+        Ok(AppState {
+            runtime,
+            db,
+            proxy_port,
+            routes: RwLock::default(),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(5))
+                // An app that goes silent mid-response does not hold a connection for ever.
+                .read_timeout(UPSTREAM_IDLE)
+                .build()?,
+            locks: Mutex::default(),
+            cfg,
+        })
+    }
+
     pub fn log_path(&self, dep_id: &str) -> PathBuf {
         self.cfg.data_dir.join("logs").join(format!("{dep_id}.log"))
     }
@@ -194,23 +218,13 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let (api_addr, proxy_addr) = (api_listener.local_addr()?, proxy_listener.local_addr()?);
 
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let st = Arc::new(AppState {
-        runtime: Runtime::new(
-            docker,
-            cfg.container_cli.clone(),
-            exit_tx,
-            cfg.max_log_bytes,
-        ),
-        db,
-        proxy_port: proxy_addr.port(),
-        routes: RwLock::default(),
-        http: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .build()?,
-        locks: Mutex::default(),
-        cfg,
-    });
+    let runtime = Runtime::new(
+        docker,
+        cfg.container_cli.clone(),
+        exit_tx,
+        cfg.max_log_bytes,
+    );
+    let st = Arc::new(AppState::new(cfg, db, runtime, proxy_addr.port())?);
 
     if st.db.token_count()? == 0 {
         let token = new_token();
@@ -256,13 +270,145 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         st.public_url(&format!("<service>.<project>.{}", st.cfg.base_domain))
     );
 
-    let api = api::router(st.clone());
-    let proxy = proxy::router(st.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    let limits = listen::Limits {
+        header_read: std::time::Duration::from_secs(st.cfg.header_timeout_secs.max(1)),
+        max_connections: st.cfg.max_connections.max(1),
+    };
     tokio::select! {
-        r = async { axum::serve(api_listener, api).await } => r?,
-        r = async { axum::serve(proxy_listener, proxy).await } => r?,
+        r = listen::serve(api_listener, api::router(st.clone()), limits) => r?,
+        r = listen::serve(proxy_listener, proxy::router(st.clone()), limits) => r?,
         _ = shutdown_requested(st.cfg.stop_on_stdin_close) => println!("shutting down"),
     }
     st.runtime.stop_all_processes().await;
     Ok(())
+}
+
+/// Shared by the unit tests of this module's children.
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+
+    /// A server state on a fresh data folder (process runtime, nothing listening).
+    pub fn state(dir: &std::path::Path) -> Arc<AppState> {
+        for sub in ["builds", "logs", "volumes"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let cfg = Config {
+            data_dir: dir.to_path_buf(),
+            api_addr: "127.0.0.1:0".into(),
+            proxy_addr: "127.0.0.1:0".into(),
+            base_domain: "localhost".into(),
+            runtime: "process".into(),
+            container_cli: "docker".into(),
+            health_timeout_secs: 5,
+            max_upload_mb: 1,
+            max_log_bytes: 1024 * 1024,
+            header_timeout_secs: 5,
+            max_connections: 64,
+            stop_on_stdin_close: false,
+        };
+        let db = Db::open(
+            &dir.join("freeway.db"),
+            secrets::Cipher::from_key(&[7; 32]).unwrap(),
+        )
+        .unwrap();
+        let (exits, _) = tokio::sync::mpsc::unbounded_channel();
+        let runtime = Runtime::new(false, "docker".into(), exits, cfg.max_log_bytes);
+        Arc::new(AppState::new(cfg, db, runtime, 8080).unwrap())
+    }
+
+    #[test]
+    fn hostnames_and_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let proj = st.db.create_project("shop").unwrap();
+        let prod = st.db.environment(&proj.id, "production").unwrap().unwrap();
+        let staging = st.db.create_environment(&proj.id, "staging").unwrap();
+        let svc = crate::model::Service {
+            id: db::new_id(),
+            project_id: proj.id.clone(),
+            name: "web".into(),
+            image: None,
+            repo: None,
+            branch: None,
+            start_command: None,
+            build_command: None,
+            port: None,
+            healthcheck_path: None,
+            volume_path: None,
+            created_at: db::now(),
+        };
+        st.db.insert_service(&svc).unwrap();
+        assert_eq!(st.default_host(&svc, &proj, &prod), "web.shop.localhost");
+        assert_eq!(
+            st.default_host(&svc, &proj, &staging),
+            "web.staging.shop.localhost"
+        );
+        assert_eq!(
+            st.public_url("web.shop.localhost"),
+            "http://web.shop.localhost:8080"
+        );
+
+        // Only active deployments with a port are routed, under the default
+        // host and every custom domain.
+        st.rebuild_routes();
+        assert!(st.routes.read().unwrap().is_empty());
+        let dep = st
+            .db
+            .create_deployment(&svc.id, &prod.id, "upload", None)
+            .unwrap();
+        st.db.set_port(&dep.id, 4321).unwrap();
+        st.rebuild_routes();
+        assert!(
+            st.routes.read().unwrap().is_empty(),
+            "a deployment that is not active must not be routed"
+        );
+        st.db.set_status(&dep.id, "active", None).unwrap();
+        st.db
+            .add_domain(&svc.id, &prod.id, "www.example.com")
+            .unwrap();
+        st.rebuild_routes();
+        let routes = st.routes.read().unwrap().clone();
+        assert_eq!(routes.get("web.shop.localhost"), Some(&4321));
+        assert_eq!(routes.get("www.example.com"), Some(&4321));
+        assert_eq!(routes.len(), 2);
+
+        // The same lock is handed out for the same service and environment.
+        assert!(Arc::ptr_eq(
+            &st.deploy_lock("s", "e"),
+            &st.deploy_lock("s", "e")
+        ));
+        assert!(!Arc::ptr_eq(
+            &st.deploy_lock("s", "e"),
+            &st.deploy_lock("s", "f")
+        ));
+        assert_eq!(hash_token("a").len(), 64);
+        assert_ne!(hash_token("a"), hash_token("b"));
+        assert!(new_token().starts_with("freeway_") && new_token() != new_token());
+    }
+
+    #[test]
+    fn port_80_urls_have_no_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let mut on_80 = AppState::new(
+            st.cfg.clone(),
+            Db::open(
+                &dir.path().join("b.db"),
+                secrets::Cipher::from_key(&[7; 32]).unwrap(),
+            )
+            .unwrap(),
+            Runtime::new(
+                false,
+                "docker".into(),
+                tokio::sync::mpsc::unbounded_channel().0,
+                1,
+            ),
+            80,
+        )
+        .unwrap();
+        assert_eq!(on_80.public_url("a.b"), "http://a.b");
+        on_80.proxy_port = 81;
+        assert_eq!(on_80.public_url("a.b"), "http://a.b:81");
+    }
 }

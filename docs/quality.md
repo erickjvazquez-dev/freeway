@@ -15,7 +15,9 @@ figure does not include.
 | 2026-12-25 | 1f865c2 | 80.65% (2,900 of 3,596) | 696 | first measurement |
 | 2026-12-25 | this commit | 83.69% (3,309 of 3,954) | 645 | tests for the static server, storage limits, file helpers, key handling |
 
-The floor the gate and CI enforce is in `.ccf/coverage-floor` (83). It only moves up.
+| 2026-12-25 | SEC-4/5 commit | 85.89% (3,957 of 4,607) | 650 | tests for the listener limits, the proxy against a live app, log capping, routing |
+
+The floor the gate and CI enforce is in `.ccf/coverage-floor` (85). It only moves up.
 
 Lowest files at the first measurement: `server/runtime.rs` 44%, `staticserve.rs` 48%,
 `cli.rs` 68%, `server/deploy.rs` 73%.
@@ -52,6 +54,25 @@ What changed (2026-12-25):
 After this change the proxy is the limit (about 36k requests/s through it against
 about 86k straight to the app), so it is the next thing to measure and improve.
 
+### 2026-12-25, after the listener limits (SEC-5)
+
+Same method, new build against the previous one, alternated twice.
+
+| Measure | Previous | New |
+|---|---|---|
+| Proxy, 64 connections, requests/s | 26,497 / 31,146 | 16,825 / 27,585 |
+| Proxy, 64 connections, median latency | 1.96 / 1.88 ms | 2.20 / 1.88 ms |
+| Proxy, 1 connection, requests/s | 5,173 / 4,277 | 5,302 / 5,689 |
+| API list projects, requests/s | 17,687 / 19,177 | 18,734 / 19,227 |
+| Redeploy (median of 6) | 765 / 798 ms | 781 / 865 ms |
+| Release binary size | 9,347,072 bytes | 10,212,352 bytes |
+
+Reading: median latency and single-connection speed are unchanged. The
+64-connection throughput figures overlap but the new build's first run was low;
+with this much spread between runs the benchmark cannot show a difference
+smaller than about 30%. The binary grew 9% (the new connection handling).
+Making the benchmark steadier is tracked as PERF-0 in GOAL.md.
+
 ## Dependency audit
 
 `cargo audit` against the RustSec advisory database.
@@ -82,12 +103,18 @@ Fixed the same day, each with a test:
 | Symbolic links in a cloned repository were followed on the host | links are removed after cloning |
 | An image reference could contain `..` | refused |
 
-Fixed since: deployment logs are capped (SEC-4).
+Fixed since, both medium findings:
 
-Still open, tracked in GOAL.md as SEC-5 to SEC-7: ~~deployment logs grow without~~
-limit (medium); no timeouts or connection limits on the listeners (medium);
-uploads are held in memory and deployments queue without limit; client-supplied
-`X-Forwarded-For` is passed on.
+- Deployment logs are capped at 16 MiB each (SEC-4).
+- Both listeners drop a client that does not send its request head within 15
+  seconds and refuse connections past a ceiling of 4,096; the proxy streams
+  request bodies instead of holding up to 8 MiB each in memory; a silent app
+  is cut off after 5 minutes (SEC-5).
+
+Still open, tracked in GOAL.md as SEC-6 and SEC-7 (both low): uploads are held
+in memory and deployments queue without limit; client-supplied
+`X-Forwarded-For` is passed on. Also not covered: a connection that completes
+one request and then sits idle is not timed out, only counted against the ceiling.
 
 One finding was not a defect: the base domain is already lower-cased when the
 server starts.

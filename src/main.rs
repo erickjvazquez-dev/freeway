@@ -45,6 +45,12 @@ struct ServerArgs {
     /// Most output stored per deployment, in MiB. Output beyond it is dropped.
     #[arg(long, env = "FREEWAY_MAX_LOG_MB", default_value_t = 16)]
     max_log_mb: u64,
+    /// Seconds a client has to send a complete request head.
+    #[arg(long, env = "FREEWAY_HEADER_TIMEOUT", default_value_t = 15)]
+    header_timeout: u64,
+    /// Open connections allowed on each of the two ports.
+    #[arg(long, env = "FREEWAY_MAX_CONNECTIONS", default_value_t = 4096)]
+    max_connections: usize,
     /// Shut down cleanly when standard input closes (for supervisors that hold a pipe).
     #[arg(long)]
     stop_on_stdin_close: bool,
@@ -210,6 +216,8 @@ fn main() {
                 health_timeout_secs: a.health_timeout,
                 max_upload_mb: a.max_upload_mb,
                 max_log_bytes: a.max_log_mb.max(1) * 1024 * 1024,
+                header_timeout_secs: a.header_timeout,
+                max_connections: a.max_connections,
                 stop_on_stdin_close: a.stop_on_stdin_close,
             }))
         }),

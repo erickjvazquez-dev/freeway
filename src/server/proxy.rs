@@ -24,9 +24,6 @@ const HOP_BY_HOP: [&str; 9] = [
     "upgrade",
 ];
 
-/// Request bodies up to this size are sent with a known length; larger ones are streamed.
-const BUFFER_LIMIT: u64 = 8 * 1024 * 1024;
-
 fn is_hop(name: &HeaderName) -> bool {
     HOP_BY_HOP.contains(&name.as_str())
 }
@@ -106,30 +103,24 @@ async fn handle(
         }
     }
 
-    let length = parts
-        .headers
-        .get(header::CONTENT_LENGTH)
+    let length = parts.headers.get(header::CONTENT_LENGTH).cloned();
+    let has_body = match length
+        .as_ref()
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-    let chunked = parts.headers.contains_key(header::TRANSFER_ENCODING);
-    let mut out = st.http.request(parts.method, url).headers(headers);
-    out = match length {
-        Some(0) => out,
-        None if !chunked => out,
-        Some(n) if n <= BUFFER_LIMIT => {
-            match axum::body::to_bytes(body, BUFFER_LIMIT as usize).await {
-                Ok(bytes) => out.body(bytes),
-                Err(_) => {
-                    return page(
-                        StatusCode::BAD_REQUEST,
-                        "Bad request",
-                        "The request body could not be read.",
-                    )
-                }
-            }
-        }
-        _ => out.body(reqwest::Body::wrap_stream(body.into_data_stream())),
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        Some(n) => n > 0,
+        None => parts.headers.contains_key(header::TRANSFER_ENCODING),
     };
+    let mut out = st.http.request(parts.method, url).headers(headers);
+    if has_body {
+        // The body is passed along as it arrives, never held in memory. A
+        // known length is kept, so the app sees the same framing the client sent.
+        if let Some(length) = length {
+            out = out.header(header::CONTENT_LENGTH, length);
+        }
+        out = out.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+    }
 
     match out.send().await {
         Ok(upstream) => {
@@ -157,7 +148,220 @@ pub fn router(st: Arc<AppState>) -> Router {
 
 #[cfg(test)]
 mod tests {
-    use super::host_only;
+    use super::*;
+    use axum::{body::Bytes, http::Request, routing::any, Json};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    /// An app that reports what it received.
+    async fn upstream() -> u16 {
+        async fn echo(req: Request<Body>) -> Response {
+            let (parts, body) = req.into_parts();
+            let headers: serde_json::Map<String, Value> = parts
+                .headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or(""))))
+                .collect();
+            let body: Bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let status = if parts.uri.path() == "/teapot" {
+                StatusCode::IM_A_TEAPOT
+            } else {
+                StatusCode::OK
+            };
+            (
+                status,
+                [
+                    ("x-app", "yes"),
+                    ("keep-alive", "timeout=5"),
+                    ("proxy-authenticate", "Basic"),
+                ],
+                Json(json!({
+                    "method": parts.method.as_str(),
+                    "uri": parts.uri.to_string(),
+                    "headers": headers,
+                    "body": String::from_utf8_lossy(&body),
+                })),
+            )
+                .into_response()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, Router::new().fallback(any(echo))).await });
+        port
+    }
+
+    /// Send one request through the proxy as the client at 203.0.113.9.
+    async fn through(st: &Arc<AppState>, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
+        let mut req = req;
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 9], 5555))));
+        let res = router(st.clone()).oneshot(req).await.unwrap();
+        let (parts, body) = res.into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        (
+            parts.status,
+            parts.headers,
+            String::from_utf8_lossy(&body).into_owned(),
+        )
+    }
+
+    async fn proxy_to_echo() -> (tempfile::TempDir, Arc<AppState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::server::testing::state(dir.path());
+        let port = upstream().await;
+        st.routes.write().unwrap().insert("app.test".into(), port);
+        (dir, st)
+    }
+
+    #[tokio::test]
+    async fn unknown_hosts_get_a_404_page_and_go_nowhere() {
+        let (_dir, st) = proxy_to_echo().await;
+        for host in ["other.test", "", "127.0.0.1"] {
+            let (status, _, body) = through(
+                &st,
+                Request::get("/")
+                    .header("host", host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{host}");
+            assert!(body.contains("Nothing is deployed here"));
+        }
+        // No Host header at all.
+        let (status, _, _) = through(&st, Request::get("/").body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn forwards_the_request_and_describes_the_client() {
+        let (_dir, st) = proxy_to_echo().await;
+        let req = Request::get("/a/b?x=1&y=two")
+            .header("host", "App.Test:8080")
+            .header("accept", "text/plain")
+            .header("x-forwarded-for", "198.51.100.7")
+            .header("x-forwarded-proto", "https")
+            .header("connection", "keep-alive")
+            .header("upgrade", "websocket")
+            .header("proxy-authorization", "Basic c2VjcmV0")
+            .header("te", "trailers")
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, body) = through(&st, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let seen: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(seen["method"], "GET");
+        assert_eq!(seen["uri"], "/a/b?x=1&y=two");
+        let h = &seen["headers"];
+        assert_eq!(
+            h["host"], "App.Test:8080",
+            "the app must see the host the client asked for"
+        );
+        assert_eq!(h["accept"], "text/plain");
+        assert_eq!(h["x-forwarded-for"], "198.51.100.7, 203.0.113.9");
+        assert_eq!(h["x-forwarded-host"], "App.Test:8080");
+        assert_eq!(
+            h["x-forwarded-proto"], "http",
+            "a client cannot claim the request came over https"
+        );
+        for hop in [
+            "connection",
+            "upgrade",
+            "proxy-authorization",
+            "te",
+            "content-length",
+            "transfer-encoding",
+        ] {
+            assert!(h.get(hop).is_none(), "{hop} must not be passed to the app");
+        }
+        // The response comes back, minus per-connection headers.
+        assert_eq!(headers["x-app"], "yes");
+        assert!(headers.get("keep-alive").is_none() && headers.get("proxy-authenticate").is_none());
+    }
+
+    #[tokio::test]
+    async fn bodies_keep_their_framing_and_content() {
+        let (_dir, st) = proxy_to_echo().await;
+        // A body of known length arrives with that length, not re-chunked.
+        let req = Request::post("/submit")
+            .header("host", "app.test")
+            .header("content-length", "11")
+            .header("content-type", "text/plain")
+            .body(Body::from("hello world"))
+            .unwrap();
+        let (status, _, body) = through(&st, req).await;
+        let seen: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(seen["method"], "POST");
+        assert_eq!(seen["body"], "hello world");
+        assert_eq!(seen["headers"]["content-length"], "11");
+        assert!(seen["headers"].get("transfer-encoding").is_none());
+        assert_eq!(seen["headers"]["x-forwarded-for"], "203.0.113.9");
+
+        // A body of unknown length is streamed.
+        let chunks = futures_util::stream::iter(
+            ["part one, ", "part two"].map(|c| Ok::<_, std::io::Error>(Bytes::from(c))),
+        );
+        let req = Request::put("/stream")
+            .header("host", "app.test")
+            .header("transfer-encoding", "chunked")
+            .body(Body::from_stream(chunks))
+            .unwrap();
+        let seen: Value = serde_json::from_str(&through(&st, req).await.2).unwrap();
+        assert_eq!(seen["body"], "part one, part two");
+        assert_eq!(seen["headers"]["transfer-encoding"], "chunked");
+
+        // A large body passes intact (it is never buffered whole by the proxy).
+        let big = "x".repeat(3 * 1024 * 1024);
+        let req = Request::post("/big")
+            .header("host", "app.test")
+            .header("content-length", big.len().to_string())
+            .body(Body::from(big.clone()))
+            .unwrap();
+        let seen: Value = serde_json::from_str(&through(&st, req).await.2).unwrap();
+        assert_eq!(seen["body"].as_str().unwrap().len(), big.len());
+
+        // An explicit empty body sends none.
+        let req = Request::post("/empty")
+            .header("host", "app.test")
+            .header("content-length", "0")
+            .body(Body::empty())
+            .unwrap();
+        let seen: Value = serde_json::from_str(&through(&st, req).await.2).unwrap();
+        assert_eq!(seen["body"], "");
+    }
+
+    #[tokio::test]
+    async fn app_statuses_pass_through_and_a_dead_app_is_a_502() {
+        let (_dir, st) = proxy_to_echo().await;
+        let (status, _, _) = through(
+            &st,
+            Request::get("/teapot")
+                .header("host", "app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+
+        // A route whose app is gone: bind a port, then close it.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        st.routes.write().unwrap().insert("dead.test".into(), dead);
+        let (status, _, body) = through(
+            &st,
+            Request::get("/")
+                .header("host", "dead.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(body.contains("did not respond"));
+    }
 
     #[test]
     fn host_header_normalization() {

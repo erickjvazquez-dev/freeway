@@ -108,6 +108,9 @@ because it is plain HTTP and its token gives full control.
 - Under the `docker` runtime apps are isolated as far as containers isolate.
   Under the `process` runtime they run as the server's own user.
 - App ports are bound to loopback; the proxy is the only way in.
+- Both ports drop clients that stall while sending a request and cap open
+  connections (`--header-timeout`, `--max-connections`). Each deployment's stored
+  output is capped (`--max-log-mb`).
 - Variables are encrypted in the database. The key is the file `secret.key` in the data
   folder: back it up with the database, and keep it private. Without it the variables
   cannot be read. Someone who can read the whole data folder can read the variables.

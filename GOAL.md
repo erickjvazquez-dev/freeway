@@ -21,10 +21,11 @@ decision or action from the owner and are not for the loop to settle.
 ## TOP PRIORITY
 
 
-- [ ] SEC-5 (medium) Timeouts and connection limits on both listeners (header read, body, upstream); stream proxied bodies instead of buffering 8 MiB.
 - [ ] SEC-6 Stream uploads to disk; limit queued deployments per service and overall.
 - [ ] SEC-7 Trusted-proxy setting: overwrite `X-Forwarded-For` unless the peer is a configured proxy.
-- [ ] COV-1 Coverage campaign: `server/runtime.rs` (44%), `cli.rs` (67%), `server/deploy.rs` (79%). Run the docker runtime under coverage in CI on Linux.
+- [ ] PERF-0 Make the benchmark steady enough to show a 10% change: longer runs, five alternations, report the median and the spread.
+- [ ] SEC-8 Time out connections that sit idle after a completed request.
+- [ ] COV-1 Coverage campaign: `server/runtime.rs`, `cli.rs`, `server/deploy.rs` are the lowest. Run the docker runtime under coverage in CI on Linux.
 - [ ] PERF-1 The proxy is now the limit (about 36k requests/s against 86k direct). Profile it; candidates: a hyper client instead of reqwest, no per-request allocations for routing.
 
 
@@ -71,6 +72,7 @@ decision or action from the owner and are not for the loop to settle.
 - [x] QA hooks: dashboard in a headless browser; static, Node and redis deploys on real containers.
 - [x] A service deleted mid-deploy does not leave its app running (regression test).
 - [x] SEC-1 Variables are encrypted at rest (XChaCha20-Poly1305, key file beside the database, bound to their row).
+- [x] SEC-5 Request-head timeout and connection ceiling on both listeners; proxied bodies are streamed; silent apps are cut off.
 - [x] SEC-4 Deployment logs are capped (16 MiB by default); a timed-out build step stops everything it started.
 - [x] Security review by a separate agent: 10 findings fixed with tests, 4 tracked above (docs/quality.md).
 - [x] First performance pass, measured: proxy throughput 4.5x to 7x, redeploy 17% to 38% faster (docs/quality.md).
