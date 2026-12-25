@@ -7,7 +7,25 @@ no downtime on redeploy.
 Each item is done only when a test proves it. Items marked (owner) need a
 decision or action from the owner and are not for the loop to settle.
 
+## Standing rules (owner, 2026-12-25)
+
+- **Coverage:** every line that can be tested is tested. Measured with `cargo llvm-cov`;
+  the floor in `.ccf/coverage-floor` only moves up. Lines that cannot be reached by a
+  test are listed with the reason, never hidden.
+- **Performance:** measure first (`examples/bench.rs`), change, measure again with the old
+  and new binaries alternated. Record both in `docs/quality.md`. No claimed gain without numbers.
+- **Reuse:** prefer an existing, working library over new code, but only after
+  `cargo audit` is clean for it and a security review of how it is used.
+- **Honesty:** a skipped check is reported as skipped, a red gate is never committed.
+
 ## TOP PRIORITY
+
+- [ ] SEC-4 (medium) Cap each deployment's log file; today an app can fill the disk by printing.
+- [ ] SEC-5 (medium) Timeouts and connection limits on both listeners (header read, body, upstream); stream proxied bodies instead of buffering 8 MiB.
+- [ ] SEC-6 Stream uploads to disk; limit queued deployments per service and overall.
+- [ ] SEC-7 Trusted-proxy setting: overwrite `X-Forwarded-For` unless the peer is a configured proxy.
+- [ ] COV-1 Coverage campaign: `server/runtime.rs` (44%), `cli.rs` (67%), `server/deploy.rs` (79%). Run the docker runtime under coverage in CI on Linux.
+- [ ] PERF-1 The proxy is now the limit (about 36k requests/s against 86k direct). Profile it; candidates: a hyper client instead of reqwest, no per-request allocations for routing.
 
 
 - [ ] SEC-2 Token management: create, list and revoke tokens from the CLI and API; show the admin token only once.
@@ -53,4 +71,8 @@ decision or action from the owner and are not for the loop to settle.
 - [x] QA hooks: dashboard in a headless browser; static, Node and redis deploys on real containers.
 - [x] A service deleted mid-deploy does not leave its app running (regression test).
 - [x] SEC-1 Variables are encrypted at rest (XChaCha20-Poly1305, key file beside the database, bound to their row).
+- [x] Security review by a separate agent: 10 findings fixed with tests, 4 tracked above (docs/quality.md).
+- [x] First performance pass, measured: proxy throughput 4.5x to 7x, redeploy 17% to 38% faster (docs/quality.md).
+- [x] Dependency audit in the loop and in CI; SQLite advisory RUSTSEC-2026-0459 cleared.
+- [x] Coverage measured (83.69% of lines) with an enforced floor.
 - [x] Clean shutdown on Ctrl-C, SIGTERM or stdin close; a restarted server brings its apps back (tested).

@@ -13,6 +13,9 @@ figure does not include.
 | Date | Commit | Lines covered | Lines missed | Note |
 |---|---|---|---|---|
 | 2026-12-25 | 1f865c2 | 80.65% (2,900 of 3,596) | 696 | first measurement |
+| 2026-12-25 | this commit | 83.69% (3,309 of 3,954) | 645 | tests for the static server, storage limits, file helpers, key handling |
+
+The floor the gate and CI enforce is in `.ccf/coverage-floor` (83). It only moves up.
 
 Lowest files at the first measurement: `server/runtime.rs` 44%, `staticserve.rs` 48%,
 `cli.rs` 68%, `server/deploy.rs` 73%.
@@ -57,3 +60,32 @@ about 86k straight to the app), so it is the next thing to measure and improve.
 |---|---|---|---|
 | 2026-12-25 | 218 | 1 (RUSTSEC-2026-0459, SQLite in `libsqlite3-sys` 0.30.1, medium) | upgraded `rusqlite` 0.32 to 0.44 |
 | 2026-12-25 | 217 | 0 | after the upgrade |
+
+## Security review
+
+An independent review of the whole codebase by a separate Claude agent
+(read-only, 2026-12-25) found no critical or high issues. Sixteen findings:
+two medium, the rest low or hardening.
+
+Fixed the same day, each with a test:
+
+| Finding | Fix |
+|---|---|
+| Variables that cannot be decrypted were silently dropped and the app deployed without them | the deployment fails instead |
+| An upload could hold millions of empty files (no byte cost) | at most 200,000 entries |
+| A repository URL could carry a password or token, stored and logged in the clear | such URLs are refused |
+| Static sites in containers served hidden files such as `.env` | hidden files are removed from the image |
+| A Windows short name (`ENVIRO~1`) reached a hidden file in the built-in static server | the real path is checked again |
+| Deleting a project left its builds and logs on disk | they are removed |
+| A service deleted at the exact moment its deployment went live could leave the app running | checked again after the switch |
+| Secret files were written, then restricted | created restricted (Unix) |
+| Symbolic links in a cloned repository were followed on the host | links are removed after cloning |
+| An image reference could contain `..` | refused |
+
+Still open, tracked in GOAL.md as SEC-4 to SEC-7: deployment logs grow without
+limit (medium); no timeouts or connection limits on the listeners (medium);
+uploads are held in memory and deployments queue without limit; client-supplied
+`X-Forwarded-For` is passed on.
+
+One finding was not a defect: the base domain is already lower-cased when the
+server starts.

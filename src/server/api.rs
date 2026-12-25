@@ -179,6 +179,7 @@ async fn delete_project(State(st): St, Path(key): Path<String>) -> Res<Value> {
     for svc in st.db.services(&proj.id)? {
         deploy::stop_in_flight(&st, &svc.id).await;
         deploy::stop_service(&st, &svc.id, None).await;
+        remove_service_files(&st, &svc.id)?;
     }
     st.db.delete_project(&proj.id)?;
     st.rebuild_routes();
@@ -303,14 +304,37 @@ async fn update_service(
     Ok(Json(svc))
 }
 
+/// Delete the stored builds and logs of a service that is being deleted.
+/// Logs can hold whatever the app printed, so they must not outlive it.
+fn remove_service_files(st: &Arc<AppState>, service_id: &str) -> Result<(), ApiError> {
+    let mut stuck = Vec::new();
+    for dep_id in st.db.deployment_ids(service_id)? {
+        let _ = std::fs::remove_file(st.log_path(&dep_id));
+        let dir = st.build_dir(&dep_id);
+        if dir.exists() && std::fs::remove_dir_all(&dir).is_err() {
+            stuck.push(dir);
+        }
+    }
+    // A process stopped a moment ago can still hold its folder (always on Windows).
+    if !stuck.is_empty() {
+        tokio::spawn(async move {
+            for _ in 0..20 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                stuck.retain(|dir| dir.exists() && std::fs::remove_dir_all(dir).is_err());
+                if stuck.is_empty() {
+                    break;
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
 async fn delete_service(State(st): St, Path(id): Path<String>) -> Res<Value> {
     let svc = service(&st, &id)?;
     deploy::stop_in_flight(&st, &svc.id).await;
     deploy::stop_service(&st, &svc.id, None).await;
-    for dep_id in st.db.deployment_ids(&svc.id)? {
-        let _ = std::fs::remove_dir_all(st.build_dir(&dep_id));
-        let _ = std::fs::remove_file(st.log_path(&dep_id));
-    }
+    remove_service_files(&st, &svc.id)?;
     st.db.delete_service(&svc.id)?;
     st.rebuild_routes();
     Ok(Json(json!({ "deleted": svc.name })))

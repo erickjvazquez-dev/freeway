@@ -47,6 +47,8 @@ pub fn image_ref(s: &str) -> V {
     let ok = !s.is_empty()
         && s.len() <= 255
         && !s.starts_with('-')
+        // Never valid in an image name, and it must not read as a path.
+        && !s.contains("..")
         && s.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b':' | b'@' | b'-')
         });
@@ -66,13 +68,27 @@ pub fn repo_url(s: &str) -> V {
             .bytes()
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
         && !s.contains("::");
-    if ok {
-        Ok(())
-    } else {
-        Err(format!(
+    if !ok {
+        return Err(format!(
             "invalid repository URL {s:?}: use an https://, ssh:// or git@ URL"
-        ))
+        ));
     }
+    // The URL is stored and shown in logs as written, so it must not carry a
+    // password or access token.
+    let authority = s
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(""));
+    let has_secret = match authority {
+        Some(a) if s.starts_with("https://") => a.contains('@'),
+        Some(a) => a
+            .split_once('@')
+            .is_some_and(|(user, _)| user.contains(':')),
+        None => false,
+    };
+    if has_secret {
+        return Err("the repository URL must not contain a password or token".into());
+    }
+    Ok(())
 }
 
 pub fn branch(s: &str) -> V {
@@ -184,7 +200,16 @@ mod tests {
     fn images_cannot_be_flags() {
         assert!(image_ref("postgres:16").is_ok());
         assert!(image_ref("ghcr.io/acme/api@sha256:abc").is_ok());
-        for bad in ["", "--privileged", "-v", "a b", "a;b", "a$(x)"] {
+        for bad in [
+            "",
+            "--privileged",
+            "-v",
+            "a b",
+            "a;b",
+            "a$(x)",
+            "../../x",
+            "a/../b",
+        ] {
             assert!(image_ref(bad).is_err(), "{bad:?} should be rejected");
         }
     }
@@ -193,6 +218,21 @@ mod tests {
     fn repos_only_use_network_transports() {
         assert!(repo_url("https://github.com/acme/app.git").is_ok());
         assert!(repo_url("git@github.com:acme/app.git").is_ok());
+        assert!(repo_url("ssh://git@github.com/acme/app.git").is_ok());
+        for secret in [
+            "https://user:ghp_token@github.com/a/b",
+            "https://ghp_token@github.com/a/b",
+            "ssh://user:pw@host/a/b",
+        ] {
+            assert!(
+                repo_url(secret).unwrap_err().contains("password"),
+                "{secret}"
+            );
+        }
+        assert!(
+            repo_url("https://github.com/a/b@v1").is_ok(),
+            "an @ in the path is fine"
+        );
         for bad in [
             "file:///etc",
             "/etc/passwd",

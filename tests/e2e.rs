@@ -294,6 +294,16 @@ fn deploy_update_configure_and_stop() {
     s.ok(&app, &["delete", "--project", "--yes"]);
     assert_eq!(s.site("site.demo.localhost", "/").0, 404);
     assert_eq!(s.api("GET", "/projects", None).1, json!([]));
+    // Deleting a project removes its builds and logs from disk.
+    let leftovers = |sub: &str| std::fs::read_dir(s.data().join(sub)).unwrap().count();
+    let started = Instant::now();
+    while leftovers("builds") + leftovers("logs") > 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "builds or logs were left behind after the project was deleted"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
@@ -568,4 +578,32 @@ fn a_restarted_server_brings_its_apps_back() {
         "variables must survive, readable with the same key file"
     );
     assert!(s.ok(&app, &["logs"]).contains("Restarting with the server"));
+}
+
+#[test]
+fn unreadable_variables_fail_the_deploy_instead_of_being_dropped() {
+    let mut s = Server::start();
+    s.login();
+    let app = s.app("web", &[("index.html", "v1")]);
+    s.ok(&app, &["init", "keyed"]);
+    s.ok(&app, &["up"]);
+    s.ok(&app, &["variables", "set", "NEEDED=1"]);
+
+    // The server comes back with a different key file: the stored value no longer opens.
+    std::fs::write(s.data().join("secret.key"), "ab".repeat(32)).unwrap();
+    s.restart();
+    s.login();
+    let out = s.cli(&app, &["up"]);
+    let text = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        !out.status.success(),
+        "a deploy without its variables must not go live"
+    );
+    assert!(text.contains("variables could not be read"), "{text}");
+    assert!(!s.cli(&app, &["variables"]).status.success());
+    assert_ne!(
+        s.site("web.keyed.localhost", "/").0,
+        200,
+        "nothing may be served without its variables"
+    );
 }

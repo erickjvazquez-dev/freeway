@@ -20,6 +20,8 @@ use std::{
 
 /// Uploads may not unpack to more than this, whatever their compressed size.
 const MAX_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// ...or to more files and folders than this.
+const MAX_ENTRIES: usize = 200_000;
 
 fn es(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -28,10 +30,20 @@ fn es(e: impl std::fmt::Display) -> String {
 /// Unpack a gzipped tarball. Only plain files and folders are written, and
 /// nothing lands outside `dst`.
 pub fn extract(tarball: &Path, dst: &Path) -> Result<(), String> {
+    extract_limited(tarball, dst, MAX_UNPACKED_BYTES, MAX_ENTRIES)
+}
+
+fn extract_limited(
+    tarball: &Path,
+    dst: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(es)?;
     let file = std::fs::File::open(tarball).map_err(es)?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
     let mut total = 0u64;
+    let mut entries = 0usize;
     for entry in archive
         .entries()
         .map_err(|e| format!("not a valid upload: {e}"))?
@@ -41,9 +53,19 @@ pub fn extract(tarball: &Path, dst: &Path) -> Result<(), String> {
         if !(kind.is_file() || kind.is_dir()) {
             continue;
         }
+        // Empty files and folders cost no bytes but still fill the disk's file table.
+        entries += 1;
+        if entries > max_entries {
+            return Err(format!(
+                "the upload holds more than {max_entries} files and folders"
+            ));
+        }
         total += entry.size();
-        if total > MAX_UNPACKED_BYTES {
-            return Err("the upload unpacks to more than 2 GiB".into());
+        if total > max_bytes {
+            return Err(format!(
+                "the upload unpacks to more than {} MiB",
+                max_bytes / (1024 * 1024)
+            ));
         }
         entry
             .unpack_in(dst)
@@ -94,7 +116,7 @@ pub fn resolve_env(
     proj: &Project,
     env: &Environment,
     port: u16,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>, String> {
     let siblings = st.db.services(&proj.id).unwrap_or_default();
     let lookup = |service: &str, key: &str| -> Option<String> {
         let other = siblings.iter().find(|s| s.name == service)?;
@@ -113,12 +135,18 @@ pub fn resolve_env(
         st.default_host(svc, proj, env),
     );
     out.insert("FREEWAY_PRIVATE_DOMAIN".to_string(), svc.name.clone());
-    for (k, v) in st.db.variables(&svc.id, &env.id).unwrap_or_default() {
+    // A value that cannot be read (wrong key file, altered data) stops the
+    // deployment. Starting the app without its variables would be worse.
+    let own = st
+        .db
+        .variables(&svc.id, &env.id)
+        .map_err(|e| format!("this service's variables could not be read: {e}"))?;
+    for (k, v) in own {
         out.insert(k, vars::interpolate(&v, &lookup));
     }
     // Last, so the app always listens where freeway will look for it.
     out.insert("PORT".to_string(), port.to_string());
-    out.into_iter().collect()
+    Ok(out.into_iter().collect())
 }
 
 fn free_port() -> Result<u16, String> {
@@ -146,7 +174,7 @@ async fn launch(
         proj,
         env,
         if docker { internal_port } else { host_port },
-    );
+    )?;
 
     let (artifact, start, static_site, volume) = if docker {
         let volume = svc
@@ -367,6 +395,7 @@ async fn pipeline(
                     &format!("==> Cloning {}", svc.repo.as_deref().unwrap_or("")),
                 );
                 clone_repo(st, &svc, &src, &log).await?;
+                crate::fsutil::remove_symlinks(&src).map_err(es)?;
             }
             let plan = detect::detect(
                 &src,
@@ -398,7 +427,7 @@ async fn pipeline(
                 built?;
                 tag
             } else {
-                let build_env = resolve_env(st, &svc, &proj, &env, 0);
+                let build_env = resolve_env(st, &svc, &proj, &env, 0)?;
                 for step in [&plan.install, &plan.build].into_iter().flatten() {
                     logline(&log, &format!("==> {step}"));
                     st.runtime.run_step(step, &src, &build_env, &log).await?;
@@ -433,6 +462,9 @@ async fn pipeline(
         ),
     );
     st.db.set_status(&dep.id, "active", None).map_err(es)?;
+    // If the service was deleted in the instant before that write, nothing
+    // would ever stop this app. Failing here stops it.
+    still_wanted(st, &dep.id)?;
     for old in &previous {
         st.db.set_status(&old.id, "removed", None).map_err(es)?;
     }
@@ -607,6 +639,29 @@ mod tests {
             std::fs::read_to_string(dst.join("a/b.txt")).unwrap(),
             "hello"
         );
+    }
+
+    #[test]
+    fn extract_enforces_its_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tarball(tmp.path(), |b| {
+            for name in [&b"a"[..], b"b", b"c"] {
+                add(b, name, tar::EntryType::Regular, b"12345");
+            }
+        });
+        assert!(extract_limited(&t, &tmp.path().join("ok"), 15, 3).is_ok());
+        let too_big = extract_limited(&t, &tmp.path().join("big"), 14, 3).unwrap_err();
+        assert!(too_big.contains("unpacks to more than"), "{too_big}");
+        let too_many = extract_limited(&t, &tmp.path().join("many"), 15, 2).unwrap_err();
+        assert!(too_many.contains("more than 2 files"), "{too_many}");
+        // Empty entries count toward the entry limit even though they hold no bytes.
+        let empties = tarball(tmp.path(), |b| {
+            for name in [&b"x"[..], b"y", b"z"] {
+                add(b, name, tar::EntryType::Regular, b"");
+            }
+        });
+        assert!(extract_limited(&empties, &tmp.path().join("e"), 0, 2).is_err());
+        assert!(extract(&tmp.path().join("missing.tgz"), &tmp.path().join("m")).is_err());
     }
 
     #[test]

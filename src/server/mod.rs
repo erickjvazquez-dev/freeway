@@ -129,16 +129,7 @@ pub fn new_token() -> String {
     )
 }
 
-/// Write a file only its owner can read (on Unix; Windows keeps the profile's ACL).
-fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    std::fs::write(path, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
+use crate::fsutil::write_private;
 
 /// Resolves when the server is asked to stop: Ctrl-C, a termination signal
 /// (Unix), or standard input closing when that option is on.

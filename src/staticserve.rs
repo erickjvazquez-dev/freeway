@@ -78,7 +78,14 @@ pub fn resolve(root: &std::path::Path, raw_path: &str) -> Option<PathBuf> {
     }
     // Resolving links last keeps a symlink from pointing outside the root.
     let real = path.canonicalize().ok()?;
-    (real.starts_with(root) && real.is_file()).then_some(real)
+    // Checked again on the real path: another spelling of a name (such as a
+    // Windows short name like ENV~1 for .env) must not reach a hidden file.
+    let visible = real
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .all(|c| !c.as_os_str().to_string_lossy().starts_with('.'));
+    (visible && real.is_file()).then_some(real)
 }
 
 /// Files are kept in memory for a moment so a busy site is not read from
@@ -239,6 +246,41 @@ mod tests {
             "/%zz",
         ] {
             assert!(resolve(&root, bad).is_none(), "{bad} should not resolve");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_names_do_not_reach_hidden_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join(".environment-secrets"), "KEY=1").unwrap();
+        std::fs::write(root.join("index.html"), "home").unwrap();
+        // Find the short name Windows gave the hidden file, if this volume makes them.
+        let listing = std::process::Command::new("cmd")
+            .args(["/C", "dir", "/X", "/A"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&listing.stdout).to_string();
+        let short = listing
+            .lines()
+            .filter(|l| l.contains(".environment-secrets"))
+            .flat_map(|l| l.split_whitespace())
+            .find(|w| w.contains('~'))
+            .map(str::to_string);
+        match short {
+            Some(short) => {
+                assert!(
+                    root.join(&short).exists(),
+                    "{short} should name the hidden file"
+                );
+                assert!(
+                    resolve(&root, &format!("/{short}")).is_none(),
+                    "{short} must not be served"
+                );
+            }
+            None => eprintln!("this volume has no short names; nothing to check"),
         }
     }
 

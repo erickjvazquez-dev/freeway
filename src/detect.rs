@@ -174,13 +174,15 @@ pub fn detect(
             kind: "static".into(),
             install: None,
             build: pick_build(None),
-            dockerfile: Some(render(
-                "busybox:1.36",
-                None,
-                pick_build(None).as_deref(),
-                &cmd,
-                &[],
-            )),
+            // A static site serves every file it holds, so hidden files
+            // (.env, .git and the like) are removed from the image first.
+            dockerfile: Some(
+                render("busybox:1.36", None, pick_build(None).as_deref(), &cmd, &[]).replacen(
+                    "COPY . .\n",
+                    "COPY . .\nRUN find /app -mindepth 1 -name '.*' -prune -exec rm -rf {} +\n",
+                    1,
+                ),
+            ),
             start,
         });
     } else if let Some(start) = custom_start.clone() {
@@ -309,7 +311,14 @@ mod tests {
         let p = detect(d.path(), None, None).unwrap();
         assert_eq!(p.kind, "static");
         assert!(p.start.is_none());
-        assert!(p.dockerfile.unwrap().contains("httpd"));
+        let dockerfile = p.dockerfile.unwrap();
+        assert!(dockerfile.contains("httpd"));
+        assert!(
+            dockerfile.contains(
+                "COPY . .\nRUN find /app -mindepth 1 -name '.*' -prune -exec rm -rf {} +\n"
+            ),
+            "hidden files must be removed before the site is served: {dockerfile}"
+        );
     }
 
     #[test]

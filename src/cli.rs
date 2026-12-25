@@ -46,15 +46,7 @@ fn config_dir() -> PathBuf {
         .unwrap_or_else(|| home_dir().join(".freeway"))
 }
 
-fn write_private(path: &Path, text: &str) -> Result<()> {
-    std::fs::write(path, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
+use crate::fsutil::write_private;
 
 pub struct Client {
     base: String,

@@ -70,15 +70,6 @@ pub struct Deployment {
     pub finished_at: Option<i64>,
 }
 
-impl Deployment {
-    pub fn is_finished(&self) -> bool {
-        matches!(
-            self.status.as_str(),
-            "active" | "failed" | "removed" | "crashed"
-        )
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Domain {
     pub id: String,

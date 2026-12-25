@@ -3,6 +3,7 @@
 
 pub mod cli;
 pub mod detect;
+pub mod fsutil;
 pub mod model;
 pub mod server;
 pub mod staticserve;

@@ -55,6 +55,7 @@ check() { # name, host, path, expected substring
 
 mkdir -p "$WORK/site" "$WORK/api"
 echo "static one" >"$WORK/site/index.html"
+echo "SECRET=do-not-serve" >"$WORK/site/.env"
 cat >"$WORK/api/package.json" <<'JSON'
 { "name": "api", "version": "1.0.0", "scripts": { "start": "node server.js" } }
 JSON
@@ -69,6 +70,11 @@ JS
 echo "QA: static site"
 (cd "$WORK/site" && "$FREEWAY" init qa >/dev/null && "$FREEWAY" up >"$WORK/up1.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up1.log"; }
 check "static site is served" site.qa.localhost / "static one"
+if curl -s --max-time 10 -H "Host: site.qa.localhost" "http://127.0.0.1:$PROXY/.env" | grep -q "do-not-serve"; then
+  echo "  FAIL a hidden file was served from the container"; fails=$((fails + 1))
+else
+  echo "  ok   hidden files are not served from the container"
+fi
 echo "static two" >"$WORK/site/index.html"
 (cd "$WORK/site" && "$FREEWAY" up >"$WORK/up2.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up2.log"; }
 check "redeploy replaces the old version" site.qa.localhost / "static two"
