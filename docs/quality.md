@@ -82,7 +82,9 @@ Fixed the same day, each with a test:
 | Symbolic links in a cloned repository were followed on the host | links are removed after cloning |
 | An image reference could contain `..` | refused |
 
-Still open, tracked in GOAL.md as SEC-4 to SEC-7: deployment logs grow without
+Fixed since: deployment logs are capped (SEC-4).
+
+Still open, tracked in GOAL.md as SEC-5 to SEC-7: ~~deployment logs grow without~~
 limit (medium); no timeouts or connection limits on the listeners (medium);
 uploads are held in memory and deployments queue without limit; client-supplied
 `X-Forwarded-For` is passed on.

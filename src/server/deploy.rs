@@ -86,25 +86,10 @@ async fn clone_repo(st: &AppState, svc: &Service, dst: &Path, log: &Path) -> Res
     }
     c.arg("--").arg(url).arg(dst);
     c.env("GIT_TERMINAL_PROMPT", "0");
-    let out = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log)
-        .map_err(es)?;
-    let err = out.try_clone().map_err(es)?;
-    c.stdin(std::process::Stdio::null())
-        .stdout(out)
-        .stderr(err)
-        .kill_on_drop(true);
-    let status = tokio::time::timeout(Duration::from_secs(600), c.status())
-        .await
-        .map_err(|_| "git clone timed out")?
-        .map_err(|e| format!("could not run git: {e}"))?;
-    if !status.success() {
-        return Err("git clone failed".into());
-    }
+    st.runtime
+        .run_logged(c, log, "git clone", Duration::from_secs(600))
+        .await?;
     let _ = std::fs::remove_dir_all(dst.join(".git"));
-    let _ = st;
     Ok(())
 }
 
@@ -536,7 +521,14 @@ pub async fn reconcile(st: &Arc<AppState>) {
         .unwrap_or_default()
     {
         let revived = if st.runtime.is_docker() {
-            st.runtime.is_running(&dep.id).await || st.runtime.restart_existing(&dep.id).await
+            let up =
+                st.runtime.is_running(&dep.id).await || st.runtime.restart_existing(&dep.id).await;
+            if up {
+                // The copy of its output into the log ended with the old server.
+                st.runtime
+                    .follow_container(&dep.id, &st.log_path(&dep.id), false);
+            }
+            up
         } else {
             relaunch(st, &dep).await.is_ok()
         };

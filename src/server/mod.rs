@@ -31,6 +31,8 @@ pub struct Config {
     pub container_cli: String,
     pub health_timeout_secs: u64,
     pub max_upload_mb: usize,
+    /// The most program output stored per deployment.
+    pub max_log_bytes: u64,
     /// Shut down when standard input closes. For supervisors and tests that
     /// hold a pipe to the server and want a clean stop without signals.
     pub stop_on_stdin_close: bool,
@@ -193,7 +195,12 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let st = Arc::new(AppState {
-        runtime: Runtime::new(docker, cfg.container_cli.clone(), exit_tx),
+        runtime: Runtime::new(
+            docker,
+            cfg.container_cli.clone(),
+            exit_tx,
+            cfg.max_log_bytes,
+        ),
         db,
         proxy_port: proxy_addr.port(),
         routes: RwLock::default(),

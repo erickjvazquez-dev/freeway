@@ -42,6 +42,9 @@ struct ServerArgs {
     /// Largest accepted upload, in MiB.
     #[arg(long, env = "FREEWAY_MAX_UPLOAD_MB", default_value_t = 200)]
     max_upload_mb: usize,
+    /// Most output stored per deployment, in MiB. Output beyond it is dropped.
+    #[arg(long, env = "FREEWAY_MAX_LOG_MB", default_value_t = 16)]
+    max_log_mb: u64,
     /// Shut down cleanly when standard input closes (for supervisors that hold a pipe).
     #[arg(long)]
     stop_on_stdin_close: bool,
@@ -206,6 +209,7 @@ fn main() {
                 container_cli: a.container_cli,
                 health_timeout_secs: a.health_timeout,
                 max_upload_mb: a.max_upload_mb,
+                max_log_bytes: a.max_log_mb.max(1) * 1024 * 1024,
                 stop_on_stdin_close: a.stop_on_stdin_close,
             }))
         }),

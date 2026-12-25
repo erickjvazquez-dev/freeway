@@ -14,7 +14,12 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{process::Command, sync::mpsc::UnboundedSender};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::{Child, Command},
+    sync::mpsc::UnboundedSender,
+    task::JoinHandle,
+};
 
 const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -25,6 +30,8 @@ pub struct Runtime {
     procs: Arc<Mutex<HashMap<String, u32>>>,
     /// Receives the id of a deployment whose process exited on its own.
     exits: UnboundedSender<String>,
+    /// The most output stored for one deployment.
+    max_log_bytes: u64,
 }
 
 pub struct Launch {
@@ -58,34 +65,64 @@ pub fn logline(path: &Path, line: &str) {
     }
 }
 
-fn to_log(cmd: &mut Command, log: &Path) -> Result<(), String> {
-    let out = open_log(log).map_err(|e| format!("cannot open log file: {e}"))?;
-    let err = out
-        .try_clone()
-        .map_err(|e| format!("cannot open log file: {e}"))?;
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::from(out))
-        .stderr(Stdio::from(err));
-    Ok(())
+/// Append program output to a log that may hold at most `cap` bytes of it.
+/// What does not fit is dropped; a notice is written once when the limit is
+/// reached. Without this, an app could fill the disk just by printing.
+pub fn append_capped(file: &mut std::fs::File, chunk: &[u8], cap: u64) {
+    let len = file.metadata().map(|m| m.len()).unwrap_or(cap);
+    if len < cap {
+        let room = usize::try_from(cap - len).unwrap_or(usize::MAX);
+        let _ = file.write_all(&chunk[..chunk.len().min(room)]);
+        if chunk.len() <= room {
+            return;
+        }
+    } else if len > cap {
+        // Longer than the cap means the notice is already there.
+        return;
+    }
+    let _ = writeln!(
+        file,
+        "\n==> Log limit of {} KiB reached. Further output is not stored.",
+        cap / 1024
+    );
 }
 
-async fn run_logged(mut cmd: Command, log: &Path, what: &str) -> Result<(), String> {
-    to_log(&mut cmd, log)?;
-    cmd.kill_on_drop(true);
-    let status = tokio::time::timeout(BUILD_TIMEOUT, cmd.status())
-        .await
-        .map_err(|_| {
-            format!(
-                "{what} timed out after {} minutes",
-                BUILD_TIMEOUT.as_secs() / 60
-            )
-        })?
-        .map_err(|e| format!("could not run {what}: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{what} failed ({status})"))
+/// Copy everything a program prints into the log, within the cap. It keeps
+/// reading after the cap is reached, so the program never blocks on a full pipe.
+fn pump(
+    mut from: impl AsyncRead + Unpin + Send + 'static,
+    log: PathBuf,
+    cap: u64,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let Ok(mut file) = open_log(&log) else { return };
+        let mut buf = vec![0u8; 16 * 1024];
+        while let Ok(n) = from.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            append_capped(&mut file, &buf[..n], cap);
+        }
+    })
+}
+
+/// Send a command's output through pipes instead of straight to a file.
+fn piped(cmd: &mut Command) {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+}
+
+/// Start copying a spawned program's output into the log.
+fn capture(child: &mut Child, log: &Path, cap: u64) -> Vec<JoinHandle<()>> {
+    let mut pumps = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        pumps.push(pump(out, log.to_path_buf(), cap));
     }
+    if let Some(err) = child.stderr.take() {
+        pumps.push(pump(err, log.to_path_buf(), cap));
+    }
+    pumps
 }
 
 /// A command line run by the platform's shell.
@@ -143,12 +180,83 @@ fn container_name(dep_id: &str) -> String {
 }
 
 impl Runtime {
-    pub fn new(docker: bool, cli: String, exits: UnboundedSender<String>) -> Self {
+    pub fn new(
+        docker: bool,
+        cli: String,
+        exits: UnboundedSender<String>,
+        max_log_bytes: u64,
+    ) -> Self {
         Runtime {
             docker,
             cli,
             procs: Arc::default(),
             exits,
+            max_log_bytes,
+        }
+    }
+
+    /// Run a command to the end with its output in the log. An error if it
+    /// cannot start, exits unsuccessfully, or runs longer than `limit`.
+    pub async fn run_logged(
+        &self,
+        mut cmd: Command,
+        log: &Path,
+        what: &str,
+        limit: Duration,
+    ) -> Result<(), String> {
+        piped(&mut cmd);
+        cmd.kill_on_drop(true);
+        // Its own process group, so a timeout can stop all of it.
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("could not run {what}: {e}"))?;
+        let pumps = capture(&mut child, log, self.max_log_bytes);
+        let pid = child.id();
+        let status = match tokio::time::timeout(limit, child.wait()).await {
+            Ok(status) => status.map_err(|e| format!("could not run {what}: {e}"))?,
+            Err(_) => {
+                // Stop everything the command started, not just the command.
+                if let Some(pid) = pid {
+                    kill_tree(pid).await;
+                }
+                let _ = child.kill().await;
+                let shown = if limit.as_secs() >= 120 {
+                    format!("{} minutes", limit.as_secs() / 60)
+                } else {
+                    format!("{:.1} seconds", limit.as_secs_f64())
+                };
+                return Err(format!("{what} timed out after {shown}"));
+            }
+        };
+        // Let the last output land in the log before anything is written after it.
+        // Bounded, because something the command started may still hold the pipe.
+        for pump in pumps {
+            let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+        }
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{what} failed ({status})"))
+        }
+    }
+
+    /// Docker only: copy a running container's output into its log from now on.
+    pub fn follow_container(&self, dep_id: &str, log: &Path, from_start: bool) {
+        let mut follow = Command::new(&self.cli);
+        follow.args(["logs", "-f"]);
+        if !from_start {
+            follow.args(["--tail", "0"]);
+        }
+        follow.arg(container_name(dep_id));
+        piped(&mut follow);
+        // Ends by itself when the container is removed.
+        if let Ok(mut child) = follow.spawn() {
+            capture(&mut child, log, self.max_log_bytes);
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
         }
     }
 
@@ -190,7 +298,7 @@ impl Runtime {
             .arg("-f")
             .arg(dockerfile)
             .arg(context);
-        run_logged(c, log, "image build").await
+        self.run_logged(c, log, "image build", BUILD_TIMEOUT).await
     }
 
     /// Run one build step of the process runtime in the app's folder.
@@ -203,7 +311,7 @@ impl Runtime {
     ) -> Result<(), String> {
         let mut c = shell(line);
         c.current_dir(cwd).envs(env.iter().cloned());
-        run_logged(c, log, "build step").await
+        self.run_logged(c, log, "build step", BUILD_TIMEOUT).await
     }
 
     pub async fn launch(&self, l: Launch) -> Result<(), String> {
@@ -252,13 +360,9 @@ impl Runtime {
         if let Some(start) = &l.start {
             c.args(["sh", "-c", start]);
         }
-        run_logged(c, &l.log, "container start").await?;
-
-        let mut follow = Command::new(&self.cli);
-        follow.args(["logs", "-f", &name]);
-        to_log(&mut follow, &l.log)?;
-        // Ends by itself when the container is removed.
-        let _ = follow.spawn();
+        self.run_logged(c, &l.log, "container start", Duration::from_secs(300))
+            .await?;
+        self.follow_container(&l.dep_id, &l.log, true);
         Ok(())
     }
 
@@ -277,12 +381,13 @@ impl Runtime {
             )
         };
         c.current_dir(&l.artifact).envs(l.env.iter().cloned());
-        to_log(&mut c, &l.log)?;
+        piped(&mut c);
         #[cfg(unix)]
         c.process_group(0);
         let mut child = c
             .spawn()
             .map_err(|e| format!("could not start the app: {e}"))?;
+        capture(&mut child, &l.log, self.max_log_bytes);
         let pid = child.id().ok_or("the app exited immediately")?;
         self.procs.lock().unwrap().insert(l.dep_id.clone(), pid);
 
@@ -359,5 +464,135 @@ impl Runtime {
         for pid in pids {
             kill_tree(pid).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn log_file(dir: &tempfile::TempDir) -> (PathBuf, std::fs::File) {
+        let path = dir.path().join("d.log");
+        let file = open_log(&path).unwrap();
+        (path, file)
+    }
+
+    #[test]
+    fn output_is_stored_up_to_the_cap_with_one_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut file) = log_file(&dir);
+        append_capped(&mut file, b"12345", 8);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "12345");
+        // This chunk crosses the cap: the part that fits is kept, then the notice.
+        append_capped(&mut file, b"6789abc", 8);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("12345678\n==> Log limit"), "{text}");
+        // Later output, from this or another writer, adds nothing.
+        let mut other = open_log(&path).unwrap();
+        append_capped(&mut other, b"more", 8);
+        append_capped(&mut file, b"more", 8);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(text.matches("Log limit").count(), 1);
+    }
+
+    #[test]
+    fn output_that_exactly_fills_the_cap_gets_its_notice_on_the_next_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut file) = log_file(&dir);
+        append_capped(&mut file, b"1234", 4);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1234");
+        append_capped(&mut file, b"5", 4);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with("1234\n==> Log limit") && !text.contains('5'),
+            "{text}"
+        );
+    }
+
+    fn runtime(cap: u64) -> Runtime {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        Runtime::new(false, "docker".into(), tx, cap)
+    }
+
+    #[tokio::test]
+    async fn run_logged_records_output_and_reports_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("d.log");
+        let rt = runtime(1024 * 1024);
+        rt.run_logged(
+            shell("echo hello-from-step"),
+            &log,
+            "step",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert!(std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("hello-from-step"));
+
+        let failed = rt
+            .run_logged(shell("exit 3"), &log, "step", Duration::from_secs(30))
+            .await
+            .unwrap_err();
+        assert!(failed.contains("step failed"), "{failed}");
+
+        let missing = rt
+            .run_logged(
+                Command::new("no-such-program-freeway-test"),
+                &log,
+                "tool",
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap_err();
+        assert!(missing.contains("could not run tool"), "{missing}");
+    }
+
+    #[tokio::test]
+    async fn run_logged_stops_a_command_that_runs_too_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(1024);
+        let slow = if cfg!(windows) {
+            "ping -n 30 127.0.0.1"
+        } else {
+            "sleep 30"
+        };
+        let started = std::time::Instant::now();
+        let err = rt
+            .run_logged(
+                shell(slow),
+                &dir.path().join("d.log"),
+                "slow step",
+                Duration::from_millis(300),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn a_noisy_command_cannot_grow_the_log_past_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("d.log");
+        let noisy = if cfg!(windows) {
+            "for /L %i in (1,1,4000) do @echo line-%i-0123456789012345678901234567890123456789"
+        } else {
+            "i=0; while [ $i -lt 4000 ]; do echo line-$i-0123456789012345678901234567890123456789; i=$((i+1)); done"
+        };
+        // The command prints about 200 KiB and must still finish: output past the cap is read and dropped.
+        runtime(4096)
+            .run_logged(shell(noisy), &log, "noisy step", Duration::from_secs(60))
+            .await
+            .unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.len() < 4096 + 200, "log is {} bytes", text.len());
+        assert_eq!(
+            text.matches("Log limit of 4 KiB reached").count(),
+            1,
+            "{}",
+            &text[text.len().saturating_sub(200)..]
+        );
     }
 }

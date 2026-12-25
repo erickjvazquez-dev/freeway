@@ -20,7 +20,7 @@ decision or action from the owner and are not for the loop to settle.
 
 ## TOP PRIORITY
 
-- [ ] SEC-4 (medium) Cap each deployment's log file; today an app can fill the disk by printing.
+
 - [ ] SEC-5 (medium) Timeouts and connection limits on both listeners (header read, body, upstream); stream proxied bodies instead of buffering 8 MiB.
 - [ ] SEC-6 Stream uploads to disk; limit queued deployments per service and overall.
 - [ ] SEC-7 Trusted-proxy setting: overwrite `X-Forwarded-For` unless the peer is a configured proxy.
@@ -71,6 +71,7 @@ decision or action from the owner and are not for the loop to settle.
 - [x] QA hooks: dashboard in a headless browser; static, Node and redis deploys on real containers.
 - [x] A service deleted mid-deploy does not leave its app running (regression test).
 - [x] SEC-1 Variables are encrypted at rest (XChaCha20-Poly1305, key file beside the database, bound to their row).
+- [x] SEC-4 Deployment logs are capped (16 MiB by default); a timed-out build step stops everything it started.
 - [x] Security review by a separate agent: 10 findings fixed with tests, 4 tracked above (docs/quality.md).
 - [x] First performance pass, measured: proxy throughput 4.5x to 7x, redeploy 17% to 38% faster (docs/quality.md).
 - [x] Dependency audit in the loop and in CI; SQLite advisory RUSTSEC-2026-0459 cleared.
