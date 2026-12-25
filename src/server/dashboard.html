@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ferro</title>
+<style>
+  :root { --bg:#f6f5f2; --card:#fff; --ink:#1d1c1a; --dim:#6d6a64; --line:#dedbd4; --accent:#b4441c; --ok:#1f7a4a; --bad:#b3261e; --warn:#96650a; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161513; --card:#201f1c; --ink:#ecebe7; --dim:#a09c94; --line:#35332e; --accent:#f08a5d; --ok:#5fca8f; --bad:#f2867f; --warn:#e2b453; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 system-ui, sans-serif; }
+  header { display:flex; align-items:center; gap:1rem; padding:.8rem 1.25rem; border-bottom:1px solid var(--line); }
+  header h1 { font-size:1.05rem; margin:0; letter-spacing:.04em; }
+  header nav { color:var(--dim); flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  main { max-width:62rem; margin:0 auto; padding:1.25rem; }
+  h2 { font-size:1.15rem; margin:1.5rem 0 .6rem; }
+  a, .link { color:var(--accent); cursor:pointer; text-decoration:none; background:none; border:0; padding:0; font:inherit; }
+  a:hover, .link:hover { text-decoration:underline; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:.9rem 1rem; margin-bottom:.7rem; }
+  .row { display:flex; gap:.6rem; align-items:center; flex-wrap:wrap; }
+  .grow { flex:1; min-width:0; }
+  .dim { color:var(--dim); font-size:.88rem; }
+  input, select { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:.4rem .55rem; min-width:0; }
+  button.btn { font:inherit; color:var(--card); background:var(--accent); border:0; border-radius:6px; padding:.42rem .8rem; cursor:pointer; }
+  button.btn.quiet { background:transparent; color:var(--ink); border:1px solid var(--line); }
+  button:disabled { opacity:.5; cursor:default; }
+  .pill { font-size:.78rem; padding:.1rem .5rem; border-radius:99px; border:1px solid currentColor; white-space:nowrap; }
+  .active { color:var(--ok); } .failed, .crashed { color:var(--bad); } .building, .deploying, .queued { color:var(--warn); } .removed, .none { color:var(--dim); }
+  pre { background:#12110f; color:#e6e3dc; padding:.8rem; border-radius:8px; overflow:auto; max-height:26rem; font:12.5px/1.45 ui-monospace, Consolas, monospace; white-space:pre-wrap; word-break:break-word; margin:.5rem 0 0; }
+  table { width:100%; border-collapse:collapse; }
+  td { padding:.3rem .4rem .3rem 0; border-top:1px solid var(--line); vertical-align:middle; word-break:break-all; }
+  code { font:13px ui-monospace, Consolas, monospace; }
+  #error { color:var(--bad); min-height:1.3em; margin:.4rem 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>FERRO</h1>
+  <nav id="crumbs"></nav>
+  <button class="link" id="signout" hidden>Sign out</button>
+</header>
+<main>
+  <div id="error" role="alert"></div>
+  <div id="view"></div>
+</main>
+<script>
+"use strict";
+const view = document.getElementById("view"), crumbs = document.getElementById("crumbs"), errorBox = document.getElementById("error");
+let token = sessionStorage.getItem("ferro-token") || "";
+let timer = null, envName = "production";
+
+// Build an element. Text is always set as text, never parsed as HTML.
+function el(tag, props, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === "class") n.className = v; else if (k.startsWith("on")) n.addEventListener(k.slice(2), v); else if (v !== false && v != null) n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) n.append(kid);
+  return n;
+}
+function fail(e) { errorBox.textContent = e ? String(e.message || e) : ""; }
+async function api(method, path, body) {
+  const res = await fetch("/api/v1" + path, {
+    method, headers: { Authorization: "Bearer " + token, ...(body ? { "Content-Type": "application/json" } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 401) { signOut(); throw new Error("That token was not accepted."); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "Request failed (" + res.status + ")");
+  return data;
+}
+const q = () => "?environment=" + encodeURIComponent(envName);
+function act(fn) { return async (ev) => { ev && ev.preventDefault && ev.preventDefault(); fail(); try { await fn(ev); } catch (e) { fail(e); } }; }
+function pill(status) { return el("span", { class: "pill " + (status || "none") }, status || "not deployed"); }
+function when(ts) { return ts ? new Date(ts * 1000).toLocaleString() : ""; }
+function stopTimer() { if (timer) { clearInterval(timer); timer = null; } }
+function signOut() { token = ""; sessionStorage.removeItem("ferro-token"); location.hash = ""; route(); }
+document.getElementById("signout").addEventListener("click", signOut);
+
+function loginView() {
+  crumbs.textContent = "";
+  const input = el("input", { type: "password", placeholder: "ferro_...", class: "grow", autocomplete: "off", "aria-label": "API token" });
+  view.replaceChildren(el("form", { class: "card", onsubmit: act(async () => {
+    token = input.value.trim();
+    await api("GET", "/projects");
+    sessionStorage.setItem("ferro-token", token);
+    route();
+  }) },
+    el("h2", { style: "margin-top:0" }, "Sign in"),
+    el("p", { class: "dim" }, "Paste an API token. The first one is in the server's data folder, in the file named admin-token."),
+    el("div", { class: "row" }, input, el("button", { class: "btn" }, "Sign in"))));
+}
+
+async function projectsView() {
+  crumbs.textContent = "Projects";
+  const projects = await api("GET", "/projects");
+  const name = el("input", { placeholder: "new-project-name", "aria-label": "New project name" });
+  view.replaceChildren(
+    el("form", { class: "row", onsubmit: act(async () => { await api("POST", "/projects", { name: name.value.trim() }); route(); }) },
+      name, el("button", { class: "btn" }, "Create project")),
+    el("h2", null, "Projects"),
+    projects.length ? projects.map(p => el("div", { class: "card row" },
+      el("a", { class: "grow", href: "#/p/" + p.id }, p.name),
+      el("span", { class: "dim" }, "created " + when(p.created_at)))) :
+      el("p", { class: "dim" }, "No projects yet. Create one here, or run \u201cferro init\u201d in an app's folder."));
+}
+
+async function projectView(id) {
+  const d = await api("GET", "/projects/" + id + q());
+  crumbs.replaceChildren(el("a", { href: "#/" }, "Projects"), " / " + d.project.name);
+  const envSel = el("select", { "aria-label": "Environment", onchange: () => { envName = envSel.value; route(); } },
+    d.environments.map(e => el("option", { value: e.name, selected: e.name === envName }, e.name)));
+  const name = el("input", { placeholder: "service-name", "aria-label": "Service name" });
+  const src = el("input", { placeholder: "image (postgres:16) or https:// git URL \u2014 optional", class: "grow", "aria-label": "Image or repository" });
+  view.replaceChildren(
+    el("div", { class: "row" }, el("span", { class: "dim" }, "Environment"), envSel, el("span", { class: "grow" }),
+      el("button", { class: "btn quiet", onclick: act(async () => {
+        if (!confirm("Delete project " + d.project.name + " and stop all of its services?")) return;
+        await api("DELETE", "/projects/" + d.project.id); location.hash = "#/";
+      }) }, "Delete project")),
+    el("h2", null, "Services"),
+    d.services.length ? d.services.map(s => el("div", { class: "card row" },
+      el("a", { href: "#/s/" + s.service.id }, s.service.name),
+      pill(s.active ? "active" : s.latest && s.latest.status),
+      el("span", { class: "grow" }),
+      s.active ? el("a", { href: s.url, target: "_blank", rel: "noopener" }, s.url) : null)) :
+      el("p", { class: "dim" }, "No services yet. Add one below, or run \u201cferro up\u201d in an app's folder."),
+    el("h2", null, "Add a service"),
+    el("form", { class: "row", onsubmit: act(async () => {
+      const v = src.value.trim(), body = { name: name.value.trim() };
+      if (v) body[/^(https:|ssh:|git@)/.test(v) ? "repo" : "image"] = v;
+      const s = await api("POST", "/projects/" + d.project.id + "/services", body);
+      location.hash = "#/s/" + s.id;
+    }) }, name, src, el("button", { class: "btn" }, "Add")));
+}
+
+async function serviceView(id) {
+  const s = await api("GET", "/services/" + id + q());
+  const [vars, deps, proj] = await Promise.all([
+    api("GET", "/services/" + id + "/variables" + q()),
+    api("GET", "/services/" + id + "/deployments" + q()),
+    api("GET", "/projects/" + s.service.project_id + q()),
+  ]);
+  crumbs.replaceChildren(el("a", { href: "#/" }, "Projects"), " / ", el("a", { href: "#/p/" + proj.project.id }, proj.project.name), " / " + s.service.name + " (" + envName + ")");
+  const svc = s.service, shown = deps[0];
+  const logBox = el("pre", { "aria-label": "Deployment log" }, shown ? "" : "No deployments yet.");
+  const statusPill = el("span", null, pill(s.active ? "active" : s.latest && s.latest.status));
+  const source = svc.image ? "image " + svc.image : svc.repo ? "repository " + svc.repo : "uploads (ferro up)";
+
+  const k = el("input", { placeholder: "KEY", "aria-label": "Variable name" }), v = el("input", { placeholder: "value", class: "grow", "aria-label": "Variable value" });
+  const setting = (label, field, value, hint) => {
+    const input = el("input", { value: value == null ? "" : value, placeholder: hint, class: "grow", "aria-label": label });
+    return el("form", { class: "row", style: "margin-top:.4rem", onsubmit: act(async () => {
+      const raw = input.value.trim();
+      await api("PATCH", "/services/" + id, { [field]: field === "port" ? Number(raw || 0) : raw }); route();
+    }) }, el("span", { class: "dim", style: "width:9rem" }, label), input, el("button", { class: "btn quiet" }, "Save"));
+  };
+
+  view.replaceChildren(
+    el("div", { class: "card" },
+      el("div", { class: "row" }, el("strong", null, svc.name), statusPill, el("span", { class: "grow" }),
+        el("button", { class: "btn", onclick: act(async () => { await api("POST", "/services/" + id + "/deploy" + q()); route(); }) }, "Deploy"),
+        el("button", { class: "btn quiet", onclick: act(async () => { await api("POST", "/services/" + id + "/stop" + q()); route(); }) }, "Stop"),
+        el("button", { class: "btn quiet", onclick: act(async () => {
+          if (!confirm("Delete service " + svc.name + "?")) return;
+          await api("DELETE", "/services/" + id); location.hash = "#/p/" + proj.project.id;
+        }) }, "Delete")),
+      el("p", { class: "dim" }, "Deploys from " + source + ". ", s.active ? el("a", { href: s.url, target: "_blank", rel: "noopener" }, s.url) : "Not live.",
+        s.active && s.active.host_port ? " Local port " + s.active.host_port + "." : "")),
+    el("h2", null, "Variables"),
+    el("div", { class: "card" },
+      el("table", null, Object.entries(vars).map(([key, val]) => el("tr", null,
+        el("td", null, el("code", null, key)), el("td", null, el("code", null, val)),
+        el("td", { style: "width:4rem;text-align:right" }, el("button", { class: "link", onclick: act(async () => { await api("PUT", "/services/" + id + "/variables" + q(), { unset: [key] }); route(); }) }, "Remove"))))),
+      el("form", { class: "row", style: "margin-top:.6rem", onsubmit: act(async () => { await api("PUT", "/services/" + id + "/variables" + q(), { set: { [k.value.trim()]: v.value } }); route(); }) },
+        k, v, el("button", { class: "btn quiet" }, "Set")),
+      el("p", { class: "dim" }, "Changes apply on the next deploy. Refer to another service's variable with ${{service.KEY}}.")),
+    el("h2", null, "Settings"),
+    el("div", { class: "card" },
+      setting("Start command", "start_command", svc.start_command, "detected automatically"),
+      setting("Build command", "build_command", svc.build_command, "detected automatically"),
+      setting("Port", "port", svc.port, "8080 (containers)"),
+      setting("Health check path", "healthcheck_path", svc.healthcheck_path, "/health"),
+      setting("Volume path", "volume_path", svc.volume_path, "/data")),
+    el("h2", null, "Deployments"),
+    el("div", { class: "card" },
+      deps.length ? el("table", null, deps.slice(0, 10).map(d => el("tr", null,
+        el("td", null, el("code", null, d.id)), el("td", null, pill(d.status)), el("td", { class: "dim" }, when(d.created_at)),
+        el("td", { class: "dim" }, d.error || ""),
+        el("td", { style: "text-align:right" }, d.artifact && d.status !== "active" ? el("button", { class: "link", onclick: act(async () => { await api("POST", "/deployments/" + d.id + "/redeploy"); route(); }) }, "Roll back to this") : null)))) :
+        el("span", { class: "dim" }, "None yet.")),
+    el("h2", null, shown ? "Log of " + shown.id : "Log"), logBox);
+
+  if (!shown) return;
+  let offset = 0, last = shown.status;
+  const poll = async () => {
+    try {
+      const chunk = await api("GET", "/deployments/" + shown.id + "/logs?offset=" + offset);
+      if (chunk.data) { const stick = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 20; logBox.append(chunk.data); if (stick) logBox.scrollTop = logBox.scrollHeight; }
+      offset = chunk.next_offset;
+      if (chunk.status !== last) { stopTimer(); route(); }
+    } catch (e) { stopTimer(); }
+  };
+  await poll();
+  timer = setInterval(poll, 1500);
+}
+
+async function route() {
+  stopTimer(); fail();
+  document.getElementById("signout").hidden = !token;
+  if (!token) return loginView();
+  const [, kind, id] = location.hash.split("/");
+  try {
+    if (kind === "p" && id) await projectView(id);
+    else if (kind === "s" && id) await serviceView(id);
+    else await projectsView();
+  } catch (e) { fail(e); }
+}
+window.addEventListener("hashchange", route);
+route();
+</script>
+</body>
+</html>

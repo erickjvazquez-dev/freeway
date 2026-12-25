@@ -1,0 +1,598 @@
+//! The deploy pipeline: fetch the source, build it, start it, wait until it
+//! answers, then switch traffic over and stop the version it replaces. The old
+//! version keeps serving until the new one is healthy, and stays if it never is.
+
+use super::{
+    runtime::{logline, Launch},
+    AppState,
+};
+use crate::{
+    detect,
+    model::{Deployment, Environment, Project, Service},
+    vars,
+};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// Uploads may not unpack to more than this, whatever their compressed size.
+const MAX_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+fn es(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// Unpack a gzipped tarball. Only plain files and folders are written, and
+/// nothing lands outside `dst`.
+pub fn extract(tarball: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(es)?;
+    let file = std::fs::File::open(tarball).map_err(es)?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut total = 0u64;
+    for entry in archive
+        .entries()
+        .map_err(|e| format!("not a valid upload: {e}"))?
+    {
+        let mut entry = entry.map_err(|e| format!("not a valid upload: {e}"))?;
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_dir()) {
+            continue;
+        }
+        total += entry.size();
+        if total > MAX_UNPACKED_BYTES {
+            return Err("the upload unpacks to more than 2 GiB".into());
+        }
+        entry
+            .unpack_in(dst)
+            .map_err(|e| format!("could not unpack the upload: {e}"))?;
+    }
+    Ok(())
+}
+
+async fn clone_repo(st: &AppState, svc: &Service, dst: &Path, log: &Path) -> Result<(), String> {
+    let url = svc
+        .repo
+        .as_deref()
+        .ok_or("this service has no repository")?;
+    let mut c = tokio::process::Command::new("git");
+    c.args(["clone", "--depth", "1"]);
+    if let Some(branch) = &svc.branch {
+        c.args(["--branch", branch]);
+    }
+    c.arg("--").arg(url).arg(dst);
+    c.env("GIT_TERMINAL_PROMPT", "0");
+    let out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .map_err(es)?;
+    let err = out.try_clone().map_err(es)?;
+    c.stdin(std::process::Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(Duration::from_secs(600), c.status())
+        .await
+        .map_err(|_| "git clone timed out")?
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if !status.success() {
+        return Err("git clone failed".into());
+    }
+    let _ = std::fs::remove_dir_all(dst.join(".git"));
+    let _ = st;
+    Ok(())
+}
+
+/// The environment a deployment runs with: variables ferro provides, then the
+/// service's own, with `${{service.KEY}}` references resolved.
+pub fn resolve_env(
+    st: &AppState,
+    svc: &Service,
+    proj: &Project,
+    env: &Environment,
+    port: u16,
+) -> Vec<(String, String)> {
+    let siblings = st.db.services(&proj.id).unwrap_or_default();
+    let lookup = |service: &str, key: &str| -> Option<String> {
+        let other = siblings.iter().find(|s| s.name == service)?;
+        match key {
+            "FERRO_PRIVATE_DOMAIN" => Some(other.name.clone()),
+            "FERRO_PUBLIC_DOMAIN" => Some(st.default_host(other, proj, env)),
+            _ => st.db.variables(&other.id, &env.id).ok()?.get(key).cloned(),
+        }
+    };
+    let mut out = BTreeMap::new();
+    out.insert("FERRO_PROJECT_NAME".to_string(), proj.name.clone());
+    out.insert("FERRO_SERVICE_NAME".to_string(), svc.name.clone());
+    out.insert("FERRO_ENVIRONMENT_NAME".to_string(), env.name.clone());
+    out.insert(
+        "FERRO_PUBLIC_DOMAIN".to_string(),
+        st.default_host(svc, proj, env),
+    );
+    out.insert("FERRO_PRIVATE_DOMAIN".to_string(), svc.name.clone());
+    for (k, v) in st.db.variables(&svc.id, &env.id).unwrap_or_default() {
+        out.insert(k, vars::interpolate(&v, &lookup));
+    }
+    // Last, so the app always listens where ferro will look for it.
+    out.insert("PORT".to_string(), port.to_string());
+    out.into_iter().collect()
+}
+
+fn free_port() -> Result<u16, String> {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .map_err(|e| format!("no free port: {e}"))
+}
+
+/// Start a deployment from its artifact. Returns the local port it listens on.
+async fn launch(
+    st: &AppState,
+    dep: &Deployment,
+    svc: &Service,
+    proj: &Project,
+    env: &Environment,
+    artifact: &str,
+) -> Result<u16, String> {
+    let host_port = free_port()?;
+    let internal_port = svc.port.unwrap_or(8080);
+    let docker = st.runtime.is_docker();
+    let mut envs = resolve_env(
+        st,
+        svc,
+        proj,
+        env,
+        if docker { internal_port } else { host_port },
+    );
+
+    let (artifact, start, static_site, volume) = if docker {
+        let volume = svc
+            .volume_path
+            .clone()
+            .map(|mount| (format!("ferro-{}-{}", svc.id, env.name), mount));
+        (
+            artifact.to_string(),
+            svc.start_command.clone(),
+            false,
+            volume,
+        )
+    } else {
+        let dir = st.build_dir(artifact);
+        if !dir.is_dir() {
+            return Err(
+                "the build this deployment ran from is no longer stored; deploy again".into(),
+            );
+        }
+        let plan = detect::detect(&dir, svc.start_command.as_deref(), None)?;
+        if svc.volume_path.is_some() {
+            let vol = st
+                .cfg
+                .data_dir
+                .join("volumes")
+                .join(format!("{}-{}", svc.id, env.name));
+            std::fs::create_dir_all(&vol).map_err(es)?;
+            envs.push((
+                "FERRO_VOLUME_DIR".into(),
+                vol.to_string_lossy().into_owned(),
+            ));
+        }
+        let static_site = plan.kind == "static" && plan.start.is_none();
+        (
+            dir.to_string_lossy().into_owned(),
+            plan.start,
+            static_site,
+            None,
+        )
+    };
+
+    st.runtime
+        .launch(Launch {
+            dep_id: dep.id.clone(),
+            artifact,
+            start,
+            static_site,
+            env: envs,
+            host_port,
+            internal_port,
+            network: format!("ferro-{}-{}", proj.id, env.name),
+            alias: svc.name.clone(),
+            volume,
+            log: st.log_path(&dep.id),
+        })
+        .await?;
+    Ok(host_port)
+}
+
+async fn tcp_open(port: u16) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+/// Wait until the new deployment answers.
+///
+/// With a health check path, it must return a status below 400. Without one, a
+/// process must accept a TCP connection. A container's published port accepts
+/// connections before the app inside is listening, so a container must answer
+/// an HTTP request, or (for services that do not speak HTTP, such as a
+/// database) stay up for 15 seconds.
+async fn wait_healthy(
+    st: &AppState,
+    dep_id: &str,
+    port: u16,
+    path: Option<&str>,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let limit = Duration::from_secs(st.cfg.health_timeout_secs);
+    loop {
+        if !st.runtime.is_running(dep_id).await {
+            return Err("the app exited while starting; see its logs".into());
+        }
+        let http = |p: &str| {
+            st.http
+                .get(format!("http://127.0.0.1:{port}{p}"))
+                .timeout(Duration::from_secs(3))
+                .send()
+        };
+        let healthy = match path {
+            Some(p) => matches!(http(p).await, Ok(r) if r.status().as_u16() < 400),
+            None if !st.runtime.is_docker() => tcp_open(port).await,
+            None => {
+                http("/").await.is_ok()
+                    || (started.elapsed() > Duration::from_secs(15) && tcp_open(port).await)
+            }
+        };
+        if healthy {
+            return Ok(());
+        }
+        if started.elapsed() > limit {
+            return Err(match path {
+                Some(p) => format!("the health check on {p} did not pass within {} seconds", limit.as_secs()),
+                None => format!(
+                    "the app did not start listening on its port (the PORT variable) within {} seconds",
+                    limit.as_secs()
+                ),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// A deployment whose service was deleted while it was in progress must not
+/// start, or stay running if it already has.
+fn still_wanted(st: &AppState, dep_id: &str) -> Result<(), String> {
+    match st.db.deployment(dep_id) {
+        Ok(Some(_)) => Ok(()),
+        _ => Err("the service was deleted during this deployment".into()),
+    }
+}
+
+/// Stop deployments of a service that are still on their way to going live.
+pub async fn stop_in_flight(st: &AppState, service_id: &str) {
+    let in_flight = st
+        .db
+        .deployments_with_status(&["queued", "building", "deploying"])
+        .unwrap_or_default();
+    for dep in in_flight.iter().filter(|d| d.service_id == service_id) {
+        st.runtime.stop(&dep.id).await;
+    }
+}
+
+/// Delete stored builds of a service that no live deployment runs from.
+fn prune_builds(st: &AppState, service_id: &str) {
+    let keep = st.db.artifacts_in_use(service_id).unwrap_or_default();
+    for id in st.db.deployment_ids(service_id).unwrap_or_default() {
+        if !keep.contains(&id) {
+            let _ = std::fs::remove_dir_all(st.build_dir(&id));
+        }
+    }
+}
+
+async fn pipeline(
+    st: &Arc<AppState>,
+    dep: &Deployment,
+    tarball: Option<PathBuf>,
+) -> Result<(), String> {
+    let svc = st
+        .db
+        .service(&dep.service_id)
+        .map_err(es)?
+        .ok_or("the service was deleted")?;
+    let proj = st
+        .db
+        .project(&svc.project_id)
+        .map_err(es)?
+        .ok_or("the project was deleted")?;
+    let env = st
+        .db
+        .environment_by_id(&dep.environment_id)
+        .map_err(es)?
+        .ok_or("the environment was deleted")?;
+    let log = st.log_path(&dep.id);
+    let docker = st.runtime.is_docker();
+    st.db.set_status(&dep.id, "building", None).map_err(es)?;
+
+    let artifact = match dep.source.as_str() {
+        "image" => {
+            if !docker {
+                return Err("services that run a container image need the docker runtime".into());
+            }
+            svc.image.clone().ok_or("this service has no image")?
+        }
+        "redeploy" => dep
+            .artifact
+            .clone()
+            .ok_or("there is no earlier build to deploy again")?,
+        "upload" | "repo" => {
+            let src = st.build_dir(&dep.id);
+            if dep.source == "upload" {
+                let tarball = tarball.ok_or("the upload is missing")?;
+                logline(&log, "==> Unpacking the upload");
+                let (t, s) = (tarball.clone(), src.clone());
+                let unpacked = tokio::task::spawn_blocking(move || extract(&t, &s))
+                    .await
+                    .map_err(es)?;
+                let _ = std::fs::remove_file(&tarball);
+                unpacked?;
+            } else {
+                logline(
+                    &log,
+                    &format!("==> Cloning {}", svc.repo.as_deref().unwrap_or("")),
+                );
+                clone_repo(st, &svc, &src, &log).await?;
+            }
+            let plan = detect::detect(
+                &src,
+                svc.start_command.as_deref(),
+                svc.build_command.as_deref(),
+            )?;
+            logline(&log, &format!("==> Detected a {} app", plan.kind));
+            if docker {
+                let dockerfile = match &plan.dockerfile {
+                    Some(text) => {
+                        // Kept outside the build context so it is not copied into the image.
+                        let path = st
+                            .cfg
+                            .data_dir
+                            .join("builds")
+                            .join(format!("{}.Dockerfile", dep.id));
+                        std::fs::write(&path, text).map_err(es)?;
+                        path
+                    }
+                    None => src.join("Dockerfile"),
+                };
+                let tag = format!("ferro/{}:{}", svc.id, dep.id);
+                logline(&log, "==> Building the image");
+                let built = st.runtime.build_image(&src, &dockerfile, &tag, &log).await;
+                let _ = std::fs::remove_dir_all(&src);
+                if plan.dockerfile.is_some() {
+                    let _ = std::fs::remove_file(&dockerfile);
+                }
+                built?;
+                tag
+            } else {
+                let build_env = resolve_env(st, &svc, &proj, &env, 0);
+                for step in [&plan.install, &plan.build].into_iter().flatten() {
+                    logline(&log, &format!("==> {step}"));
+                    st.runtime.run_step(step, &src, &build_env, &log).await?;
+                }
+                dep.id.clone()
+            }
+        }
+        other => return Err(format!("unknown deployment source {other:?}")),
+    };
+    st.db.set_artifact(&dep.id, &artifact).map_err(es)?;
+
+    st.db.set_status(&dep.id, "deploying", None).map_err(es)?;
+    logline(&log, "==> Starting");
+    still_wanted(st, &dep.id)?;
+    let port = launch(st, dep, &svc, &proj, &env, &artifact).await?;
+    st.db.set_port(&dep.id, port).map_err(es)?;
+    wait_healthy(st, &dep.id, port, svc.healthcheck_path.as_deref()).await?;
+    still_wanted(st, &dep.id)?;
+
+    // Healthy: send traffic to it, then stop what it replaces.
+    let previous = st
+        .db
+        .active_for_service(&svc.id, Some(&env.id))
+        .map_err(es)?;
+    st.db.set_status(&dep.id, "active", None).map_err(es)?;
+    for old in &previous {
+        st.db.set_status(&old.id, "removed", None).map_err(es)?;
+    }
+    st.rebuild_routes();
+    for old in &previous {
+        st.runtime.stop(&old.id).await;
+    }
+    logline(
+        &log,
+        &format!(
+            "==> Live at {}",
+            st.public_url(&st.default_host(&svc, &proj, &env))
+        ),
+    );
+    prune_builds(st, &svc.id);
+    Ok(())
+}
+
+/// Run one deployment to the end. Never panics the server: a failure is
+/// recorded on the deployment and in its log.
+pub async fn run(st: Arc<AppState>, dep: Deployment, tarball: Option<PathBuf>) {
+    let lock = st.deploy_lock(&dep.service_id, &dep.environment_id);
+    let _one_at_a_time = lock.lock().await;
+    if let Err(error) = pipeline(&st, &dep, tarball.clone()).await {
+        logline(
+            &st.log_path(&dep.id),
+            &format!("==> Deployment failed: {error}"),
+        );
+        st.runtime.stop(&dep.id).await;
+        let _ = st.db.set_status(&dep.id, "failed", Some(&error));
+        if let Some(t) = tarball {
+            let _ = std::fs::remove_file(t);
+        }
+        prune_builds(&st, &dep.service_id);
+        // Its service is gone: nothing will ever clean up after this deployment.
+        if !matches!(st.db.deployment(&dep.id), Ok(Some(_))) {
+            let _ = std::fs::remove_dir_all(st.build_dir(&dep.id));
+            let _ = std::fs::remove_file(st.log_path(&dep.id));
+        }
+    }
+}
+
+/// Stop every active deployment of a service (in one environment, or all).
+pub async fn stop_service(st: &AppState, service_id: &str, env_id: Option<&str>) {
+    for dep in st
+        .db
+        .active_for_service(service_id, env_id)
+        .unwrap_or_default()
+    {
+        let _ = st.db.set_status(&dep.id, "removed", None);
+        st.rebuild_routes();
+        st.runtime.stop(&dep.id).await;
+        logline(&st.log_path(&dep.id), "==> Stopped");
+    }
+    st.rebuild_routes();
+}
+
+/// After a server restart: fail deployments that were cut off mid-way and
+/// bring back the ones that were live.
+pub async fn reconcile(st: &Arc<AppState>) {
+    for dep in st
+        .db
+        .deployments_with_status(&["queued", "building", "deploying"])
+        .unwrap_or_default()
+    {
+        st.runtime.stop(&dep.id).await;
+        let _ = st.db.set_status(
+            &dep.id,
+            "failed",
+            Some("the server restarted during this deployment"),
+        );
+    }
+    for dep in st
+        .db
+        .deployments_with_status(&["active"])
+        .unwrap_or_default()
+    {
+        let revived = if st.runtime.is_docker() {
+            st.runtime.is_running(&dep.id).await || st.runtime.restart_existing(&dep.id).await
+        } else {
+            relaunch(st, &dep).await.is_ok()
+        };
+        if !revived {
+            let _ = st.db.set_status(
+                &dep.id,
+                "crashed",
+                Some("could not be restarted with the server"),
+            );
+        }
+    }
+    st.rebuild_routes();
+}
+
+async fn relaunch(st: &Arc<AppState>, dep: &Deployment) -> Result<(), String> {
+    let svc = st
+        .db
+        .service(&dep.service_id)
+        .map_err(es)?
+        .ok_or("service gone")?;
+    let proj = st
+        .db
+        .project(&svc.project_id)
+        .map_err(es)?
+        .ok_or("project gone")?;
+    let env = st
+        .db
+        .environment_by_id(&dep.environment_id)
+        .map_err(es)?
+        .ok_or("environment gone")?;
+    let artifact = dep.artifact.clone().ok_or("no artifact")?;
+    logline(&st.log_path(&dep.id), "==> Restarting with the server");
+    let port = launch(st, dep, &svc, &proj, &env, &artifact).await?;
+    st.db.set_port(&dep.id, port).map_err(es)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn tarball(
+        dir: &Path,
+        build: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<std::fs::File>>),
+    ) -> PathBuf {
+        let path = dir.join("up.tgz");
+        let gz = flate2::write::GzEncoder::new(
+            std::fs::File::create(&path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let mut b = tar::Builder::new(gz);
+        build(&mut b);
+        b.into_inner().unwrap().finish().unwrap().flush().unwrap();
+        path
+    }
+
+    fn add(
+        b: &mut tar::Builder<flate2::write::GzEncoder<std::fs::File>>,
+        name: &[u8],
+        kind: tar::EntryType,
+        body: &[u8],
+    ) {
+        let mut h = tar::Header::new_gnu();
+        // Written raw, so the test can use names the builder itself would refuse.
+        h.as_old_mut().name[..name.len()].copy_from_slice(name);
+        h.set_entry_type(kind);
+        h.set_size(body.len() as u64);
+        h.set_mode(0o644);
+        if kind == tar::EntryType::Symlink {
+            h.set_link_name("/etc/passwd").unwrap();
+        }
+        h.set_cksum();
+        b.append(&h, body).unwrap();
+    }
+
+    #[test]
+    fn extract_keeps_files_inside_the_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tarball(tmp.path(), |b| {
+            add(b, b"ok/index.html", tar::EntryType::Regular, b"hi");
+            add(b, b"../escaped.txt", tar::EntryType::Regular, b"bad");
+            add(b, b"link", tar::EntryType::Symlink, b"");
+        });
+        let dst = tmp.path().join("out");
+        // An entry that points outside is either skipped or refused; it is never written.
+        let _ = extract(&t, &dst);
+        assert!(!tmp.path().join("escaped.txt").exists());
+        assert!(!dst.join("link").exists());
+    }
+
+    #[test]
+    fn extract_unpacks_a_normal_upload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tarball(tmp.path(), |b| {
+            add(b, b"a/b.txt", tar::EntryType::Regular, b"hello")
+        });
+        let dst = tmp.path().join("out");
+        extract(&t, &dst).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst.join("a/b.txt")).unwrap(),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn extract_rejects_garbage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("junk.tgz");
+        std::fs::write(&p, b"this is not a tarball").unwrap();
+        assert!(extract(&p, &tmp.path().join("out")).is_err());
+    }
+}

@@ -1,0 +1,489 @@
+//! SQLite storage. Every query is short, so one connection behind a mutex is enough.
+
+use crate::model::*;
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Mutex, MutexGuard},
+};
+
+type R<T> = rusqlite::Result<T>;
+
+pub struct Db(Mutex<Connection>);
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn new_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
+}
+
+const SCHEMA: &str = "
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS tokens(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS projects(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS environments(
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, UNIQUE(project_id, name));
+CREATE TABLE IF NOT EXISTS services(
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, image TEXT, repo TEXT, branch TEXT, start_command TEXT, build_command TEXT,
+  port INTEGER, healthcheck_path TEXT, volume_path TEXT, created_at INTEGER NOT NULL,
+  UNIQUE(project_id, name));
+CREATE TABLE IF NOT EXISTS variables(
+  service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+  environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(service_id, environment_id, key));
+CREATE TABLE IF NOT EXISTS deployments(
+  id TEXT PRIMARY KEY,
+  service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+  environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  status TEXT NOT NULL, source TEXT NOT NULL, artifact TEXT, host_port INTEGER, error TEXT,
+  created_at INTEGER NOT NULL, finished_at INTEGER);
+CREATE INDEX IF NOT EXISTS deployments_by_service ON deployments(service_id, environment_id, created_at);
+CREATE TABLE IF NOT EXISTS domains(
+  id TEXT PRIMARY KEY,
+  service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+  environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  host TEXT NOT NULL UNIQUE);
+";
+
+const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at";
+const DEP: &str =
+    "id,service_id,environment_id,status,source,artifact,host_port,error,created_at,finished_at";
+
+fn project_row(r: &Row) -> R<Project> {
+    Ok(Project {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        created_at: r.get(2)?,
+    })
+}
+
+fn env_row(r: &Row) -> R<Environment> {
+    Ok(Environment {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        name: r.get(2)?,
+    })
+}
+
+fn service_row(r: &Row) -> R<Service> {
+    Ok(Service {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        name: r.get(2)?,
+        image: r.get(3)?,
+        repo: r.get(4)?,
+        branch: r.get(5)?,
+        start_command: r.get(6)?,
+        build_command: r.get(7)?,
+        port: r.get(8)?,
+        healthcheck_path: r.get(9)?,
+        volume_path: r.get(10)?,
+        created_at: r.get(11)?,
+    })
+}
+
+fn deployment_row(r: &Row) -> R<Deployment> {
+    Ok(Deployment {
+        id: r.get(0)?,
+        service_id: r.get(1)?,
+        environment_id: r.get(2)?,
+        status: r.get(3)?,
+        source: r.get(4)?,
+        artifact: r.get(5)?,
+        host_port: r.get(6)?,
+        error: r.get(7)?,
+        created_at: r.get(8)?,
+        finished_at: r.get(9)?,
+    })
+}
+
+fn domain_row(r: &Row) -> R<Domain> {
+    Ok(Domain {
+        id: r.get(0)?,
+        service_id: r.get(1)?,
+        environment_id: r.get(2)?,
+        host: r.get(3)?,
+    })
+}
+
+impl Db {
+    pub fn open(path: &Path) -> R<Self> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Db(Mutex::new(conn)))
+    }
+
+    fn c(&self) -> MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn list<T>(&self, sql: &str, p: impl rusqlite::Params, f: fn(&Row) -> R<T>) -> R<Vec<T>> {
+        let c = self.c();
+        let mut stmt = c.prepare(sql)?;
+        let rows = stmt.query_map(p, f)?.collect();
+        rows
+    }
+
+    fn one<T>(&self, sql: &str, p: impl rusqlite::Params, f: fn(&Row) -> R<T>) -> R<Option<T>> {
+        self.c().query_row(sql, p, f).optional()
+    }
+
+    // Tokens. Only a SHA-256 hash of each token is stored.
+
+    pub fn token_count(&self) -> R<i64> {
+        self.c()
+            .query_row("SELECT COUNT(*) FROM tokens", [], |r| r.get(0))
+    }
+
+    pub fn insert_token(&self, name: &str, hash: &str) -> R<()> {
+        self.c()
+            .execute(
+                "INSERT INTO tokens VALUES(?,?,?,?)",
+                params![new_id(), name, hash, now()],
+            )
+            .map(|_| ())
+    }
+
+    pub fn token_valid(&self, hash: &str) -> bool {
+        self.c()
+            .query_row("SELECT 1 FROM tokens WHERE hash=?", [hash], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    // Projects and environments.
+
+    pub fn create_project(&self, name: &str) -> R<Project> {
+        let p = Project {
+            id: new_id(),
+            name: name.into(),
+            created_at: now(),
+        };
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO projects VALUES(?,?,?)",
+            params![p.id, p.name, p.created_at],
+        )?;
+        tx.execute(
+            "INSERT INTO environments VALUES(?,?,'production')",
+            params![new_id(), p.id],
+        )?;
+        tx.commit()?;
+        Ok(p)
+    }
+
+    pub fn projects(&self) -> R<Vec<Project>> {
+        self.list(
+            "SELECT id,name,created_at FROM projects ORDER BY name",
+            [],
+            project_row,
+        )
+    }
+
+    /// Look a project up by id or by name.
+    pub fn project(&self, key: &str) -> R<Option<Project>> {
+        self.one(
+            "SELECT id,name,created_at FROM projects WHERE id=?1 OR name=?1",
+            [key],
+            project_row,
+        )
+    }
+
+    pub fn delete_project(&self, id: &str) -> R<()> {
+        self.c()
+            .execute("DELETE FROM projects WHERE id=?", [id])
+            .map(|_| ())
+    }
+
+    pub fn environments(&self, project_id: &str) -> R<Vec<Environment>> {
+        self.list(
+            "SELECT id,project_id,name FROM environments WHERE project_id=? ORDER BY name",
+            [project_id],
+            env_row,
+        )
+    }
+
+    pub fn environment(&self, project_id: &str, name: &str) -> R<Option<Environment>> {
+        self.one(
+            "SELECT id,project_id,name FROM environments WHERE project_id=? AND name=?",
+            [project_id, name],
+            env_row,
+        )
+    }
+
+    pub fn environment_by_id(&self, id: &str) -> R<Option<Environment>> {
+        self.one(
+            "SELECT id,project_id,name FROM environments WHERE id=?",
+            [id],
+            env_row,
+        )
+    }
+
+    pub fn create_environment(&self, project_id: &str, name: &str) -> R<Environment> {
+        let e = Environment {
+            id: new_id(),
+            project_id: project_id.into(),
+            name: name.into(),
+        };
+        self.c().execute(
+            "INSERT INTO environments VALUES(?,?,?)",
+            params![e.id, e.project_id, e.name],
+        )?;
+        Ok(e)
+    }
+
+    // Services.
+
+    pub fn insert_service(&self, s: &Service) -> R<()> {
+        self.c()
+            .execute(
+                &format!("INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"),
+                params![
+                    s.id,
+                    s.project_id,
+                    s.name,
+                    s.image,
+                    s.repo,
+                    s.branch,
+                    s.start_command,
+                    s.build_command,
+                    s.port,
+                    s.healthcheck_path,
+                    s.volume_path,
+                    s.created_at
+                ],
+            )
+            .map(|_| ())
+    }
+
+    pub fn update_service(&self, s: &Service) -> R<()> {
+        self.c()
+            .execute(
+                "UPDATE services SET name=?,image=?,repo=?,branch=?,start_command=?,build_command=?,
+                 port=?,healthcheck_path=?,volume_path=? WHERE id=?",
+                params![
+                    s.name, s.image, s.repo, s.branch, s.start_command, s.build_command, s.port,
+                    s.healthcheck_path, s.volume_path, s.id
+                ],
+            )
+            .map(|_| ())
+    }
+
+    pub fn services(&self, project_id: &str) -> R<Vec<Service>> {
+        self.list(
+            &format!("SELECT {SVC} FROM services WHERE project_id=? ORDER BY name"),
+            [project_id],
+            service_row,
+        )
+    }
+
+    pub fn service(&self, id: &str) -> R<Option<Service>> {
+        self.one(
+            &format!("SELECT {SVC} FROM services WHERE id=?"),
+            [id],
+            service_row,
+        )
+    }
+
+    pub fn delete_service(&self, id: &str) -> R<()> {
+        self.c()
+            .execute("DELETE FROM services WHERE id=?", [id])
+            .map(|_| ())
+    }
+
+    // Variables.
+
+    pub fn variables(&self, service_id: &str, env_id: &str) -> R<BTreeMap<String, String>> {
+        let rows = self.list(
+            "SELECT key,value FROM variables WHERE service_id=? AND environment_id=?",
+            [service_id, env_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        Ok(rows.into_iter().collect())
+    }
+
+    pub fn update_variables(&self, service_id: &str, env_id: &str, u: &VariablesUpdate) -> R<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        for key in &u.unset {
+            tx.execute(
+                "DELETE FROM variables WHERE service_id=? AND environment_id=? AND key=?",
+                params![service_id, env_id, key],
+            )?;
+        }
+        for (key, value) in &u.set {
+            tx.execute(
+                "INSERT INTO variables VALUES(?,?,?,?)
+                 ON CONFLICT(service_id,environment_id,key) DO UPDATE SET value=excluded.value",
+                params![service_id, env_id, key, value],
+            )?;
+        }
+        tx.commit()
+    }
+
+    // Deployments.
+
+    pub fn create_deployment(
+        &self,
+        service_id: &str,
+        env_id: &str,
+        source: &str,
+        artifact: Option<&str>,
+    ) -> R<Deployment> {
+        let d = Deployment {
+            id: new_id(),
+            service_id: service_id.into(),
+            environment_id: env_id.into(),
+            status: "queued".into(),
+            source: source.into(),
+            artifact: artifact.map(str::to_string),
+            host_port: None,
+            error: None,
+            created_at: now(),
+            finished_at: None,
+        };
+        self.c().execute(
+            &format!("INSERT INTO deployments({DEP}) VALUES(?,?,?,?,?,?,NULL,NULL,?,NULL)"),
+            params![
+                d.id,
+                d.service_id,
+                d.environment_id,
+                d.status,
+                d.source,
+                d.artifact,
+                d.created_at
+            ],
+        )?;
+        Ok(d)
+    }
+
+    pub fn deployment(&self, id: &str) -> R<Option<Deployment>> {
+        self.one(
+            &format!("SELECT {DEP} FROM deployments WHERE id=?"),
+            [id],
+            deployment_row,
+        )
+    }
+
+    /// Newest first.
+    pub fn deployments(&self, service_id: &str, env_id: &str, limit: u32) -> R<Vec<Deployment>> {
+        self.list(
+            &format!(
+                "SELECT {DEP} FROM deployments WHERE service_id=? AND environment_id=?
+                 ORDER BY created_at DESC, rowid DESC LIMIT ?"
+            ),
+            params![service_id, env_id, limit],
+            deployment_row,
+        )
+    }
+
+    pub fn deployments_with_status(&self, statuses: &[&str]) -> R<Vec<Deployment>> {
+        let marks = vec!["?"; statuses.len()].join(",");
+        self.list(
+            &format!("SELECT {DEP} FROM deployments WHERE status IN ({marks}) ORDER BY created_at"),
+            rusqlite::params_from_iter(statuses.iter()),
+            deployment_row,
+        )
+    }
+
+    pub fn active_for_service(&self, service_id: &str, env_id: Option<&str>) -> R<Vec<Deployment>> {
+        self.list(
+            &format!(
+                "SELECT {DEP} FROM deployments WHERE service_id=?1 AND status='active'
+                 AND (?2 IS NULL OR environment_id=?2)"
+            ),
+            params![service_id, env_id],
+            deployment_row,
+        )
+    }
+
+    pub fn set_status(&self, id: &str, status: &str, error: Option<&str>) -> R<()> {
+        let finished = matches!(status, "active" | "failed" | "removed" | "crashed").then(now);
+        self.c()
+            .execute(
+                "UPDATE deployments SET status=?, error=COALESCE(?,error), finished_at=COALESCE(?,finished_at) WHERE id=?",
+                params![status, error, finished, id],
+            )
+            .map(|_| ())
+    }
+
+    pub fn set_artifact(&self, id: &str, artifact: &str) -> R<()> {
+        self.c()
+            .execute(
+                "UPDATE deployments SET artifact=? WHERE id=?",
+                params![artifact, id],
+            )
+            .map(|_| ())
+    }
+
+    pub fn set_port(&self, id: &str, port: u16) -> R<()> {
+        self.c()
+            .execute(
+                "UPDATE deployments SET host_port=? WHERE id=?",
+                params![port, id],
+            )
+            .map(|_| ())
+    }
+
+    /// Build ids of this service that a finished deployment no longer needs.
+    pub fn artifacts_in_use(&self, service_id: &str) -> R<Vec<String>> {
+        self.list(
+            "SELECT DISTINCT artifact FROM deployments WHERE service_id=? AND artifact IS NOT NULL
+             AND status IN ('queued','building','deploying','active')",
+            [service_id],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn deployment_ids(&self, service_id: &str) -> R<Vec<String>> {
+        self.list(
+            "SELECT id FROM deployments WHERE service_id=?",
+            [service_id],
+            |r| r.get(0),
+        )
+    }
+
+    // Domains.
+
+    pub fn domains(&self, service_id: &str, env_id: &str) -> R<Vec<Domain>> {
+        self.list(
+            "SELECT id,service_id,environment_id,host FROM domains WHERE service_id=? AND environment_id=? ORDER BY host",
+            [service_id, env_id],
+            domain_row,
+        )
+    }
+
+    pub fn add_domain(&self, service_id: &str, env_id: &str, host: &str) -> R<Domain> {
+        let d = Domain {
+            id: new_id(),
+            service_id: service_id.into(),
+            environment_id: env_id.into(),
+            host: host.into(),
+        };
+        self.c().execute(
+            "INSERT INTO domains VALUES(?,?,?,?)",
+            params![d.id, d.service_id, d.environment_id, d.host],
+        )?;
+        Ok(d)
+    }
+
+    pub fn delete_domain(&self, id: &str) -> R<usize> {
+        self.c().execute("DELETE FROM domains WHERE id=?", [id])
+    }
+}

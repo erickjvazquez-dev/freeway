@@ -1,0 +1,480 @@
+//! End-to-end tests. Each one starts a real `ferro server` (process runtime,
+//! so nothing else needs to be installed), then drives it with the real CLI
+//! and plain HTTP, the way a user would.
+
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+const BIN: &str = env!("CARGO_BIN_EXE_ferro");
+
+struct Server {
+    child: Child,
+    dir: tempfile::TempDir,
+    api: String,
+    proxy: String,
+    token: String,
+    http: reqwest::blocking::Client,
+}
+
+impl Server {
+    fn start() -> Server {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let child = Command::new(BIN)
+            .args([
+                "server",
+                "--api-addr",
+                "127.0.0.1:0",
+                "--proxy-addr",
+                "127.0.0.1:0",
+            ])
+            .args([
+                "--runtime",
+                "process",
+                "--health-timeout",
+                "20",
+                "--data-dir",
+            ])
+            .arg(&data)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let info: Value = loop {
+            if let Ok(text) = std::fs::read_to_string(data.join("server.json")) {
+                if let Ok(v) = serde_json::from_str(&text) {
+                    break v;
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the server did not start"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        Server {
+            child,
+            api: format!("http://{}", info["api"].as_str().unwrap()),
+            proxy: format!("http://{}", info["proxy"].as_str().unwrap()),
+            token: std::fs::read_to_string(data.join("admin-token")).unwrap(),
+            http: reqwest::blocking::Client::new(),
+            dir,
+        }
+    }
+
+    fn data(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    /// A folder to deploy from, holding the given files.
+    fn app(&self, name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let app = self.dir.path().join(name);
+        std::fs::create_dir_all(&app).unwrap();
+        for (file, body) in files {
+            std::fs::write(app.join(file), body).unwrap();
+        }
+        app
+    }
+
+    fn cli(&self, cwd: &Path, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .args(args)
+            .current_dir(cwd)
+            .env("FERRO_CONFIG_DIR", self.dir.path().join("config"))
+            .env_remove("FERRO_SERVER")
+            .env_remove("FERRO_TOKEN")
+            .output()
+            .unwrap()
+    }
+
+    /// Run a CLI command that must succeed; returns what it printed.
+    fn ok(&self, cwd: &Path, args: &[&str]) -> String {
+        let out = self.cli(cwd, args);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success(),
+            "`ferro {}` failed:\n{text}",
+            args.join(" ")
+        );
+        text
+    }
+
+    fn login(&self) {
+        let data = self.data();
+        self.ok(
+            self.dir.path(),
+            &["login", "--data-dir", data.to_str().unwrap()],
+        );
+    }
+
+    fn api(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let mut req = self
+            .http
+            .request(
+                method.parse().unwrap(),
+                format!("{}/api/v1{path}", self.api),
+            )
+            .bearer_auth(&self.token);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let res = req.send().unwrap();
+        (res.status().as_u16(), res.json().unwrap_or(Value::Null))
+    }
+
+    /// Fetch a path through the proxy as if the browser had asked for `host`.
+    fn site(&self, host: &str, path: &str) -> (u16, String) {
+        let res = self
+            .http
+            .get(format!("{}{path}", self.proxy))
+            .header("Host", host)
+            .send()
+            .unwrap();
+        (res.status().as_u16(), res.text().unwrap())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Deleting the projects stops the apps; killing the server alone would leave them running.
+        if let (200, Value::Array(projects)) = self.api("GET", "/projects", None) {
+            for p in projects {
+                self.api(
+                    "DELETE",
+                    &format!("/projects/{}", p["id"].as_str().unwrap()),
+                    None,
+                );
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn deploy_update_configure_and_stop() {
+    let s = Server::start();
+    s.login();
+    let app = s.app(
+        "site",
+        &[("index.html", "version one"), ("about.html", "about")],
+    );
+
+    s.ok(&app, &["init", "demo"]);
+    let out = s.ok(&app, &["up"]);
+    assert!(out.contains("Detected a static app"), "{out}");
+    assert!(out.contains("Live at http://site.demo.localhost"), "{out}");
+    assert_eq!(
+        s.site("site.demo.localhost", "/"),
+        (200, "version one".into())
+    );
+    assert_eq!(
+        s.site("SITE.demo.localhost:1234", "/about.html"),
+        (200, "about".into())
+    );
+    assert_eq!(s.site("site.demo.localhost", "/.ferro.json").0, 404);
+    assert_eq!(
+        s.site("site.demo.localhost", "/%2e%2e/%2e%2e/data/admin-token")
+            .0,
+        404
+    );
+
+    // A second deploy replaces the first, which is then stopped.
+    std::fs::write(app.join("index.html"), "version two").unwrap();
+    s.ok(&app, &["up"]);
+    assert_eq!(s.site("site.demo.localhost", "/").1, "version two");
+    let link: Value =
+        serde_json::from_str(&std::fs::read_to_string(app.join(".ferro.json")).unwrap()).unwrap();
+    let service = link["service"].as_str().unwrap().to_string();
+    let (_, deps) = s.api("GET", &format!("/services/{service}/deployments"), None);
+    let statuses: Vec<&str> = deps
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["active", "removed"]);
+    let first = deps[1]["id"].as_str().unwrap().to_string();
+    assert!(
+        !s.data().join("builds").join(&first).exists(),
+        "the replaced build should be pruned"
+    );
+
+    // Variables.
+    let out = s.ok(&app, &["variables", "set", "GREETING=hello world", "A=1"]);
+    assert!(out.contains("GREETING=hello world"), "{out}");
+    s.ok(&app, &["variables", "unset", "A"]);
+    let out = s.ok(&app, &["variables"]);
+    assert!(
+        out.contains("GREETING=hello world") && !out.contains("A=1"),
+        "{out}"
+    );
+    assert!(!s
+        .cli(&app, &["variables", "set", "BAD-KEY=1"])
+        .status
+        .success());
+
+    // A custom domain reaches the same app.
+    s.ok(&app, &["domain", "www.example.test"]);
+    assert_eq!(s.site("www.example.test", "/").1, "version two");
+    assert!(
+        !s.cli(&app, &["domain", "other.demo.localhost"])
+            .status
+            .success(),
+        "base-domain hosts are reserved"
+    );
+    s.ok(&app, &["domain", "www.example.test", "--remove"]);
+    assert_eq!(s.site("www.example.test", "/").0, 404);
+
+    let out = s.ok(&app, &["status"]);
+    assert!(out.contains("site") && out.contains("active"), "{out}");
+    assert!(s.ok(&app, &["logs"]).contains("Live at"));
+
+    // Stop, then bring the same build back without uploading again.
+    s.ok(&app, &["down"]);
+    assert_eq!(s.site("site.demo.localhost", "/").0, 404);
+    s.ok(&app, &["deploy"]);
+    assert_eq!(s.site("site.demo.localhost", "/").1, "version two");
+
+    // Deleting needs an explicit confirmation.
+    assert!(!s.cli(&app, &["delete", "--project"]).status.success());
+    s.ok(&app, &["delete", "--project", "--yes"]);
+    assert_eq!(s.site("site.demo.localhost", "/").0, 404);
+    assert_eq!(s.api("GET", "/projects", None).1, json!([]));
+}
+
+#[test]
+fn a_failed_deploy_leaves_the_old_version_serving() {
+    let s = Server::start();
+    s.login();
+    let app = s.app("web", &[("index.html", "still here")]);
+    s.ok(&app, &["init", "keep"]);
+    s.ok(&app, &["up"]);
+
+    // The next version's start command exits at once.
+    s.ok(&app, &["set", "--start", "exit 3"]);
+    let out = s.cli(&app, &["up"]);
+    assert!(
+        !out.status.success(),
+        "a deploy that never starts must fail"
+    );
+    let text = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(text.contains("failed"), "{text}");
+    assert_eq!(
+        s.site("web.keep.localhost", "/"),
+        (200, "still here".into())
+    );
+    let out = s.ok(&app, &["status"]);
+    assert!(out.contains("exited while starting"), "{out}");
+}
+
+#[test]
+fn environments_are_separate() {
+    let s = Server::start();
+    s.login();
+    let app = s.app("web", &[("index.html", "prod")]);
+    s.ok(&app, &["init", "multi"]);
+    s.ok(&app, &["up"]);
+    s.ok(&app, &["environment", "staging"]);
+    std::fs::write(app.join("index.html"), "staging").unwrap();
+    s.ok(&app, &["up"]);
+    assert_eq!(s.site("web.multi.localhost", "/").1, "prod");
+    assert_eq!(s.site("web.staging.multi.localhost", "/").1, "staging");
+    s.ok(&app, &["variables", "set", "ONLY=staging"]);
+    assert!(!s
+        .ok(&app, &["-e", "production", "variables"])
+        .contains("ONLY"));
+}
+
+#[test]
+fn the_api_refuses_bad_requests() {
+    let s = Server::start();
+    let anon = |path: &str, token: Option<&str>| {
+        let mut req = s.http.get(format!("{}{path}", s.api));
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        req.send().unwrap().status().as_u16()
+    };
+    assert_eq!(anon("/health", None), 200);
+    assert_eq!(anon("/api/v1/projects", None), 401);
+    assert_eq!(anon("/api/v1/projects", Some("ferro_wrong")), 401);
+    assert_eq!(anon("/api/v1/projects", Some("")), 401);
+
+    // The dashboard page is public but carries no data, and locks itself down.
+    let page = s.http.get(&s.api).send().unwrap();
+    let csp = page.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("frame-ancestors 'none'") && csp.contains("default-src 'none'"));
+    assert!(!page.text().unwrap().contains(&s.token));
+
+    for bad in [
+        "",
+        "Has Caps",
+        "-lead",
+        "a/b",
+        "../x",
+        "a.b",
+        &"x".repeat(41),
+    ] {
+        assert_eq!(
+            s.api("POST", "/projects", Some(json!({ "name": bad }))).0,
+            400,
+            "name {bad:?}"
+        );
+    }
+    let (code, project) = s.api("POST", "/projects", Some(json!({ "name": "p" })));
+    assert_eq!(code, 200);
+    assert_eq!(
+        s.api("POST", "/projects", Some(json!({ "name": "p" }))).0,
+        409
+    );
+    let pid = project["id"].as_str().unwrap();
+
+    let service = |body: Value| {
+        s.api("POST", &format!("/projects/{pid}/services"), Some(body))
+            .0
+    };
+    assert_eq!(
+        service(json!({ "name": "x", "image": "--privileged" })),
+        400
+    );
+    assert_eq!(service(json!({ "name": "x", "repo": "file:///etc" })), 400);
+    assert_eq!(
+        service(json!({ "name": "x", "repo": "ext::sh -c id" })),
+        400
+    );
+    assert_eq!(
+        service(json!({ "name": "x", "start_command": "a\nb" })),
+        400
+    );
+    assert_eq!(
+        service(json!({ "name": "x", "volume_path": "/a:/etc" })),
+        400
+    );
+    assert_eq!(service(json!({})), 400);
+    let (code, svc) = s.api(
+        "POST",
+        &format!("/projects/{pid}/services"),
+        Some(json!({ "name": "x" })),
+    );
+    assert_eq!(code, 200);
+    let sid = svc["id"].as_str().unwrap();
+
+    // Uploads must be gzip; garbage inside gzip fails the deployment, not the server.
+    let upload = |body: Vec<u8>| {
+        let res = s
+            .http
+            .post(format!("{}/api/v1/services/{sid}/upload", s.api))
+            .bearer_auth(&s.token)
+            .body(body)
+            .send()
+            .unwrap();
+        (res.status().as_u16(), res.json::<Value>().unwrap())
+    };
+    assert_eq!(upload(b"definitely not a tarball".to_vec()).0, 400);
+    let mut fake = vec![0x1f, 0x8b];
+    fake.extend_from_slice(&[0u8; 64]);
+    let (code, dep) = upload(fake);
+    assert_eq!(code, 200);
+    let dep_id = dep["id"].as_str().unwrap();
+    let started = Instant::now();
+    loop {
+        let (_, d) = s.api("GET", &format!("/deployments/{dep_id}"), None);
+        if d["status"] == "failed" {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "stuck in {}",
+            d["status"]
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    assert_eq!(
+        s.api("POST", &format!("/services/{sid}/deploy"), None).0,
+        400,
+        "nothing built yet"
+    );
+    assert_eq!(s.api("GET", "/services/nope", None).0, 404);
+    assert_eq!(s.api("GET", "/deployments/nope/logs", None).0, 404);
+    assert_eq!(
+        s.api("GET", &format!("/services/{sid}?environment=nope"), None)
+            .0,
+        404
+    );
+    assert_eq!(
+        s.api(
+            "PUT",
+            &format!("/services/{sid}/variables"),
+            Some(json!({ "set": { "A B": "1" } }))
+        )
+        .0,
+        400
+    );
+    assert_eq!(s.api("GET", "/no-such-endpoint", None).0, 404);
+
+    // The proxy answers unknown hosts itself and never forwards them anywhere.
+    assert_eq!(s.site("unknown.localhost", "/").0, 404);
+    assert_eq!(s.site("127.0.0.1", "/api/v1/projects").0, 404);
+}
+
+#[test]
+fn deleting_a_service_stops_a_deployment_in_progress() {
+    let s = Server::start();
+    s.login();
+    let app = s.app("web", &[("index.html", "never live")]);
+    s.ok(&app, &["init", "gone"]);
+    // The health check can never pass, so the deployment stays in progress
+    // with its app already listening.
+    s.ok(&app, &["up", "-d"]);
+    s.ok(&app, &["set", "--healthcheck", "/missing"]);
+    s.ok(&app, &["up", "-d"]);
+    let link: Value =
+        serde_json::from_str(&std::fs::read_to_string(app.join(".ferro.json")).unwrap()).unwrap();
+    let service = link["service"].as_str().unwrap().to_string();
+    let started = Instant::now();
+    let port = loop {
+        let (_, deps) = s.api("GET", &format!("/services/{service}/deployments"), None);
+        let newest = &deps[0];
+        if newest["status"] == "deploying" && newest["host_port"].is_u64() {
+            break newest["host_port"].as_u64().unwrap() as u16;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "never reached deploying: {newest}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let listening = || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+    let started = Instant::now();
+    while !listening() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the app never listened"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    s.ok(&app, &["delete", "--project", "--yes"]);
+    let started = Instant::now();
+    while listening() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the app outlived its deleted service"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

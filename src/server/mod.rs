@@ -1,0 +1,230 @@
+//! The ferro server: API and dashboard on one port, the reverse proxy that
+//! serves deployed apps on another.
+
+pub mod api;
+pub mod db;
+pub mod deploy;
+pub mod proxy;
+pub mod runtime;
+
+use crate::model::{Environment, Project, ServerInfo, Service};
+use db::Db;
+use runtime::Runtime;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock},
+};
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub data_dir: PathBuf,
+    pub api_addr: String,
+    pub proxy_addr: String,
+    /// Apps get `<service>.<project>.<base_domain>`.
+    pub base_domain: String,
+    /// `auto`, `docker` or `process`.
+    pub runtime: String,
+    pub container_cli: String,
+    pub health_timeout_secs: u64,
+    pub max_upload_mb: usize,
+}
+
+pub struct AppState {
+    pub cfg: Config,
+    pub db: Db,
+    pub runtime: Runtime,
+    pub proxy_port: u16,
+    /// Hostname to the local port of the deployment that serves it.
+    pub routes: RwLock<HashMap<String, u16>>,
+    pub http: reqwest::Client,
+    /// One lock per service and environment, so its deployments run one at a time.
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+pub fn hash_token(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl AppState {
+    pub fn log_path(&self, dep_id: &str) -> PathBuf {
+        self.cfg.data_dir.join("logs").join(format!("{dep_id}.log"))
+    }
+
+    pub fn build_dir(&self, build_id: &str) -> PathBuf {
+        self.cfg.data_dir.join("builds").join(build_id)
+    }
+
+    pub fn deploy_lock(&self, service_id: &str, env_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks
+            .lock()
+            .unwrap()
+            .entry(format!("{service_id}/{env_id}"))
+            .or_default()
+            .clone()
+    }
+
+    /// The hostname ferro gives a service without any setup. Names cannot
+    /// contain dots, so two services can never end up with the same address.
+    pub fn default_host(&self, svc: &Service, proj: &Project, env: &Environment) -> String {
+        if env.name == "production" {
+            format!("{}.{}.{}", svc.name, proj.name, self.cfg.base_domain)
+        } else {
+            format!(
+                "{}.{}.{}.{}",
+                svc.name, env.name, proj.name, self.cfg.base_domain
+            )
+        }
+    }
+
+    pub fn public_url(&self, host: &str) -> String {
+        if self.proxy_port == 80 {
+            format!("http://{host}")
+        } else {
+            format!("http://{host}:{}", self.proxy_port)
+        }
+    }
+
+    /// Recompute the proxy's routing table from the active deployments.
+    pub fn rebuild_routes(&self) {
+        let mut table = HashMap::new();
+        for dep in self
+            .db
+            .deployments_with_status(&["active"])
+            .unwrap_or_default()
+        {
+            let Some(port) = dep.host_port else { continue };
+            let Ok(Some(svc)) = self.db.service(&dep.service_id) else {
+                continue;
+            };
+            let Ok(Some(proj)) = self.db.project(&svc.project_id) else {
+                continue;
+            };
+            let Ok(Some(env)) = self.db.environment_by_id(&dep.environment_id) else {
+                continue;
+            };
+            table.insert(self.default_host(&svc, &proj, &env), port);
+            for d in self.db.domains(&svc.id, &env.id).unwrap_or_default() {
+                table.insert(d.host, port);
+            }
+        }
+        *self.routes.write().unwrap() = table;
+    }
+}
+
+pub fn new_token() -> String {
+    format!(
+        "ferro_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// Write a file only its owner can read (on Unix; Windows keeps the profile's ACL).
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    std::fs::write(path, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+pub async fn run(cfg: Config) -> anyhow::Result<()> {
+    for sub in ["builds", "logs", "volumes"] {
+        std::fs::create_dir_all(cfg.data_dir.join(sub))?;
+    }
+    let db = Db::open(&cfg.data_dir.join("ferro.db"))?;
+
+    let docker = match cfg.runtime.as_str() {
+        "docker" => true,
+        "process" => false,
+        "auto" => Runtime::engine_available(&cfg.container_cli).await,
+        other => anyhow::bail!("unknown runtime {other:?}: use auto, docker or process"),
+    };
+    if cfg.runtime == "auto" && !docker {
+        eprintln!(
+            "warning: no container engine answered `{} info`, so apps will run as plain processes \
+             with no isolation. Start Docker (or pass --runtime docker) for real use.",
+            cfg.container_cli
+        );
+    }
+
+    let api_listener = tokio::net::TcpListener::bind(&cfg.api_addr).await?;
+    let proxy_listener = tokio::net::TcpListener::bind(&cfg.proxy_addr).await?;
+    let (api_addr, proxy_addr) = (api_listener.local_addr()?, proxy_listener.local_addr()?);
+
+    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let st = Arc::new(AppState {
+        runtime: Runtime::new(docker, cfg.container_cli.clone(), exit_tx),
+        db,
+        proxy_port: proxy_addr.port(),
+        routes: RwLock::default(),
+        http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .build()?,
+        locks: Mutex::default(),
+        cfg,
+    });
+
+    if st.db.token_count()? == 0 {
+        let token = new_token();
+        st.db.insert_token("admin", &hash_token(&token))?;
+        let path = st.cfg.data_dir.join("admin-token");
+        write_private(&path, &token)?;
+        println!("Created the admin token. It is saved in {}", path.display());
+        println!(
+            "Log in with:  ferro login --data-dir {}",
+            st.cfg.data_dir.display()
+        );
+    }
+
+    deploy::reconcile(&st).await;
+
+    // A process that dies on its own takes its deployment out of rotation.
+    let watcher = st.clone();
+    tokio::spawn(async move {
+        while let Some(dep_id) = exit_rx.recv().await {
+            if matches!(watcher.db.deployment(&dep_id), Ok(Some(d)) if d.status == "active") {
+                runtime::logline(&watcher.log_path(&dep_id), "==> The app exited.");
+                let _ = watcher
+                    .db
+                    .set_status(&dep_id, "crashed", Some("the app exited"));
+                watcher.rebuild_routes();
+            }
+        }
+    });
+
+    let info = ServerInfo {
+        api: api_addr.to_string(),
+        proxy: proxy_addr.to_string(),
+        runtime: st.runtime.name().into(),
+    };
+    std::fs::write(
+        st.cfg.data_dir.join("server.json"),
+        serde_json::to_string_pretty(&info)?,
+    )?;
+    println!("ferro is running ({} runtime)", st.runtime.name());
+    println!("  API and dashboard  http://{api_addr}");
+    println!(
+        "  Apps               {}",
+        st.public_url(&format!("<service>.<project>.{}", st.cfg.base_domain))
+    );
+
+    let api = api::router(st.clone());
+    let proxy = proxy::router(st.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    tokio::select! {
+        r = async { axum::serve(api_listener, api).await } => r?,
+        r = async { axum::serve(proxy_listener, proxy).await } => r?,
+        _ = tokio::signal::ctrl_c() => println!("shutting down"),
+    }
+    st.runtime.stop_all_processes().await;
+    Ok(())
+}

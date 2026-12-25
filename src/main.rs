@@ -1,0 +1,243 @@
+use clap::{Args, Parser, Subcommand};
+use ferro::{cli, model::ServiceInput, server, staticserve};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "ferro",
+    version,
+    about = "Deploy apps to your own server: push a folder, get a URL."
+)]
+struct Cli {
+    /// The environment to work in (default: production).
+    #[arg(short, long, global = true)]
+    environment: Option<String>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Args)]
+struct ServerArgs {
+    /// Where the server keeps its database, builds and logs.
+    #[arg(long, env = "FERRO_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    /// Address of the API and dashboard.
+    #[arg(long, env = "FERRO_API_ADDR", default_value = "127.0.0.1:7878")]
+    api_addr: String,
+    /// Address that serves the deployed apps.
+    #[arg(long, env = "FERRO_PROXY_ADDR", default_value = "127.0.0.1:8080")]
+    proxy_addr: String,
+    /// Apps are served at <service>.<project>.<base-domain>.
+    #[arg(long, env = "FERRO_BASE_DOMAIN", default_value = "localhost")]
+    base_domain: String,
+    /// How apps run: docker, process (no isolation), or auto.
+    #[arg(long, env = "FERRO_RUNTIME", default_value = "auto")]
+    runtime: String,
+    /// The container command to use (docker, podman, ...).
+    #[arg(long, env = "FERRO_CONTAINER_CLI", default_value = "docker")]
+    container_cli: String,
+    /// Seconds a new deployment has to start answering.
+    #[arg(long, env = "FERRO_HEALTH_TIMEOUT", default_value_t = 120)]
+    health_timeout: u64,
+    /// Largest accepted upload, in MiB.
+    #[arg(long, env = "FERRO_MAX_UPLOAD_MB", default_value_t = 200)]
+    max_upload_mb: usize,
+}
+
+#[derive(Args, Default)]
+struct ServiceFlags {
+    /// Run this container image.
+    #[arg(long)]
+    image: Option<String>,
+    /// Build from this git repository.
+    #[arg(long)]
+    repo: Option<String>,
+    #[arg(long)]
+    branch: Option<String>,
+    /// The command that starts the app.
+    #[arg(long)]
+    start: Option<String>,
+    /// The command that builds the app.
+    #[arg(long)]
+    build: Option<String>,
+    /// The port the app listens on inside its container.
+    #[arg(long)]
+    port: Option<u16>,
+    /// A path that must answer before a deployment goes live.
+    #[arg(long)]
+    healthcheck: Option<String>,
+    /// Mount a persistent volume at this path.
+    #[arg(long)]
+    volume: Option<String>,
+}
+
+impl From<ServiceFlags> for ServiceInput {
+    fn from(f: ServiceFlags) -> Self {
+        ServiceInput {
+            name: None,
+            image: f.image,
+            repo: f.repo,
+            branch: f.branch,
+            start_command: f.start,
+            build_command: f.build,
+            port: f.port,
+            healthcheck_path: f.healthcheck,
+            volume_path: f.volume,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum VarCmd {
+    /// Set variables: KEY=value ...
+    Set { pairs: Vec<String> },
+    /// Remove variables.
+    Unset { keys: Vec<String> },
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the ferro server.
+    Server(ServerArgs),
+    #[command(hide = true)]
+    StaticServe { dir: PathBuf },
+    /// Save the server address and token. With no flags, logs in to a server on this machine.
+    Login {
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Create a project and link this folder to it.
+    Init { name: Option<String> },
+    /// List every project and its services.
+    List,
+    /// Link this folder to an existing project (and service).
+    Link {
+        project: String,
+        service: Option<String>,
+    },
+    /// Add a service: an image, a repository, or a template (postgres, redis).
+    Add {
+        name: String,
+        #[arg(long)]
+        template: Option<String>,
+        #[command(flatten)]
+        flags: ServiceFlags,
+    },
+    /// Deploy this folder.
+    Up {
+        /// Deploy to this service (created if it does not exist).
+        #[arg(long)]
+        service: Option<String>,
+        /// Do not wait for the deployment to finish.
+        #[arg(short, long)]
+        detach: bool,
+    },
+    /// Deploy the linked service again, or roll back to an earlier deployment.
+    Deploy {
+        /// An earlier deployment to run again.
+        deployment: Option<String>,
+        #[arg(short, long)]
+        detach: bool,
+    },
+    /// Show the log of the latest deployment.
+    Logs {
+        #[arg(short, long)]
+        follow: bool,
+        #[arg(long)]
+        deployment: Option<String>,
+    },
+    /// Show or change the linked service's variables.
+    Variables {
+        #[command(subcommand)]
+        cmd: Option<VarCmd>,
+    },
+    /// Show the service's addresses, or attach a custom domain.
+    Domain {
+        host: Option<String>,
+        /// Detach the domain instead.
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Show the project's services and their state.
+    Status,
+    /// Change the linked service's settings.
+    Set {
+        #[command(flatten)]
+        flags: ServiceFlags,
+    },
+    /// Stop the linked service.
+    Down,
+    /// List environments, or switch this folder to one (created if new).
+    Environment { name: Option<String> },
+    /// Delete the linked service, or the whole project.
+    Delete {
+        #[arg(long)]
+        project: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?)
+}
+
+fn main() {
+    let args = Cli::parse();
+    let env = args.environment;
+    let ctx = || cli::Ctx::load(env.clone());
+    let result = match args.cmd {
+        Cmd::Server(a) => runtime().and_then(|rt| {
+            rt.block_on(server::run(server::Config {
+                data_dir: a.data_dir.unwrap_or_else(cli::default_data_dir),
+                api_addr: a.api_addr,
+                proxy_addr: a.proxy_addr,
+                base_domain: a.base_domain.to_ascii_lowercase(),
+                runtime: a.runtime,
+                container_cli: a.container_cli,
+                health_timeout_secs: a.health_timeout,
+                max_upload_mb: a.max_upload_mb,
+            }))
+        }),
+        Cmd::StaticServe { dir } => runtime().and_then(|rt| rt.block_on(staticserve::serve(dir))),
+        Cmd::Login {
+            server,
+            token,
+            data_dir,
+        } => cli::login(server, token, data_dir),
+        Cmd::Init { name } => cli::init(name),
+        Cmd::List => cli::list(),
+        Cmd::Link { project, service } => cli::link(project, service),
+        Cmd::Add {
+            name,
+            template,
+            flags,
+        } => ctx().and_then(|c| cli::add(&c, name, template, flags.into())),
+        Cmd::Up { service, detach } => cli::up(env.clone(), service, detach),
+        Cmd::Deploy { deployment, detach } => {
+            ctx().and_then(|c| cli::deploy(&c, deployment, detach))
+        }
+        Cmd::Logs { follow, deployment } => ctx().and_then(|c| cli::logs(&c, follow, deployment)),
+        Cmd::Variables { cmd } => ctx().and_then(|c| match cmd {
+            None => cli::variables(&c, vec![], vec![]),
+            Some(VarCmd::Set { pairs }) => cli::variables(&c, pairs, vec![]),
+            Some(VarCmd::Unset { keys }) => cli::variables(&c, vec![], keys),
+        }),
+        Cmd::Domain { host, remove } => ctx().and_then(|c| cli::domain(&c, host, remove)),
+        Cmd::Status => ctx().and_then(|c| cli::status(&c)),
+        Cmd::Set { flags } => ctx().and_then(|c| cli::set(&c, flags.into())),
+        Cmd::Down => ctx().and_then(|c| cli::down(&c)),
+        Cmd::Environment { name } => cli::environment(name),
+        Cmd::Delete { project, yes } => ctx().and_then(|c| cli::delete(&c, project, yes)),
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}

@@ -1,0 +1,10 @@
+//! ferro: a self-hosted platform for deploying apps. One binary holds the
+//! server (API, deploy pipeline, reverse proxy, dashboard) and the CLI.
+
+pub mod cli;
+pub mod detect;
+pub mod model;
+pub mod server;
+pub mod staticserve;
+pub mod validate;
+pub mod vars;

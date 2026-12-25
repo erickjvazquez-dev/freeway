@@ -1,0 +1,138 @@
+//! Types shared by the server's API and the CLI.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Environment {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Service {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    /// A container image to run as-is (for example `postgres:16`).
+    pub image: Option<String>,
+    /// A git repository to clone and build.
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+    pub start_command: Option<String>,
+    pub build_command: Option<String>,
+    /// The port the app listens on inside its container.
+    pub port: Option<u16>,
+    pub healthcheck_path: Option<String>,
+    /// Where the service's persistent volume is mounted.
+    pub volume_path: Option<String>,
+    pub created_at: i64,
+}
+
+/// Fields a client may set on a service. An empty string (or port 0) clears a field.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ServiceInput {
+    pub name: Option<String>,
+    pub image: Option<String>,
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+    pub start_command: Option<String>,
+    pub build_command: Option<String>,
+    pub port: Option<u16>,
+    pub healthcheck_path: Option<String>,
+    pub volume_path: Option<String>,
+}
+
+/// Deployment statuses, in the order a healthy deployment passes through them:
+/// `queued`, `building`, `deploying`, `active`. It ends as `removed` (replaced
+/// or stopped), `failed` (never became healthy) or `crashed` (died while active).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Deployment {
+    pub id: String,
+    pub service_id: String,
+    pub environment_id: String,
+    pub status: String,
+    /// `upload`, `repo`, `image` or `redeploy`.
+    pub source: String,
+    /// What runs: an image tag (docker runtime) or a build id (process runtime).
+    pub artifact: Option<String>,
+    pub host_port: Option<u16>,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+impl Deployment {
+    pub fn is_finished(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "active" | "failed" | "removed" | "crashed"
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Domain {
+    pub id: String,
+    pub service_id: String,
+    pub environment_id: String,
+    pub host: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ServiceStatus {
+    pub service: Service,
+    pub environment: String,
+    pub url: String,
+    pub active: Option<Deployment>,
+    pub latest: Option<Deployment>,
+    pub domains: Vec<Domain>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ProjectDetail {
+    pub project: Project,
+    pub environments: Vec<Environment>,
+    pub services: Vec<ServiceStatus>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct VariablesUpdate {
+    #[serde(default)]
+    pub set: BTreeMap<String, String>,
+    #[serde(default)]
+    pub unset: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct LogChunk {
+    pub data: String,
+    pub next_offset: u64,
+    pub status: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct NameInput {
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct HostInput {
+    pub host: String,
+}
+
+/// What the server writes to `<data-dir>/server.json` once it is listening.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ServerInfo {
+    pub api: String,
+    pub proxy: String,
+    pub runtime: String,
+}

@@ -1,0 +1,784 @@
+//! The command-line client. It talks to a ferro server over its HTTP API.
+
+use crate::model::*;
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// Saved by `ferro login`.
+#[derive(Serialize, Deserialize, Default)]
+struct Account {
+    server: String,
+    token: String,
+}
+
+/// `.ferro.json` in an app's folder: which project and service it deploys to.
+#[derive(Serialize, Deserialize, Default, Clone)]
+pub struct Link {
+    pub project: String,
+    pub service: Option<String>,
+    #[serde(default)]
+    pub environment: Option<String>,
+}
+
+const LINK_FILE: &str = ".ferro.json";
+
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn default_data_dir() -> PathBuf {
+    home_dir().join(".ferro").join("server")
+}
+
+fn config_dir() -> PathBuf {
+    std::env::var_os("FERRO_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".ferro"))
+}
+
+fn write_private(path: &Path, text: &str) -> Result<()> {
+    std::fs::write(path, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+pub struct Client {
+    base: String,
+    token: String,
+    http: reqwest::blocking::Client,
+}
+
+impl Client {
+    fn new(server: &str, token: &str) -> Result<Self> {
+        Ok(Client {
+            base: format!("{}/api/v1", server.trim_end_matches('/')),
+            token: token.to_string(),
+            http: reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()?,
+        })
+    }
+
+    /// Uses FERRO_SERVER and FERRO_TOKEN if set, otherwise what `ferro login` saved.
+    pub fn load() -> Result<Self> {
+        let saved: Account = std::fs::read_to_string(config_dir().join("config.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let server = std::env::var("FERRO_SERVER").unwrap_or(saved.server);
+        let token = std::env::var("FERRO_TOKEN").unwrap_or(saved.token);
+        if server.is_empty() || token.is_empty() {
+            bail!("not logged in: run `ferro login` first");
+        }
+        Self::new(&server, &token)
+    }
+
+    fn send<T: DeserializeOwned>(&self, req: reqwest::blocking::RequestBuilder) -> Result<T> {
+        let res = req
+            .bearer_auth(&self.token)
+            .send()
+            .with_context(|| format!("could not reach the ferro server at {}", self.base))?;
+        let status = res.status();
+        let text = res.text()?;
+        if !status.is_success() {
+            let message = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("the server answered {status}"));
+            bail!(message);
+        }
+        serde_json::from_str(&text).context("the server sent an answer ferro could not read")
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.send(self.http.get(format!("{}{path}", self.base)))
+    }
+
+    fn post<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
+        self.send(self.http.post(format!("{}{path}", self.base)).json(body))
+    }
+
+    fn put<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
+        self.send(self.http.put(format!("{}{path}", self.base)).json(body))
+    }
+
+    fn patch<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
+        self.send(self.http.patch(format!("{}{path}", self.base)).json(body))
+    }
+
+    fn delete<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.send(self.http.delete(format!("{}{path}", self.base)))
+    }
+}
+
+/// What a command works on: the linked project and service, and the environment.
+pub struct Ctx {
+    pub client: Client,
+    pub link: Link,
+    pub env: String,
+}
+
+impl Ctx {
+    pub fn load(env_flag: Option<String>) -> Result<Self> {
+        let link = read_link()?;
+        let env = env_flag
+            .or(link.environment.clone())
+            .unwrap_or_else(|| "production".into());
+        Ok(Ctx {
+            client: Client::load()?,
+            link,
+            env,
+        })
+    }
+
+    fn q(&self) -> String {
+        format!("?environment={}", self.env)
+    }
+
+    fn service(&self) -> Result<&str> {
+        self.link
+            .service
+            .as_deref()
+            .ok_or_else(|| anyhow!("no service is linked to this folder: run `ferro up` or `ferro link <project> <service>`"))
+    }
+}
+
+fn read_link() -> Result<Link> {
+    let text = std::fs::read_to_string(LINK_FILE).map_err(|_| {
+        anyhow!(
+            "this folder is not linked to a project: run `ferro init` or `ferro link <project>`"
+        )
+    })?;
+    serde_json::from_str(&text).context("the .ferro.json file in this folder is not valid")
+}
+
+fn write_link(link: &Link) -> Result<()> {
+    std::fs::write(LINK_FILE, serde_json::to_string_pretty(link)? + "\n")?;
+    Ok(())
+}
+
+/// Turn a folder name into a valid project or service name.
+pub fn slug(raw: &str) -> String {
+    let mut s: String = raw
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while s.contains("--") {
+        s = s.replace("--", "-");
+    }
+    let s = s.trim_matches('-');
+    let s = &s[..s.len().min(40)];
+    let s = s.trim_matches('-');
+    if s.is_empty() {
+        "app".into()
+    } else {
+        s.into()
+    }
+}
+
+fn folder_name() -> String {
+    std::env::current_dir()
+        .ok()
+        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default()
+}
+
+/// Pack the folder into a gzipped tarball, leaving out what `.gitignore` and
+/// `.ferroignore` exclude, plus `.git` and ferro's own link file.
+pub fn pack(dir: &Path) -> Result<Vec<u8>> {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tarball = tar::Builder::new(gz);
+    let walk = ignore::WalkBuilder::new(dir)
+        .hidden(false)
+        .require_git(false)
+        .add_custom_ignore_filename(".ferroignore")
+        .build();
+    let mut files = 0;
+    for entry in walk {
+        let entry = entry?;
+        let rel = entry.path().strip_prefix(dir).unwrap_or(entry.path());
+        let first = rel
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned());
+        if matches!(first.as_deref(), None | Some(".git") | Some("node_modules"))
+            || rel == Path::new(LINK_FILE)
+        {
+            continue;
+        }
+        if entry.file_type().is_some_and(|t| t.is_file()) {
+            tarball.append_path_with_name(entry.path(), rel)?;
+            files += 1;
+        }
+    }
+    if files == 0 {
+        bail!("there is nothing to deploy in this folder");
+    }
+    Ok(tarball.into_inner()?.finish()?)
+}
+
+/// Print a deployment's log as it grows. Returns the status it ended with.
+fn follow(client: &Client, dep_id: &str, until_live: bool) -> Result<String> {
+    let mut offset = 0u64;
+    loop {
+        let chunk: LogChunk = client.get(&format!("/deployments/{dep_id}/logs?offset={offset}"))?;
+        print!("{}", chunk.data);
+        std::io::stdout().flush().ok();
+        offset = chunk.next_offset;
+        let over = match chunk.status.as_str() {
+            "failed" | "removed" | "crashed" => true,
+            "active" => until_live,
+            _ => false,
+        };
+        if over && chunk.data.is_empty() {
+            return Ok(chunk.status);
+        }
+        if chunk.data.is_empty() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+fn watch(ctx: &Ctx, dep: &Deployment, detach: bool) -> Result<()> {
+    if detach {
+        println!(
+            "Deployment {} started. Follow it with `ferro logs -f`.",
+            dep.id
+        );
+        return Ok(());
+    }
+    let status = follow(&ctx.client, &dep.id, true)?;
+    if status != "active" {
+        let dep: Deployment = ctx.client.get(&format!("/deployments/{}", dep.id))?;
+        bail!(
+            "deployment {}: {}",
+            status,
+            dep.error.unwrap_or_else(|| "see the log above".into())
+        );
+    }
+    Ok(())
+}
+
+// Commands.
+
+pub fn login(
+    server: Option<String>,
+    token: Option<String>,
+    data_dir: Option<PathBuf>,
+) -> Result<()> {
+    let (server, token) = match (server, token) {
+        (Some(s), Some(t)) => (s, t),
+        (None, None) => {
+            // A server on this machine: read its address and token from its data folder.
+            let dir = data_dir.unwrap_or_else(default_data_dir);
+            let info: ServerInfo = serde_json::from_str(
+                &std::fs::read_to_string(dir.join("server.json")).with_context(|| {
+                    format!(
+                        "no ferro server has run with the data folder {}",
+                        dir.display()
+                    )
+                })?,
+            )?;
+            let token = std::fs::read_to_string(dir.join("admin-token"))
+                .context("the admin-token file is missing")?;
+            (format!("http://{}", info.api), token.trim().to_string())
+        }
+        _ => bail!(
+            "give both --server and --token, or neither to log in to a server on this machine"
+        ),
+    };
+    let client = Client::new(&server, &token)?;
+    let _: Vec<Project> = client.get("/projects")?;
+    std::fs::create_dir_all(config_dir())?;
+    write_private(
+        &config_dir().join("config.json"),
+        &serde_json::to_string_pretty(&Account {
+            server: server.clone(),
+            token,
+        })?,
+    )?;
+    println!("Logged in to {server}");
+    Ok(())
+}
+
+pub fn init(name: Option<String>) -> Result<()> {
+    let client = Client::load()?;
+    let name = name.unwrap_or_else(|| slug(&folder_name()));
+    let project: Project = client.post("/projects", &json!({ "name": name }))?;
+    write_link(&Link {
+        project: project.id,
+        service: None,
+        environment: None,
+    })?;
+    println!(
+        "Created project {} and linked this folder to it. Deploy with `ferro up`.",
+        project.name
+    );
+    Ok(())
+}
+
+pub fn list() -> Result<()> {
+    let client = Client::load()?;
+    let projects: Vec<Project> = client.get("/projects")?;
+    if projects.is_empty() {
+        println!("No projects yet. Create one with `ferro init`.");
+    }
+    for p in projects {
+        let detail: ProjectDetail = client.get(&format!("/projects/{}", p.id))?;
+        println!("{}", p.name);
+        for s in detail.services {
+            let state = s
+                .active
+                .as_ref()
+                .or(s.latest.as_ref())
+                .map(|d| d.status.as_str())
+                .unwrap_or("not deployed");
+            println!(
+                "  {:<24} {:<13} {}",
+                s.service.name,
+                state,
+                if s.active.is_some() {
+                    s.url.as_str()
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn link(project: String, service: Option<String>) -> Result<()> {
+    let client = Client::load()?;
+    let detail: ProjectDetail = client.get(&format!("/projects/{project}"))?;
+    let service_id = match &service {
+        Some(name) => Some(
+            detail
+                .services
+                .iter()
+                .find(|s| &s.service.name == name || &s.service.id == name)
+                .map(|s| s.service.id.clone())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "project {} has no service named {name}",
+                        detail.project.name
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    write_link(&Link {
+        project: detail.project.id,
+        service: service_id,
+        environment: None,
+    })?;
+    println!(
+        "Linked this folder to {}{}",
+        detail.project.name,
+        service.map(|s| format!(" / {s}")).unwrap_or_default()
+    );
+    Ok(())
+}
+
+fn random_secret() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add(
+    ctx: &Ctx,
+    name: String,
+    template: Option<String>,
+    mut input: ServiceInput,
+) -> Result<()> {
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    match template.as_deref() {
+        None => {}
+        Some("postgres") => {
+            let password = random_secret();
+            input.image = Some("postgres:16".into());
+            input.port = Some(5432);
+            input.volume_path = Some("/var/lib/postgresql/data".into());
+            vars.insert("POSTGRES_USER".into(), "postgres".into());
+            vars.insert("POSTGRES_DB".into(), "app".into());
+            vars.insert(
+                "DATABASE_URL".into(),
+                format!("postgresql://postgres:{password}@{name}:5432/app"),
+            );
+            vars.insert("POSTGRES_PASSWORD".into(), password);
+        }
+        Some("redis") => {
+            input.image = Some("redis:7".into());
+            input.port = Some(6379);
+            input.volume_path = Some("/data".into());
+            vars.insert("REDIS_URL".into(), format!("redis://{name}:6379"));
+        }
+        Some(other) => bail!("unknown template {other:?}: the templates are postgres and redis"),
+    }
+    input.name = Some(name.clone());
+    let deployable = input.image.is_some() || input.repo.is_some();
+    let svc: Service = ctx.client.post(
+        &format!("/projects/{}/services", ctx.link.project),
+        &serde_json::to_value(&input)?,
+    )?;
+    if !vars.is_empty() {
+        let _: Value = ctx.client.put(
+            &format!("/services/{}/variables{}", svc.id, ctx.q()),
+            &json!({ "set": vars }),
+        )?;
+    }
+    println!("Added service {name}.");
+    if template.is_some() {
+        println!(
+            "Other services can reach it with a variable such as:  ${{{{{name}.{}}}}}",
+            vars.keys()
+                .find(|k| k.ends_with("_URL"))
+                .cloned()
+                .unwrap_or_default()
+        );
+    }
+    if deployable {
+        let dep: Deployment = ctx.client.post(
+            &format!("/services/{}/deploy{}", svc.id, ctx.q()),
+            &json!({}),
+        )?;
+        watch(ctx, &dep, false)?;
+    }
+    Ok(())
+}
+
+pub fn up(env_flag: Option<String>, service: Option<String>, detach: bool) -> Result<()> {
+    let mut ctx = Ctx::load(env_flag)?;
+    if let Some(name) = &service {
+        let detail: ProjectDetail = ctx.client.get(&format!("/projects/{}", ctx.link.project))?;
+        ctx.link.service = detail
+            .services
+            .iter()
+            .find(|s| &s.service.name == name)
+            .map(|s| s.service.id.clone());
+    }
+    if ctx.link.service.is_none() {
+        let name = service.unwrap_or_else(|| slug(&folder_name()));
+        let svc: Service = ctx.client.post(
+            &format!("/projects/{}/services", ctx.link.project),
+            &json!({ "name": name }),
+        )?;
+        println!("Created service {}.", svc.name);
+        ctx.link.service = Some(svc.id);
+        write_link(&ctx.link)?;
+    }
+    let id = ctx.service()?.to_string();
+    let tarball = pack(&std::env::current_dir()?)?;
+    println!("Uploading {} KiB...", tarball.len().div_ceil(1024));
+    let dep: Deployment = ctx.client.send(
+        ctx.client
+            .http
+            .post(format!(
+                "{}/services/{id}/upload{}",
+                ctx.client.base,
+                ctx.q()
+            ))
+            .timeout(Duration::from_secs(3600))
+            .body(tarball),
+    )?;
+    watch(&ctx, &dep, detach)
+}
+
+pub fn deploy(ctx: &Ctx, deployment: Option<String>, detach: bool) -> Result<()> {
+    let dep: Deployment = match deployment {
+        Some(id) => ctx
+            .client
+            .post(&format!("/deployments/{id}/redeploy"), &json!({}))?,
+        None => ctx.client.post(
+            &format!("/services/{}/deploy{}", ctx.service()?, ctx.q()),
+            &json!({}),
+        )?,
+    };
+    watch(ctx, &dep, detach)
+}
+
+pub fn logs(ctx: &Ctx, follow_log: bool, deployment: Option<String>) -> Result<()> {
+    let id = match deployment {
+        Some(id) => id,
+        None => {
+            let status: ServiceStatus =
+                ctx.client
+                    .get(&format!("/services/{}{}", ctx.service()?, ctx.q()))?;
+            status
+                .latest
+                .ok_or_else(|| anyhow!("this service has not been deployed yet"))?
+                .id
+        }
+    };
+    if follow_log {
+        follow(&ctx.client, &id, false)?;
+    } else {
+        let mut offset = 0;
+        loop {
+            let chunk: LogChunk = ctx
+                .client
+                .get(&format!("/deployments/{id}/logs?offset={offset}"))?;
+            if chunk.data.is_empty() {
+                break;
+            }
+            print!("{}", chunk.data);
+            offset = chunk.next_offset;
+        }
+    }
+    Ok(())
+}
+
+pub fn variables(ctx: &Ctx, set: Vec<String>, unset: Vec<String>) -> Result<()> {
+    let path = format!("/services/{}/variables{}", ctx.service()?, ctx.q());
+    let changed = !set.is_empty() || !unset.is_empty();
+    let vars: BTreeMap<String, String> = if changed {
+        let mut pairs = BTreeMap::new();
+        for pair in &set {
+            let (k, v) = pair
+                .split_once('=')
+                .ok_or_else(|| anyhow!("expected KEY=value, got {pair:?}"))?;
+            pairs.insert(k.to_string(), v.to_string());
+        }
+        ctx.client
+            .put(&path, &json!({ "set": pairs, "unset": unset }))?
+    } else {
+        ctx.client.get(&path)?
+    };
+    for (k, v) in &vars {
+        println!("{k}={v}");
+    }
+    if changed {
+        println!("Saved. Run `ferro deploy` for the running app to pick this up.");
+    } else if vars.is_empty() {
+        println!("No variables set. Add one with `ferro variables set KEY=value`.");
+    }
+    Ok(())
+}
+
+pub fn domain(ctx: &Ctx, host: Option<String>, remove: bool) -> Result<()> {
+    let base = format!("/services/{}/domains{}", ctx.service()?, ctx.q());
+    match host {
+        Some(host) if remove => {
+            let domains: Vec<Domain> = ctx.client.get(&base)?;
+            let d = domains
+                .iter()
+                .find(|d| d.host == host)
+                .ok_or_else(|| anyhow!("{host} is not attached to this service"))?;
+            let _: Value = ctx.client.delete(&format!("/domains/{}", d.id))?;
+            println!("Removed {host}.");
+        }
+        Some(host) => {
+            let d: Domain = ctx.client.post(&base, &json!({ "host": host }))?;
+            println!("Attached {}. Point its DNS at this server.", d.host);
+        }
+        None => {
+            let status: ServiceStatus =
+                ctx.client
+                    .get(&format!("/services/{}{}", ctx.service()?, ctx.q()))?;
+            println!("{}", status.url);
+            for d in status.domains {
+                println!("{}", d.host);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn status(ctx: &Ctx) -> Result<()> {
+    let detail: ProjectDetail =
+        ctx.client
+            .get(&format!("/projects/{}{}", ctx.link.project, ctx.q()))?;
+    println!("Project {} ({})", detail.project.name, ctx.env);
+    if detail.services.is_empty() {
+        println!("  No services yet. Deploy this folder with `ferro up`.");
+    }
+    for s in detail.services {
+        let linked = if Some(&s.service.id) == ctx.link.service.as_ref() {
+            "*"
+        } else {
+            " "
+        };
+        let state = s
+            .active
+            .as_ref()
+            .or(s.latest.as_ref())
+            .map(|d| d.status.as_str())
+            .unwrap_or("not deployed");
+        println!(
+            "{linked} {:<24} {:<13} {}",
+            s.service.name,
+            state,
+            if s.active.is_some() {
+                s.url.as_str()
+            } else {
+                ""
+            }
+        );
+        if let Some(e) = s
+            .latest
+            .as_ref()
+            .filter(|d| d.status == "failed" || d.status == "crashed")
+            .and_then(|d| d.error.as_ref())
+        {
+            println!("    {e}");
+        }
+    }
+    Ok(())
+}
+
+pub fn set(ctx: &Ctx, input: ServiceInput) -> Result<()> {
+    let svc: Service = ctx.client.patch(
+        &format!("/services/{}", ctx.service()?),
+        &serde_json::to_value(&input)?,
+    )?;
+    println!(
+        "Updated {}. Run `ferro deploy` (or `ferro up`) to apply it.",
+        svc.name
+    );
+    Ok(())
+}
+
+pub fn down(ctx: &Ctx) -> Result<()> {
+    let _: Value = ctx.client.post(
+        &format!("/services/{}/stop{}", ctx.service()?, ctx.q()),
+        &json!({}),
+    )?;
+    println!("Stopped.");
+    Ok(())
+}
+
+pub fn environment(name: Option<String>) -> Result<()> {
+    let mut link = read_link()?;
+    let client = Client::load()?;
+    let detail: ProjectDetail = client.get(&format!("/projects/{}", link.project))?;
+    match name {
+        None => {
+            let current = link.environment.as_deref().unwrap_or("production");
+            for e in detail.environments {
+                println!("{} {}", if e.name == current { "*" } else { " " }, e.name);
+            }
+        }
+        Some(name) => {
+            if !detail.environments.iter().any(|e| e.name == name) {
+                let _: Environment = client.post(
+                    &format!("/projects/{}/environments", link.project),
+                    &json!({ "name": name }),
+                )?;
+                println!("Created environment {name}.");
+            }
+            link.environment = Some(name.clone());
+            write_link(&link)?;
+            println!("This folder now uses the {name} environment.");
+        }
+    }
+    Ok(())
+}
+
+pub fn delete(ctx: &Ctx, whole_project: bool, yes: bool) -> Result<()> {
+    let what = if whole_project {
+        "the whole project and all of its services"
+    } else {
+        "the linked service"
+    };
+    if !yes {
+        bail!("this deletes {what}, including its deployments and variables. Run it again with --yes to confirm.");
+    }
+    if whole_project {
+        let _: Value = ctx
+            .client
+            .delete(&format!("/projects/{}", ctx.link.project))?;
+        let _ = std::fs::remove_file(LINK_FILE);
+    } else {
+        let _: Value = ctx
+            .client
+            .delete(&format!("/services/{}", ctx.service()?))?;
+        let mut link = ctx.link.clone();
+        link.service = None;
+        write_link(&link)?;
+    }
+    println!("Deleted.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs_are_valid_names() {
+        for (raw, want) in [
+            ("My App", "my-app"),
+            ("__x__", "x"),
+            ("", "app"),
+            ("a..b", "a-b"),
+            ("Ünï", "n"),
+        ] {
+            assert_eq!(slug(raw), want);
+            assert!(crate::validate::name(&slug(raw)).is_ok());
+        }
+        assert!(crate::validate::name(&slug(&"ab-".repeat(30))).is_ok());
+    }
+
+    #[test]
+    fn pack_respects_ignores() {
+        let d = tempfile::tempdir().unwrap();
+        let w = |p: &str, body: &str| {
+            let path = d.path().join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        w("index.html", "hi");
+        w("sub/a.txt", "a");
+        w(".gitignore", "secret.txt\n");
+        w("secret.txt", "s");
+        w(".ferroignore", "notes/\n");
+        w("notes/n.md", "n");
+        w(".git/config", "c");
+        w("node_modules/x/i.js", "x");
+        w(".ferro.json", "{}");
+        let bytes = pack(d.path()).unwrap();
+        let mut names: Vec<String> = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]))
+            .entries()
+            .unwrap()
+            .map(|e| {
+                e.unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [".ferroignore", ".gitignore", "index.html", "sub/a.txt"]
+        );
+    }
+
+    #[test]
+    fn pack_refuses_an_empty_folder() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(pack(d.path()).is_err());
+    }
+}
