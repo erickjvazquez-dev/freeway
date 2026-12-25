@@ -119,23 +119,23 @@ async fn kill_tree(pid: u32) {
     {
         // The child leads its own process group, so the negative id reaches all of it.
         let group = format!("-{pid}");
-        let signal = |sig: &'static str| {
-            let group = group.clone();
-            async move {
-                let _ = Command::new("kill")
-                    .args([sig, "--", &group])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
-            }
-        };
-        signal("-TERM").await;
+        signal_group("-TERM", &group).await;
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            signal("-KILL").await;
+            signal_group("-KILL", &group).await;
         });
     }
+}
+
+#[cfg(not(windows))]
+async fn signal_group(signal: &str, group: &str) {
+    let _ = Command::new("kill")
+        .args([signal, "--", group])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
 }
 
 fn container_name(dep_id: &str) -> String {
