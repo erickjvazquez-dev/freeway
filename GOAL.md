@@ -1,7 +1,7 @@
-# ferro — goal and backlog
+# freeway — goal and backlog
 
 **North star:** anyone can run their own Railway: one Rust binary on a server
-they control, where `ferro up` in an app's folder gives a live URL, safely, with
+they control, where `freeway up` in an app's folder gives a live URL, safely, with
 no downtime on redeploy.
 
 Each item is done only when a test proves it. Items marked (owner) need a
@@ -31,16 +31,16 @@ decision or action from the owner and are not for the loop to settle.
 - [ ] More templates: mysql, mongodb, minio.
 - [ ] Roles: read-only and deploy-only tokens, per-project scope.
 - [ ] Metrics per service (requests, status codes, CPU, memory) in the dashboard.
-- [ ] Cron services and one-off commands (`ferro run`).
+- [ ] Cron services and one-off commands (`freeway run`).
 - [ ] Multiple replicas of a service behind the proxy.
 - [ ] More than one machine.
-- [ ] Release binaries and an install script; CI on GitHub.
+- [ ] Release binaries and an install script.
 
 ## Owner decisions (owner)
 
-- [ ] Product name ("ferro" is a placeholder) and whether it is free of conflicts.
-- [ ] Publish to GitHub: account or organization, repository name, visibility.
-- [ ] License: MIT today. Confirm, or pick another.
+- [x] Product name: Freeway (chosen by the owner, 2026-12-25). Whether the name is free of conflicts is unchecked.
+- [x] Published at github.com/erickjvazquez-dev/freeway, public (owner, 2026-12-25).
+- [x] License: MIT (confirmed by the owner, 2026-12-25).
 
 ## Done
 

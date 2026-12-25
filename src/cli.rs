@@ -1,4 +1,4 @@
-//! The command-line client. It talks to a ferro server over its HTTP API.
+//! The command-line client. It talks to a freeway server over its HTTP API.
 
 use crate::model::*;
 use anyhow::{anyhow, bail, Context, Result};
@@ -11,14 +11,14 @@ use std::{
     time::Duration,
 };
 
-/// Saved by `ferro login`.
+/// Saved by `freeway login`.
 #[derive(Serialize, Deserialize, Default)]
 struct Account {
     server: String,
     token: String,
 }
 
-/// `.ferro.json` in an app's folder: which project and service it deploys to.
+/// `.freeway.json` in an app's folder: which project and service it deploys to.
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Link {
     pub project: String,
@@ -27,7 +27,7 @@ pub struct Link {
     pub environment: Option<String>,
 }
 
-const LINK_FILE: &str = ".ferro.json";
+const LINK_FILE: &str = ".freeway.json";
 
 pub fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE")
@@ -37,13 +37,13 @@ pub fn home_dir() -> PathBuf {
 }
 
 pub fn default_data_dir() -> PathBuf {
-    home_dir().join(".ferro").join("server")
+    home_dir().join(".freeway").join("server")
 }
 
 fn config_dir() -> PathBuf {
-    std::env::var_os("FERRO_CONFIG_DIR")
+    std::env::var_os("FREEWAY_CONFIG_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".ferro"))
+        .unwrap_or_else(|| home_dir().join(".freeway"))
 }
 
 fn write_private(path: &Path, text: &str) -> Result<()> {
@@ -73,16 +73,16 @@ impl Client {
         })
     }
 
-    /// Uses FERRO_SERVER and FERRO_TOKEN if set, otherwise what `ferro login` saved.
+    /// Uses FREEWAY_SERVER and FREEWAY_TOKEN if set, otherwise what `freeway login` saved.
     pub fn load() -> Result<Self> {
         let saved: Account = std::fs::read_to_string(config_dir().join("config.json"))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
-        let server = std::env::var("FERRO_SERVER").unwrap_or(saved.server);
-        let token = std::env::var("FERRO_TOKEN").unwrap_or(saved.token);
+        let server = std::env::var("FREEWAY_SERVER").unwrap_or(saved.server);
+        let token = std::env::var("FREEWAY_TOKEN").unwrap_or(saved.token);
         if server.is_empty() || token.is_empty() {
-            bail!("not logged in: run `ferro login` first");
+            bail!("not logged in: run `freeway login` first");
         }
         Self::new(&server, &token)
     }
@@ -91,7 +91,7 @@ impl Client {
         let res = req
             .bearer_auth(&self.token)
             .send()
-            .with_context(|| format!("could not reach the ferro server at {}", self.base))?;
+            .with_context(|| format!("could not reach the freeway server at {}", self.base))?;
         let status = res.status();
         let text = res.text()?;
         if !status.is_success() {
@@ -101,7 +101,7 @@ impl Client {
                 .unwrap_or_else(|| format!("the server answered {status}"));
             bail!(message);
         }
-        serde_json::from_str(&text).context("the server sent an answer ferro could not read")
+        serde_json::from_str(&text).context("the server sent an answer freeway could not read")
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -153,17 +153,17 @@ impl Ctx {
         self.link
             .service
             .as_deref()
-            .ok_or_else(|| anyhow!("no service is linked to this folder: run `ferro up` or `ferro link <project> <service>`"))
+            .ok_or_else(|| anyhow!("no service is linked to this folder: run `freeway up` or `freeway link <project> <service>`"))
     }
 }
 
 fn read_link() -> Result<Link> {
     let text = std::fs::read_to_string(LINK_FILE).map_err(|_| {
         anyhow!(
-            "this folder is not linked to a project: run `ferro init` or `ferro link <project>`"
+            "this folder is not linked to a project: run `freeway init` or `freeway link <project>`"
         )
     })?;
-    serde_json::from_str(&text).context("the .ferro.json file in this folder is not valid")
+    serde_json::from_str(&text).context("the .freeway.json file in this folder is not valid")
 }
 
 fn write_link(link: &Link) -> Result<()> {
@@ -205,14 +205,14 @@ fn folder_name() -> String {
 }
 
 /// Pack the folder into a gzipped tarball, leaving out what `.gitignore` and
-/// `.ferroignore` exclude, plus `.git` and ferro's own link file.
+/// `.freewayignore` exclude, plus `.git` and freeway's own link file.
 pub fn pack(dir: &Path) -> Result<Vec<u8>> {
     let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     let mut tarball = tar::Builder::new(gz);
     let walk = ignore::WalkBuilder::new(dir)
         .hidden(false)
         .require_git(false)
-        .add_custom_ignore_filename(".ferroignore")
+        .add_custom_ignore_filename(".freewayignore")
         .build();
     let mut files = 0;
     for entry in walk {
@@ -263,7 +263,7 @@ fn follow(client: &Client, dep_id: &str, until_live: bool) -> Result<String> {
 fn watch(ctx: &Ctx, dep: &Deployment, detach: bool) -> Result<()> {
     if detach {
         println!(
-            "Deployment {} started. Follow it with `ferro logs -f`.",
+            "Deployment {} started. Follow it with `freeway logs -f`.",
             dep.id
         );
         return Ok(());
@@ -295,7 +295,7 @@ pub fn login(
             let info: ServerInfo = serde_json::from_str(
                 &std::fs::read_to_string(dir.join("server.json")).with_context(|| {
                     format!(
-                        "no ferro server has run with the data folder {}",
+                        "no freeway server has run with the data folder {}",
                         dir.display()
                     )
                 })?,
@@ -332,7 +332,7 @@ pub fn init(name: Option<String>) -> Result<()> {
         environment: None,
     })?;
     println!(
-        "Created project {} and linked this folder to it. Deploy with `ferro up`.",
+        "Created project {} and linked this folder to it. Deploy with `freeway up`.",
         project.name
     );
     Ok(())
@@ -342,7 +342,7 @@ pub fn list() -> Result<()> {
     let client = Client::load()?;
     let projects: Vec<Project> = client.get("/projects")?;
     if projects.is_empty() {
-        println!("No projects yet. Create one with `ferro init`.");
+        println!("No projects yet. Create one with `freeway init`.");
     }
     for p in projects {
         let detail: ProjectDetail = client.get(&format!("/projects/{}", p.id))?;
@@ -569,9 +569,9 @@ pub fn variables(ctx: &Ctx, set: Vec<String>, unset: Vec<String>) -> Result<()> 
         println!("{k}={v}");
     }
     if changed {
-        println!("Saved. Run `ferro deploy` for the running app to pick this up.");
+        println!("Saved. Run `freeway deploy` for the running app to pick this up.");
     } else if vars.is_empty() {
-        println!("No variables set. Add one with `ferro variables set KEY=value`.");
+        println!("No variables set. Add one with `freeway variables set KEY=value`.");
     }
     Ok(())
 }
@@ -611,7 +611,7 @@ pub fn status(ctx: &Ctx) -> Result<()> {
             .get(&format!("/projects/{}{}", ctx.link.project, ctx.q()))?;
     println!("Project {} ({})", detail.project.name, ctx.env);
     if detail.services.is_empty() {
-        println!("  No services yet. Deploy this folder with `ferro up`.");
+        println!("  No services yet. Deploy this folder with `freeway up`.");
     }
     for s in detail.services {
         let linked = if Some(&s.service.id) == ctx.link.service.as_ref() {
@@ -653,7 +653,7 @@ pub fn set(ctx: &Ctx, input: ServiceInput) -> Result<()> {
         &serde_json::to_value(&input)?,
     )?;
     println!(
-        "Updated {}. Run `ferro deploy` (or `ferro up`) to apply it.",
+        "Updated {}. Run `freeway deploy` (or `freeway up`) to apply it.",
         svc.name
     );
     Ok(())
@@ -752,11 +752,11 @@ mod tests {
         w("sub/a.txt", "a");
         w(".gitignore", "secret.txt\n");
         w("secret.txt", "s");
-        w(".ferroignore", "notes/\n");
+        w(".freewayignore", "notes/\n");
         w("notes/n.md", "n");
         w(".git/config", "c");
         w("node_modules/x/i.js", "x");
-        w(".ferro.json", "{}");
+        w(".freeway.json", "{}");
         let bytes = pack(d.path()).unwrap();
         let mut names: Vec<String> = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]))
             .entries()
@@ -772,7 +772,7 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            [".ferroignore", ".gitignore", "index.html", "sub/a.txt"]
+            [".freewayignore", ".gitignore", "index.html", "sub/a.txt"]
         );
     }
 

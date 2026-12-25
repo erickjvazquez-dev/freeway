@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ferro</title>
+<title>freeway</title>
 <style>
   :root { --bg:#f6f5f2; --card:#fff; --ink:#1d1c1a; --dim:#6d6a64; --line:#dedbd4; --accent:#b4441c; --ok:#1f7a4a; --bad:#b3261e; --warn:#96650a; }
   @media (prefers-color-scheme: dark) {
@@ -37,7 +37,7 @@
 </head>
 <body>
 <header>
-  <h1>FERRO</h1>
+  <h1>FREEWAY</h1>
   <nav id="crumbs"></nav>
   <button class="link" id="signout" hidden>Sign out</button>
 </header>
@@ -48,7 +48,7 @@
 <script>
 "use strict";
 const view = document.getElementById("view"), crumbs = document.getElementById("crumbs"), errorBox = document.getElementById("error");
-let token = sessionStorage.getItem("ferro-token") || "";
+let token = sessionStorage.getItem("freeway-token") || "";
 let timer = null, envName = "production";
 
 // Build an element. Text is always set as text, never parsed as HTML.
@@ -77,16 +77,16 @@ function act(fn) { return async (ev) => { ev && ev.preventDefault && ev.preventD
 function pill(status) { return el("span", { class: "pill " + (status || "none") }, status || "not deployed"); }
 function when(ts) { return ts ? new Date(ts * 1000).toLocaleString() : ""; }
 function stopTimer() { if (timer) { clearInterval(timer); timer = null; } }
-function signOut() { token = ""; sessionStorage.removeItem("ferro-token"); location.hash = ""; route(); }
+function signOut() { token = ""; sessionStorage.removeItem("freeway-token"); location.hash = ""; route(); }
 document.getElementById("signout").addEventListener("click", signOut);
 
 function loginView() {
   crumbs.textContent = "";
-  const input = el("input", { type: "password", placeholder: "ferro_...", class: "grow", autocomplete: "off", "aria-label": "API token" });
+  const input = el("input", { type: "password", placeholder: "freeway_...", class: "grow", autocomplete: "off", "aria-label": "API token" });
   show(el("form", { class: "card", onsubmit: act(async () => {
     token = input.value.trim();
     await api("GET", "/projects");
-    sessionStorage.setItem("ferro-token", token);
+    sessionStorage.setItem("freeway-token", token);
     route();
   }) },
     el("h2", { style: "margin-top:0" }, "Sign in"),
@@ -105,7 +105,7 @@ async function projectsView() {
     projects.length ? projects.map(p => el("div", { class: "card row" },
       el("a", { class: "grow", href: "#/p/" + p.id }, p.name),
       el("span", { class: "dim" }, "created " + when(p.created_at)))) :
-      el("p", { class: "dim" }, "No projects yet. Create one here, or run \u201cferro init\u201d in an app's folder."));
+      el("p", { class: "dim" }, "No projects yet. Create one here, or run \u201cfreeway init\u201d in an app's folder."));
 }
 
 async function projectView(id) {
@@ -127,7 +127,7 @@ async function projectView(id) {
       pill(s.active ? "active" : s.latest && s.latest.status),
       el("span", { class: "grow" }),
       s.active ? el("a", { href: s.url, target: "_blank", rel: "noopener" }, s.url) : null)) :
-      el("p", { class: "dim" }, "No services yet. Add one below, or run \u201cferro up\u201d in an app's folder."),
+      el("p", { class: "dim" }, "No services yet. Add one below, or run \u201cfreeway up\u201d in an app's folder."),
     el("h2", null, "Add a service"),
     el("form", { class: "row", onsubmit: act(async () => {
       const v = src.value.trim(), body = { name: name.value.trim() };
@@ -148,7 +148,7 @@ async function serviceView(id) {
   const svc = s.service, shown = deps[0];
   const logBox = el("pre", { "aria-label": "Deployment log" }, shown ? "" : "No deployments yet.");
   const statusPill = el("span", null, pill(s.active ? "active" : s.latest && s.latest.status));
-  const source = svc.image ? "image " + svc.image : svc.repo ? "repository " + svc.repo : "uploads (ferro up)";
+  const source = svc.image ? "image " + svc.image : svc.repo ? "repository " + svc.repo : "uploads (freeway up)";
 
   const k = el("input", { placeholder: "KEY", "aria-label": "Variable name" }), v = el("input", { placeholder: "value", class: "grow", "aria-label": "Variable value" });
   const setting = (label, field, value, hint) => {

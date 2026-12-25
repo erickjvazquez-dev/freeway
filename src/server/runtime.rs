@@ -4,7 +4,7 @@
 //!   `docker`, such as podman, works). This is the runtime for real use.
 //! - `process`: each deployment is a plain child process on the host, with no
 //!   isolation. It needs nothing installed, which makes it right for trying
-//!   ferro out and for the test suite.
+//!   freeway out and for the test suite.
 
 use std::{
     collections::HashMap,
@@ -139,7 +139,7 @@ async fn kill_tree(pid: u32) {
 }
 
 fn container_name(dep_id: &str) -> String {
-    format!("ferro-{dep_id}")
+    format!("freeway-{dep_id}")
 }
 
 impl Runtime {
@@ -234,7 +234,7 @@ impl Runtime {
             "--restart",
             "unless-stopped",
             "--label",
-            "ferro=1",
+            "freeway=1",
         ]);
         c.args(["--network", &l.network, "--network-alias", &l.alias]);
         // Published on loopback only: the proxy is the way in from outside.
@@ -265,7 +265,7 @@ impl Runtime {
     fn launch_process(&self, l: Launch) -> Result<(), String> {
         let mut c = if l.static_site {
             let exe = std::env::current_exe()
-                .map_err(|e| format!("cannot find the ferro binary: {e}"))?;
+                .map_err(|e| format!("cannot find the freeway binary: {e}"))?;
             let mut c = Command::new(exe);
             c.arg("static-serve").arg(&l.artifact);
             c

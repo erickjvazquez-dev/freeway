@@ -1,5 +1,5 @@
 [package]
-name = "ferro"
+name = "freeway"
 version = "0.1.0"
 edition = "2021"
 description = "A self-hosted, single-binary platform for deploying apps: push a folder, get a URL."

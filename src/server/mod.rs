@@ -1,4 +1,4 @@
-//! The ferro server: API and dashboard on one port, the reverse proxy that
+//! The freeway server: API and dashboard on one port, the reverse proxy that
 //! serves deployed apps on another.
 
 pub mod api;
@@ -69,7 +69,7 @@ impl AppState {
             .clone()
     }
 
-    /// The hostname ferro gives a service without any setup. Names cannot
+    /// The hostname freeway gives a service without any setup. Names cannot
     /// contain dots, so two services can never end up with the same address.
     pub fn default_host(&self, svc: &Service, proj: &Project, env: &Environment) -> String {
         if env.name == "production" {
@@ -119,7 +119,7 @@ impl AppState {
 
 pub fn new_token() -> String {
     format!(
-        "ferro_{}{}",
+        "freeway_{}{}",
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     )
@@ -140,7 +140,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     for sub in ["builds", "logs", "volumes"] {
         std::fs::create_dir_all(cfg.data_dir.join(sub))?;
     }
-    let db = Db::open(&cfg.data_dir.join("ferro.db"))?;
+    let db = Db::open(&cfg.data_dir.join("freeway.db"))?;
 
     let docker = match cfg.runtime.as_str() {
         "docker" => true,
@@ -181,7 +181,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         write_private(&path, &token)?;
         println!("Created the admin token. It is saved in {}", path.display());
         println!(
-            "Log in with:  ferro login --data-dir {}",
+            "Log in with:  freeway login --data-dir {}",
             st.cfg.data_dir.display()
         );
     }
@@ -211,7 +211,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         st.cfg.data_dir.join("server.json"),
         serde_json::to_string_pretty(&info)?,
     )?;
-    println!("ferro is running ({} runtime)", st.runtime.name());
+    println!("freeway is running ({} runtime)", st.runtime.name());
     println!("  API and dashboard  http://{api_addr}");
     println!(
         "  Apps               {}",

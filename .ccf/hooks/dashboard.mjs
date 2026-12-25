@@ -34,7 +34,7 @@ try {
   await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable");
   await send("Page.navigate", { url: base + "/" });
   expect(await until("Sign in"), "shows the sign-in form");
-  await ev(`document.querySelector('input').value='ferro_wrong';document.querySelector('form').requestSubmit()`);
+  await ev(`document.querySelector('input').value='freeway_wrong';document.querySelector('form').requestSubmit()`);
   expect(await until("not accepted"), "refuses a wrong token with a clear message");
   problems.length = 0; // The 401 above is logged by the browser as a failed request.
   await ev(`document.querySelector('input').value=${JSON.stringify(token)};document.querySelector('form').requestSubmit()`);

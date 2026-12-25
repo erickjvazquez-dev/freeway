@@ -1,10 +1,10 @@
 use clap::{Args, Parser, Subcommand};
-use ferro::{cli, model::ServiceInput, server, staticserve};
+use freeway::{cli, model::ServiceInput, server, staticserve};
 use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "ferro",
+    name = "freeway",
     version,
     about = "Deploy apps to your own server: push a folder, get a URL."
 )]
@@ -19,28 +19,28 @@ struct Cli {
 #[derive(Args)]
 struct ServerArgs {
     /// Where the server keeps its database, builds and logs.
-    #[arg(long, env = "FERRO_DATA_DIR")]
+    #[arg(long, env = "FREEWAY_DATA_DIR")]
     data_dir: Option<PathBuf>,
     /// Address of the API and dashboard.
-    #[arg(long, env = "FERRO_API_ADDR", default_value = "127.0.0.1:7878")]
+    #[arg(long, env = "FREEWAY_API_ADDR", default_value = "127.0.0.1:7878")]
     api_addr: String,
     /// Address that serves the deployed apps.
-    #[arg(long, env = "FERRO_PROXY_ADDR", default_value = "127.0.0.1:8080")]
+    #[arg(long, env = "FREEWAY_PROXY_ADDR", default_value = "127.0.0.1:8080")]
     proxy_addr: String,
     /// Apps are served at <service>.<project>.<base-domain>.
-    #[arg(long, env = "FERRO_BASE_DOMAIN", default_value = "localhost")]
+    #[arg(long, env = "FREEWAY_BASE_DOMAIN", default_value = "localhost")]
     base_domain: String,
     /// How apps run: docker, process (no isolation), or auto.
-    #[arg(long, env = "FERRO_RUNTIME", default_value = "auto")]
+    #[arg(long, env = "FREEWAY_RUNTIME", default_value = "auto")]
     runtime: String,
     /// The container command to use (docker, podman, ...).
-    #[arg(long, env = "FERRO_CONTAINER_CLI", default_value = "docker")]
+    #[arg(long, env = "FREEWAY_CONTAINER_CLI", default_value = "docker")]
     container_cli: String,
     /// Seconds a new deployment has to start answering.
-    #[arg(long, env = "FERRO_HEALTH_TIMEOUT", default_value_t = 120)]
+    #[arg(long, env = "FREEWAY_HEALTH_TIMEOUT", default_value_t = 120)]
     health_timeout: u64,
     /// Largest accepted upload, in MiB.
-    #[arg(long, env = "FERRO_MAX_UPLOAD_MB", default_value_t = 200)]
+    #[arg(long, env = "FREEWAY_MAX_UPLOAD_MB", default_value_t = 200)]
     max_upload_mb: usize,
 }
 
@@ -97,7 +97,7 @@ enum VarCmd {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the ferro server.
+    /// Run the freeway server.
     Server(ServerArgs),
     #[command(hide = true)]
     StaticServe { dir: PathBuf },

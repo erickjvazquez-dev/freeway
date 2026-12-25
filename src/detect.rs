@@ -9,7 +9,7 @@ pub struct Plan {
     pub kind: String,
     pub install: Option<String>,
     pub build: Option<String>,
-    /// `None` for a static site (served by ferro itself) or a user Dockerfile.
+    /// `None` for a static site (served by freeway itself) or a user Dockerfile.
     pub start: Option<String>,
     /// A generated Dockerfile. `None` means: use the app's own Dockerfile.
     pub dockerfile: Option<String>,
@@ -51,7 +51,7 @@ fn render(
 }
 
 const NO_START: &str = "could not work out how to start this app: set a start command \
-                        (`ferro set --start \"...\"`), or add a Procfile or a Dockerfile";
+                        (`freeway set --start \"...\"`), or add a Procfile or a Dockerfile";
 
 #[allow(clippy::type_complexity)]
 pub fn detect(

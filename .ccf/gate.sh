@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The quality gate: formatting, lints as errors, every test. Exits non-zero on any failure.
 set -euo pipefail
-export PATH="/c/Users/erick/.cargo/bin:$HOME/.cargo/bin:$PATH"
+export PATH="$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")/.."
 mkdir -p target
 cargo fmt --all --check

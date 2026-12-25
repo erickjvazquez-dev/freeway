@@ -375,7 +375,7 @@ async fn deploy_service(
             .deployments(&svc.id, &env.id, 50)?
             .into_iter()
             .find_map(|d| d.artifact.filter(|_| d.status == "active" || d.status == "removed"))
-            .ok_or_else(|| bad("nothing to deploy yet: run `ferro up` in the app's folder, or give the service an image or a repository"))?;
+            .ok_or_else(|| bad("nothing to deploy yet: run `freeway up` in the app's folder, or give the service an image or a repository"))?;
         start_deployment(&st, &svc, &env, "redeploy", Some(&last), None)?
     };
     Ok(Json(dep))
@@ -497,11 +497,11 @@ async fn add_domain(
     let env = environment(&st, &svc.project_id, &q)?;
     let host = input.host.to_ascii_lowercase();
     validate::domain(&host).map_err(bad)?;
-    // Hostnames under the base domain belong to ferro's own naming scheme;
+    // Hostnames under the base domain belong to freeway's own naming scheme;
     // letting a service claim one would let it take another service's address.
     if host == st.cfg.base_domain || host.ends_with(&format!(".{}", st.cfg.base_domain)) {
         return Err(bad(format!(
-            "addresses under {} are assigned by ferro",
+            "addresses under {} are assigned by freeway",
             st.cfg.base_domain
         )));
     }

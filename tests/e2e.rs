@@ -1,4 +1,4 @@
-//! End-to-end tests. Each one starts a real `ferro server` (process runtime,
+//! End-to-end tests. Each one starts a real `freeway server` (process runtime,
 //! so nothing else needs to be installed), then drives it with the real CLI
 //! and plain HTTP, the way a user would.
 
@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const BIN: &str = env!("CARGO_BIN_EXE_ferro");
+const BIN: &str = env!("CARGO_BIN_EXE_freeway");
 
 struct Server {
     child: Child,
@@ -85,9 +85,9 @@ impl Server {
         Command::new(BIN)
             .args(args)
             .current_dir(cwd)
-            .env("FERRO_CONFIG_DIR", self.dir.path().join("config"))
-            .env_remove("FERRO_SERVER")
-            .env_remove("FERRO_TOKEN")
+            .env("FREEWAY_CONFIG_DIR", self.dir.path().join("config"))
+            .env_remove("FREEWAY_SERVER")
+            .env_remove("FREEWAY_TOKEN")
             .output()
             .unwrap()
     }
@@ -102,7 +102,7 @@ impl Server {
         );
         assert!(
             out.status.success(),
-            "`ferro {}` failed:\n{text}",
+            "`freeway {}` failed:\n{text}",
             args.join(" ")
         );
         text
@@ -181,7 +181,7 @@ fn deploy_update_configure_and_stop() {
         s.site("SITE.demo.localhost:1234", "/about.html"),
         (200, "about".into())
     );
-    assert_eq!(s.site("site.demo.localhost", "/.ferro.json").0, 404);
+    assert_eq!(s.site("site.demo.localhost", "/.freeway.json").0, 404);
     assert_eq!(
         s.site("site.demo.localhost", "/%2e%2e/%2e%2e/data/admin-token")
             .0,
@@ -193,7 +193,7 @@ fn deploy_update_configure_and_stop() {
     s.ok(&app, &["up"]);
     assert_eq!(s.site("site.demo.localhost", "/").1, "version two");
     let link: Value =
-        serde_json::from_str(&std::fs::read_to_string(app.join(".ferro.json")).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(app.join(".freeway.json")).unwrap()).unwrap();
     let service = link["service"].as_str().unwrap().to_string();
     let (_, deps) = s.api("GET", &format!("/services/{service}/deployments"), None);
     let statuses: Vec<&str> = deps
@@ -204,10 +204,16 @@ fn deploy_update_configure_and_stop() {
         .collect();
     assert_eq!(statuses, ["active", "removed"]);
     let first = deps[1]["id"].as_str().unwrap().to_string();
-    assert!(
-        !s.data().join("builds").join(&first).exists(),
-        "the replaced build should be pruned"
-    );
+    // Its process was only just stopped, so the folder may take a moment to go.
+    let old_build = s.data().join("builds").join(&first);
+    let started = Instant::now();
+    while old_build.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the replaced build should be pruned"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 
     // Variables.
     let out = s.ok(&app, &["variables", "set", "GREETING=hello world", "A=1"]);
@@ -307,7 +313,7 @@ fn the_api_refuses_bad_requests() {
     };
     assert_eq!(anon("/health", None), 200);
     assert_eq!(anon("/api/v1/projects", None), 401);
-    assert_eq!(anon("/api/v1/projects", Some("ferro_wrong")), 401);
+    assert_eq!(anon("/api/v1/projects", Some("freeway_wrong")), 401);
     assert_eq!(anon("/api/v1/projects", Some("")), 401);
 
     // The dashboard page is public but carries no data, and locks itself down.
@@ -443,7 +449,7 @@ fn deleting_a_service_stops_a_deployment_in_progress() {
     s.ok(&app, &["set", "--healthcheck", "/missing"]);
     s.ok(&app, &["up", "-d"]);
     let link: Value =
-        serde_json::from_str(&std::fs::read_to_string(app.join(".ferro.json")).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(app.join(".freeway.json")).unwrap()).unwrap();
     let service = link["service"].as_str().unwrap().to_string();
     let started = Instant::now();
     let port = loop {

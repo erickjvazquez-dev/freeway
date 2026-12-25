@@ -86,7 +86,7 @@ async fn clone_repo(st: &AppState, svc: &Service, dst: &Path, log: &Path) -> Res
     Ok(())
 }
 
-/// The environment a deployment runs with: variables ferro provides, then the
+/// The environment a deployment runs with: variables freeway provides, then the
 /// service's own, with `${{service.KEY}}` references resolved.
 pub fn resolve_env(
     st: &AppState,
@@ -99,24 +99,24 @@ pub fn resolve_env(
     let lookup = |service: &str, key: &str| -> Option<String> {
         let other = siblings.iter().find(|s| s.name == service)?;
         match key {
-            "FERRO_PRIVATE_DOMAIN" => Some(other.name.clone()),
-            "FERRO_PUBLIC_DOMAIN" => Some(st.default_host(other, proj, env)),
+            "FREEWAY_PRIVATE_DOMAIN" => Some(other.name.clone()),
+            "FREEWAY_PUBLIC_DOMAIN" => Some(st.default_host(other, proj, env)),
             _ => st.db.variables(&other.id, &env.id).ok()?.get(key).cloned(),
         }
     };
     let mut out = BTreeMap::new();
-    out.insert("FERRO_PROJECT_NAME".to_string(), proj.name.clone());
-    out.insert("FERRO_SERVICE_NAME".to_string(), svc.name.clone());
-    out.insert("FERRO_ENVIRONMENT_NAME".to_string(), env.name.clone());
+    out.insert("FREEWAY_PROJECT_NAME".to_string(), proj.name.clone());
+    out.insert("FREEWAY_SERVICE_NAME".to_string(), svc.name.clone());
+    out.insert("FREEWAY_ENVIRONMENT_NAME".to_string(), env.name.clone());
     out.insert(
-        "FERRO_PUBLIC_DOMAIN".to_string(),
+        "FREEWAY_PUBLIC_DOMAIN".to_string(),
         st.default_host(svc, proj, env),
     );
-    out.insert("FERRO_PRIVATE_DOMAIN".to_string(), svc.name.clone());
+    out.insert("FREEWAY_PRIVATE_DOMAIN".to_string(), svc.name.clone());
     for (k, v) in st.db.variables(&svc.id, &env.id).unwrap_or_default() {
         out.insert(k, vars::interpolate(&v, &lookup));
     }
-    // Last, so the app always listens where ferro will look for it.
+    // Last, so the app always listens where freeway will look for it.
     out.insert("PORT".to_string(), port.to_string());
     out.into_iter().collect()
 }
@@ -152,7 +152,7 @@ async fn launch(
         let volume = svc
             .volume_path
             .clone()
-            .map(|mount| (format!("ferro-{}-{}", svc.id, env.name), mount));
+            .map(|mount| (format!("freeway-{}-{}", svc.id, env.name), mount));
         (
             artifact.to_string(),
             svc.start_command.clone(),
@@ -175,7 +175,7 @@ async fn launch(
                 .join(format!("{}-{}", svc.id, env.name));
             std::fs::create_dir_all(&vol).map_err(es)?;
             envs.push((
-                "FERRO_VOLUME_DIR".into(),
+                "FREEWAY_VOLUME_DIR".into(),
                 vol.to_string_lossy().into_owned(),
             ));
         }
@@ -197,7 +197,7 @@ async fn launch(
             env: envs,
             host_port,
             internal_port,
-            network: format!("ferro-{}-{}", proj.id, env.name),
+            network: format!("freeway-{}-{}", proj.id, env.name),
             alias: svc.name.clone(),
             volume,
             log: st.log_path(&dep.id),
@@ -289,10 +289,25 @@ pub async fn stop_in_flight(st: &AppState, service_id: &str) {
 /// Delete stored builds of a service that no live deployment runs from.
 fn prune_builds(st: &AppState, service_id: &str) {
     let keep = st.db.artifacts_in_use(service_id).unwrap_or_default();
+    let mut stuck = Vec::new();
     for id in st.db.deployment_ids(service_id).unwrap_or_default() {
-        if !keep.contains(&id) {
-            let _ = std::fs::remove_dir_all(st.build_dir(&id));
+        let dir = st.build_dir(&id);
+        if !keep.contains(&id) && dir.exists() && std::fs::remove_dir_all(&dir).is_err() {
+            stuck.push(dir);
         }
+    }
+    // A process that was just stopped can hold its folder for a moment longer
+    // (always on Windows), so a folder that would not go is tried again.
+    if !stuck.is_empty() {
+        tokio::spawn(async move {
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                stuck.retain(|dir| dir.exists() && std::fs::remove_dir_all(dir).is_err());
+                if stuck.is_empty() {
+                    break;
+                }
+            }
+        });
     }
 }
 
@@ -369,7 +384,7 @@ async fn pipeline(
                     }
                     None => src.join("Dockerfile"),
                 };
-                let tag = format!("ferro/{}:{}", svc.id, dep.id);
+                let tag = format!("freeway/{}:{}", svc.id, dep.id);
                 logline(&log, "==> Building the image");
                 let built = st.runtime.build_image(&src, &dockerfile, &tag, &log).await;
                 let _ = std::fs::remove_dir_all(&src);

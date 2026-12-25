@@ -36,7 +36,7 @@ fn page(status: StatusCode, title: &str, detail: &str) -> Response {
         "<!doctype html><meta charset=utf-8><title>{title}</title>\
          <body style=\"font:16px system-ui;margin:15vh auto;max-width:32rem;padding:0 1rem;color:#222\">\
          <h1 style=\"font-size:1.4rem\">{title}</h1><p>{detail}</p>\
-         <p style=\"color:#777;font-size:.85rem\">ferro</p>"
+         <p style=\"color:#777;font-size:.85rem\">freeway</p>"
     );
     (status, Html(html)).into_response()
 }
