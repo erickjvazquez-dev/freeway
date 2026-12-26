@@ -37,6 +37,42 @@ The owner's direction: deploy his own repos with Freeway, starting with `context
 
 
 
+## Where Freeway stands against Railway
+
+From my knowledge of Railway, not checked against its current documentation. "Yes" means tested here.
+
+| Railway has | Freeway |
+|---|---|
+| Deploy a folder from the CLI | Yes |
+| Dockerfile builds; automatic builds for Node, Python, Go, Rust, static | Yes (fewer languages detected) |
+| Variables, references between services, encrypted at rest | Yes |
+| Environments | Yes |
+| Volumes | Yes (no backups) |
+| Health checks, restart on crash | Yes |
+| Rollback | Yes (last three builds) |
+| Deploy logs | Yes (polled, no search) |
+| Private networking between services | Yes on docker (network alias) |
+| Config in the repository (railway.toml) | Partly: health check only |
+| Database templates | Partly: postgres, redis |
+| Custom domains | Yes, without TLS |
+| Automatic HTTPS | No |
+| Deploy on git push (GitHub) | No |
+| Preview environments per pull request | No |
+| Watch paths (skip deploys that change nothing that runs) | No |
+| Pre-deploy command (migrations) | No |
+| Cron jobs, one-off commands with the service variables | No |
+| Metrics (CPU, memory, requests) | No |
+| Resource limits | No |
+| Replicas, more than one machine, regions | No |
+| TCP proxy for non-HTTP services from outside | No |
+| Sleep when idle | No |
+| Teams and roles | No (tokens only) |
+| Hosted for you, billing | Not a goal: Freeway is self-hosted |
+
+Where Freeway is already ahead: one binary with no account, runs on your own machine at no cost, a process runtime that needs no container engine, and it reads a Railway project as it is.
+
+Order of work toward parity: automatic HTTPS, deploy on git push, watch paths and pre-deploy command (both in railway.toml), metrics and resource limits, cron and one-off commands, then replicas.
+
 ## Next
 
 - [ ] TLS on the proxy with automatic certificates (ACME).
