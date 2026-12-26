@@ -29,6 +29,8 @@ figure does not include.
 
 | 2026-12-26 | restart decision tests | 90.34–90.42% over two runs (5,960 lines) | 571–576 | unit tests for giving up, a failed restart, and a deployment replaced during the wait. Before them the measure had slipped to 89.92%: two ticks of container code are exercised only by the container QA script, which this measure does not see |
 
+| 2026-12-26 | container QA measured too | 93.37% (5,960 lines), Windows with Docker | 395 | `.ccf/hooks/coverage.sh` now measures the tests and the container QA together where a container engine runs; the same tests alone read 90.34%. CI measures it on Linux and refuses to fall back to the narrower measure |
+
 The floor the gate and CI enforce is in `.ccf/coverage-floor` (90). The measure moves by about 0.1 between runs and machines (a few lines depend on timing), so the floor is raised only when there is clear room above it. It only moves up.
 
 Lowest files at the first measurement: `server/runtime.rs` 44%, `staticserve.rs` 48%,

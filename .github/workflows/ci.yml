@@ -54,9 +54,12 @@ jobs:
       - run: cargo audit
 
   coverage:
-    # Measured on Windows, where the floor in .ccf/coverage-floor was recorded.
-    runs-on: windows-latest
-    timeout-minutes: 30
+    # The tests and the container QA together, so the docker runtime counts.
+    # On Linux, because that is where the runner has a container engine.
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      COVERAGE_REQUIRE_QA: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -66,5 +69,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
-      - shell: bash
-        run: cargo llvm-cov --summary-only --fail-under-lines "$(tr -d '[:space:]' < .ccf/coverage-floor)"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: ./.ccf/hooks/coverage.sh

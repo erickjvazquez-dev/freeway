@@ -28,12 +28,16 @@ unset FREEWAY_SERVER FREEWAY_TOKEN
 PROXY=18480
 fails=0
 
-"$FREEWAY" server --data-dir "$WORK/data" --api-addr 127.0.0.1:18478 --proxy-addr 127.0.0.1:$PROXY \
-  --runtime docker --health-timeout 180 >"$WORK/server.log" 2>&1 &
+# The server's input is a pipe this script holds open. Closing it asks the
+# server to stop by itself, which also lets a coverage build write its results.
+exec 9> >("$FREEWAY" server --data-dir "$WORK/data" --api-addr 127.0.0.1:18478 --proxy-addr 127.0.0.1:$PROXY \
+  --runtime docker --health-timeout 180 --stop-on-stdin-close >"$WORK/server.log" 2>&1)
 SERVER=$!
 
 cleanup() {
   (cd "$WORK/site" 2>/dev/null && "$FREEWAY" delete --project --yes >/dev/null 2>&1)
+  exec 9>&-
+  for _ in $(seq 1 100); do kill -0 "$SERVER" 2>/dev/null || break; sleep 0.2; done
   kill "$SERVER" 2>/dev/null
   wait "$SERVER" 2>/dev/null
   sleep 1
