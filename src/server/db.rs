@@ -58,6 +58,9 @@ CREATE TABLE IF NOT EXISTS repo_heads(
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
   sha TEXT NOT NULL,
   PRIMARY KEY(service_id, environment_id));
+CREATE TABLE IF NOT EXISTS webhooks(
+  service_id TEXT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,
+  secret TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS domains(
   id TEXT PRIMARY KEY,
   service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
@@ -636,6 +639,38 @@ impl Db {
             params![json, service_id, env_id],
         )?;
         Ok(())
+    }
+
+    // The secret a git host signs its push notices with, stored encrypted.
+
+    pub fn webhook_secret(&self, service_id: &str) -> R<Option<String>> {
+        let sealed: Vec<String> = self.list(
+            "SELECT secret FROM webhooks WHERE service_id=?",
+            [service_id],
+            |r| r.get(0),
+        )?;
+        Ok(sealed
+            .first()
+            .and_then(|s| self.1.open(&format!("webhook:{service_id}"), s).ok()))
+    }
+
+    pub fn set_webhook_secret(&self, service_id: &str, secret: &str) -> R<()> {
+        self.c().execute(
+            "INSERT INTO webhooks VALUES(?,?)
+             ON CONFLICT(service_id) DO UPDATE SET secret=excluded.secret",
+            params![
+                service_id,
+                self.1.seal(&format!("webhook:{service_id}"), secret)
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_webhook(&self, service_id: &str) -> R<bool> {
+        Ok(self
+            .c()
+            .execute("DELETE FROM webhooks WHERE service_id=?", [service_id])?
+            > 0)
     }
 
     // Domains.

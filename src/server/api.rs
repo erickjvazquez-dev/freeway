@@ -577,6 +577,108 @@ async fn stop_service(
     Ok(Json(json!({ "stopped": svc.name })))
 }
 
+// Push notices from a git host.
+
+/// The largest push notice read. Only its signature matters, not its contents.
+const MAX_HOOK_BYTES: usize = 5 * 1024 * 1024;
+
+/// True if `header` is the signature a holder of `secret` would put on
+/// `body`, in the form GitHub sends: `sha256=` and 64 hex digits.
+fn signed_by(secret: &str, body: &[u8], header: &str) -> bool {
+    use hmac::Mac;
+    let Some(hex) = header.strip_prefix("sha256=") else {
+        return false;
+    };
+    if hex.len() != 64 {
+        return false;
+    }
+    let mut given = [0u8; 32];
+    for (i, byte) in given.iter_mut().enumerate() {
+        match hex.get(i * 2..i * 2 + 2).map(|d| u8::from_str_radix(d, 16)) {
+            Some(Ok(b)) => *byte = b,
+            _ => return false,
+        }
+    }
+    let Ok(mut mac) = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(body);
+    // Compared in constant time.
+    mac.verify_slice(&given).is_ok()
+}
+
+/// Create the service's push-notice secret, or replace it. Shown once.
+async fn create_webhook(State(st): St, Path(id): Path<String>) -> Res<Value> {
+    let svc = service(&st, &id)?;
+    if svc.repo.is_none() {
+        return Err(bad(
+            "this service is not built from a repository, so there is nothing to deploy on a push",
+        ));
+    }
+    let secret = super::new_token().replacen("freeway_", "whsec_", 1);
+    st.db.set_webhook_secret(&svc.id, &secret)?;
+    Ok(Json(
+        json!({ "path": format!("/hooks/{}", svc.id), "secret": secret }),
+    ))
+}
+
+async fn delete_webhook(State(st): St, Path(id): Path<String>) -> Res<Value> {
+    let svc = service(&st, &id)?;
+    Ok(Json(json!({ "removed": st.db.remove_webhook(&svc.id)? })))
+}
+
+/// A git host says a repository was pushed to. Not behind a token: the
+/// signature on the body is the proof. What the body says is not used; the
+/// repository itself is asked what its newest commit is.
+async fn receive_hook(
+    State(st): St,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    let now = Instant::now();
+    if ip.is_some_and(|ip| st.logins.blocked(ip, now)) {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many refused requests from this address. Wait a minute and try again.".into(),
+        ));
+    }
+    let signature = req
+        .headers()
+        .get("x-hub-signature-256")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let body = axum::body::to_bytes(req.into_body(), MAX_HOOK_BYTES)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "the notice is too large".into(),
+            )
+        })?;
+    // An unknown service, one without a secret and a wrong signature all get
+    // the same answer, so this cannot be used to find out which services exist.
+    let secret = st.db.webhook_secret(&id).ok().flatten();
+    if !secret.is_some_and(|secret| signed_by(&secret, &body, &signature)) {
+        if let Some(ip) = ip {
+            st.logins.failed(ip, now);
+        }
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid signature".into(),
+        ));
+    }
+    let checker = st.clone();
+    tokio::spawn(async move {
+        deploy::check_service(&checker, &id).await;
+    });
+    Ok((StatusCode::ACCEPTED, Json(json!({ "checking": true }))))
+}
+
 // Variables.
 
 async fn get_variables(
@@ -835,6 +937,10 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/services/{id}/deploy", post(deploy_service))
         .route("/services/{id}/upload", post(upload_service))
         .route("/services/{id}/stop", post(stop_service))
+        .route(
+            "/services/{id}/webhook",
+            post(create_webhook).delete(delete_webhook),
+        )
         .route("/services/{id}/deployments", get(list_deployments))
         .route("/services/{id}/domains", get(list_domains).post(add_domain))
         .route("/domains/{id}", delete(delete_domain))
@@ -847,6 +953,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .fallback(|| async { missing("endpoint") });
     Router::new()
         .route("/health", get(health))
+        .route("/hooks/{id}", post(receive_hook))
         .route("/", get(dashboard))
         .nest("/api/v1", api)
         .with_state(st)
@@ -895,6 +1002,163 @@ mod tests {
             b,
             t0 + Duration::from_secs(u64::from(MAX_FAILED_LOGINS * 3) * 10)
         ));
+    }
+
+    #[test]
+    fn a_push_notice_must_carry_the_right_signature() {
+        // The example from GitHub's documentation.
+        let (secret, body) = ("It's a Secret to Everybody", b"Hello, World!");
+        let good = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+        assert!(signed_by(secret, body, good));
+        assert!(!signed_by("another secret", body, good));
+        assert!(!signed_by(secret, b"Hello, World?", good));
+        for bad in [
+            "",
+            "sha256=",
+            "757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17",
+            "sha1=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17",
+            "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e1",
+            "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e1z",
+            "sha256=é57107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e1",
+        ] {
+            assert!(!signed_by(secret, body, bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn push_notices_are_refused_without_a_valid_signature() {
+        use hmac::Mac;
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let st = testing::state(dir.path());
+        let token = super::super::new_token();
+        st.db.insert_token("t", &hash_token(&token)).unwrap();
+        let project = st.db.create_project("hooks").unwrap();
+        let app = router(st.clone());
+        let call = |method: &str, path: &str, headers: Vec<(&str, String)>, body: &str| {
+            let mut req = Request::builder().method(method).uri(path);
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            let req = req.body(Body::from(body.to_string())).unwrap();
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, value)
+            }
+        };
+        let auth = || {
+            vec![
+                ("authorization", format!("Bearer {token}")),
+                ("content-type", "application/json".to_string()),
+            ]
+        };
+        let make = |name: &str, repo: Option<&str>| {
+            let mut body = json!({ "name": name });
+            if let Some(repo) = repo {
+                body["repo"] = json!(repo);
+            }
+            call(
+                "POST",
+                &format!("/api/v1/projects/{}/services", project.id),
+                auth(),
+                &body.to_string(),
+            )
+        };
+        let (status, plain) = make("plain", None).await;
+        assert_eq!(status, StatusCode::OK, "{plain}");
+        let (status, repo) = make("fromgit", Some("https://example.invalid/a/b.git")).await;
+        assert_eq!(status, StatusCode::OK, "{repo}");
+        let (plain, repo) = (plain["id"].as_str().unwrap(), repo["id"].as_str().unwrap());
+
+        // Creating a secret needs a token, and a repository to deploy from.
+        let path = format!("/api/v1/services/{repo}/webhook");
+        assert_eq!(
+            call("POST", &path, vec![], "").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, _) = call(
+            "POST",
+            &format!("/api/v1/services/{plain}/webhook"),
+            auth(),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, made) = call("POST", &path, auth(), "").await;
+        assert_eq!(status, StatusCode::OK, "{made}");
+        let secret = made["secret"].as_str().unwrap().to_string();
+        let hook = made["path"].as_str().unwrap().to_string();
+        assert!(secret.starts_with("whsec_") && hook == format!("/hooks/{repo}"));
+        // The secret is not in the database as text.
+        let db = std::fs::read(dir.path().join("freeway.db")).unwrap_or_default();
+        assert!(!db.windows(secret.len()).any(|w| w == secret.as_bytes()));
+
+        let sign = |secret: &str, body: &str| {
+            let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(body.as_bytes());
+            let hex: String = mac
+                .finalize()
+                .into_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            vec![("x-hub-signature-256", format!("sha256={hex}"))]
+        };
+        let body = r#"{"ref":"refs/heads/main"}"#;
+        // No signature, a wrong one, the right one on another body, an
+        // unknown service and a service without a secret: all the same answer.
+        let refused = [
+            call("POST", &hook, vec![], body).await,
+            call("POST", &hook, sign("whsec_wrong", body), body).await,
+            call("POST", &hook, sign(&secret, body), "{}").await,
+            call("POST", "/hooks/nope", sign(&secret, body), body).await,
+            call(
+                "POST",
+                &format!("/hooks/{plain}"),
+                sign(&secret, body),
+                body,
+            )
+            .await,
+        ];
+        for (status, answer) in &refused {
+            assert_eq!(*status, StatusCode::UNAUTHORIZED);
+            assert_eq!(answer, &refused[0].1);
+        }
+        assert_eq!(
+            call("GET", &hook, vec![], "").await.0,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        // Signed properly: accepted.
+        let (status, answer) = call("POST", &hook, sign(&secret, body), body).await;
+        assert_eq!(
+            (status, answer),
+            (StatusCode::ACCEPTED, json!({ "checking": true }))
+        );
+
+        // A new secret replaces the old one; removing it closes the door.
+        let (_, again) = call("POST", &path, auth(), "").await;
+        let newer = again["secret"].as_str().unwrap().to_string();
+        assert_ne!(newer, secret);
+        assert_eq!(
+            call("POST", &hook, sign(&secret, body), body).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call("POST", &hook, sign(&newer, body), body).await.0,
+            StatusCode::ACCEPTED
+        );
+        let (_, gone) = call("DELETE", &path, auth(), "").await;
+        assert_eq!(gone, json!({ "removed": true }));
+        assert_eq!(
+            call("POST", &hook, sign(&newer, body), body).await.0,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[test]

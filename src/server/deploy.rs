@@ -150,56 +150,71 @@ async fn changed_paths(st: &AppState, repo: &str, old: &str, new: &str) -> Optio
 pub async fn poll_repos(st: &Arc<AppState>) -> usize {
     let mut started = 0;
     for proj in st.db.projects().unwrap_or_default() {
-        let envs = st.db.environments(&proj.id).unwrap_or_default();
-        let Some(env) = envs
-            .iter()
-            .find(|e| e.name == "production")
-            .or(envs.first())
-        else {
-            continue;
-        };
         for svc in st.db.services(&proj.id).unwrap_or_default() {
-            let Some(repo) = svc.repo.as_deref() else {
-                continue;
-            };
-            let Ok(Some(deployed)) = st.db.repo_head(&svc.id, &env.id) else {
-                continue;
-            };
-            // One at a time: a deployment on its way will pick up the newest commit.
-            if !matches!(st.db.in_flight(&svc.id, &env.id), Ok((0, _))) {
-                continue;
-            }
-            let Some(head) = remote_head(repo, svc.branch.as_deref()).await else {
-                continue;
-            };
-            if head == deployed {
-                continue;
-            }
-            // The app may say which paths matter to what runs. A commit that
-            // changes none of them is noted and not deployed. If the change
-            // cannot be worked out, it is deployed: a wasted build is better
-            // than a fix that never ships.
-            let watch = st.db.repo_watch(&svc.id, &env.id).unwrap_or_default();
-            if !watch.is_empty() {
-                if let Some(changed) = changed_paths(st, repo, &deployed, &head).await {
-                    if !crate::appconfig::touches_watched(&watch, &changed) {
-                        println!(
-                            "{}/{}: commit {} changes no watched path, not deployed",
-                            proj.name,
-                            svc.name,
-                            &head[..12]
-                        );
-                        let _ = st.db.set_repo_head(&svc.id, &env.id, &head);
-                        continue;
-                    }
-                }
-            }
-            if super::api::start_deployment(st, &svc, env, "repo", None, None).is_ok() {
+            if check_repo(st, &proj, &svc).await {
                 started += 1;
             }
         }
     }
     started
+}
+
+/// Check one service's repository now, as a push notice from its git host
+/// asks. Returns whether a deployment was started.
+pub async fn check_service(st: &Arc<AppState>, service_id: &str) -> bool {
+    let Ok(Some(svc)) = st.db.service(service_id) else {
+        return false;
+    };
+    let Ok(Some(proj)) = st.db.project(&svc.project_id) else {
+        return false;
+    };
+    check_repo(st, &proj, &svc).await
+}
+
+async fn check_repo(st: &Arc<AppState>, proj: &Project, svc: &Service) -> bool {
+    let envs = st.db.environments(&proj.id).unwrap_or_default();
+    let Some(env) = envs
+        .iter()
+        .find(|e| e.name == "production")
+        .or(envs.first())
+    else {
+        return false;
+    };
+    let Some(repo) = svc.repo.as_deref() else {
+        return false;
+    };
+    let Ok(Some(deployed)) = st.db.repo_head(&svc.id, &env.id) else {
+        return false;
+    };
+    // One at a time: a deployment on its way will pick up the newest commit.
+    if !matches!(st.db.in_flight(&svc.id, &env.id), Ok((0, _))) {
+        return false;
+    }
+    let Some(head) = remote_head(repo, svc.branch.as_deref()).await else {
+        return false;
+    };
+    if head == deployed {
+        return false;
+    }
+    // The app may say which paths matter to what runs. A commit that changes
+    // none of them is noted and not deployed. If the change cannot be worked
+    // out, it is deployed: a wasted build is better than a fix that never ships.
+    let watch = st.db.repo_watch(&svc.id, &env.id).unwrap_or_default();
+    if !watch.is_empty() {
+        if let Some(changed) = changed_paths(st, repo, &deployed, &head).await {
+            if !crate::appconfig::touches_watched(&watch, &changed) {
+                println!(
+                    "{}/{}: commit {} changes no watched path, not deployed",
+                    proj.name,
+                    svc.name,
+                    &head[..12]
+                );
+                let _ = st.db.set_repo_head(&svc.id, &env.id, &head);
+                return false;
+            }
+        }
+    }
+    super::api::start_deployment(st, svc, env, "repo", None, None).is_ok()
 }
 
 /// Clone the service's repository into `dst`. Returns the commit it is at.
@@ -1301,6 +1316,14 @@ mod tests {
             leftovers, 0,
             "a folder used for comparing commits was left behind"
         );
+
+        // A push notice checks that one service at once.
+        assert!(!check_service(&st, &svc.id).await, "nothing new");
+        std::fs::write(repo.join("src/app.py"), "print(2)").unwrap();
+        git(&repo, &["commit", "-q", "-am", "more code"]);
+        assert!(check_service(&st, &svc.id).await);
+        assert_eq!(settled(&st, &svc.id, &env.id).await.len(), 5);
+        assert!(!check_service(&st, "no-such-service").await);
 
         // A service without a repository is never touched.
         let mut plain = repo_service("unused", None);

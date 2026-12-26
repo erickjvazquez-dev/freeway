@@ -210,6 +210,13 @@ enum Cmd {
         #[command(flatten)]
         flags: ServiceFlags,
     },
+    /// Set up deploys the moment a repository is pushed to: prints the
+    /// address and secret to give the git host.
+    Webhook {
+        /// Stop accepting push notices for this service.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Stop the linked service.
     Down,
     /// List environments, or switch this folder to one (created if new).
@@ -299,6 +306,7 @@ fn main() {
         Cmd::Domain { host, remove } => ctx().and_then(|c| cli::domain(&c, host, remove)),
         Cmd::Status => ctx().and_then(|c| cli::status(&c)),
         Cmd::Set { flags } => ctx().and_then(|c| cli::set(&c, flags.into())),
+        Cmd::Webhook { remove } => ctx().and_then(|c| cli::webhook(&c, remove)),
         Cmd::Down => ctx().and_then(|c| cli::down(&c)),
         Cmd::Environment { name } => cli::environment(name),
         Cmd::Token { cmd } => match cmd {

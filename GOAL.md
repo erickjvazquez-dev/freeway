@@ -62,7 +62,7 @@ From my knowledge of Railway, not checked against its current documentation. "Ye
 | Database templates | Partly: postgres, redis |
 | Custom domains | Yes, without TLS |
 | Automatic HTTPS | No |
-| Deploy on git push (GitHub) | Partly: the server checks each repository every minute and deploys a new commit; no webhook yet |
+| Deploy on git push (GitHub) | Partly: the server checks each repository every minute and deploys a new commit; and `freeway webhook` gives a signed endpoint for instant deploys (GitHub signature format only) |
 | Preview environments per pull request | No |
 | Watch paths (skip deploys that change nothing that runs) | Yes, from `railway.toml` |
 | Pre-deploy command (migrations) | No |
@@ -82,7 +82,7 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 ## Next
 
 - [ ] TLS on the proxy with automatic certificates (ACME).
-- [ ] Deploy on git push, next steps: a webhook endpoint with a shared secret (instant, for servers GitHub can reach); a per-service switch to turn it off; other environments than production.
+- [ ] Deploy on git push, next steps: a per-service switch to turn it off; other environments than production.
 - [ ] Resource limits per service (memory, CPU) on the docker runtime.
 - [ ] Build cache limits (the engine's build cache is never pruned).
 - [ ] Stream logs (server-sent events) instead of polling; keep runtime logs bounded (rotation).
@@ -112,6 +112,7 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [x] QA hooks: dashboard in a headless browser; static, Node and redis deploys on real containers.
 - [x] A service deleted mid-deploy does not leave its app running (regression test).
 - [x] SEC-1 Variables are encrypted at rest (XChaCha20-Poly1305, key file beside the database, bound to their row).
+- [x] Webhook: `POST /hooks/<service>` with a GitHub-style HMAC-SHA256 signature makes the server check that repository at once. Secret stored encrypted, shown once, replaceable, removable. Tested with GitHub's documented example signature. Not tested: a delivery from GitHub itself (this machine is not reachable from it). Not done: GitLab's token header.
 - [x] Watch paths: `watchPatterns` in `railway.toml` / `railway.json` decide whether a new commit is deployed. Only file lists are fetched to compare commits (1.7 s and 250 KB on the context-forge repository). If the comparison fails, the commit is deployed.
 - [x] A service with a repository is deployed again when its branch has a new commit (checked every 60 s, `--repo-poll`; unit-tested against a local repository). A commit whose build failed is not retried.
 - [x] Container variables are kept off the `docker run` command line (private file removed after start; values of several lines through the command's environment). Exception: a value of several lines under a name the engine command reads itself, such as `PATH`.

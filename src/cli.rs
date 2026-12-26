@@ -694,6 +694,31 @@ pub fn set(ctx: &Ctx, input: ServiceInput) -> Result<()> {
     Ok(())
 }
 
+/// Create (or replace, or remove) the address and secret a git host uses to
+/// say that the service's repository was pushed to.
+pub fn webhook(ctx: &Ctx, remove: bool) -> Result<()> {
+    let path = format!("/services/{}/webhook", ctx.service()?);
+    if remove {
+        let _: Value = ctx.client.delete(&path)?;
+        println!("Removed. Push notices for this service are refused from now on.");
+        return Ok(());
+    }
+    let made: Value = ctx.client.post(&path, &json!({}))?;
+    println!(
+        "Payload URL   <this server's public address>{}",
+        made["path"].as_str().unwrap_or_default()
+    );
+    println!("Content type  application/json");
+    println!(
+        "Secret        {}",
+        made["secret"].as_str().unwrap_or_default()
+    );
+    println!();
+    println!("The secret is shown once; running this again replaces it.");
+    println!("Add these as a webhook for push events on the repository.");
+    Ok(())
+}
+
 pub fn down(ctx: &Ctx) -> Result<()> {
     let _: Value = ctx.client.post(
         &format!("/services/{}/stop{}", ctx.service()?, ctx.q()),
