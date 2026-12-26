@@ -55,6 +55,8 @@ pub struct AppState {
     /// Hostname to the local port of the deployment that serves it.
     pub routes: RwLock<HashMap<String, u16>>,
     pub http: reqwest::Client,
+    /// The client the proxy forwards ordinary requests with.
+    pub upstream: proxy::Upstream,
     /// Failed logins per client address.
     pub logins: api::LoginLimiter,
     /// One lock per service and environment, so its deployments run one at a time.
@@ -85,6 +87,7 @@ impl AppState {
                 .no_proxy()
                 .build()?,
             locks: Mutex::default(),
+            upstream: proxy::upstream_client(),
             logins: api::LoginLimiter::default(),
             cfg,
         })

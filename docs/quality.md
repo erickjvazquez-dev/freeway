@@ -121,6 +121,34 @@ overlapping on every measure. No gain, so the first two were not kept. The
 third (never use a proxy from the environment to reach an app) was kept as a
 correctness fix, not a speed one.
 
+### 2026-12-26, a lower-level client for the proxy (PERF-1)
+
+Ordinary requests are now forwarded with hyper's own client instead of
+reqwest (protocol upgrades still use reqwest). The cut-off for an app that
+goes silent was rebuilt for the new path and has its own test.
+
+Four comparisons against the build before the change, 50,000 requests each:
+
+| Comparison | Proxy 64 conn, median req/s | Proxy 1 conn, median req/s |
+|---|---|---|
+| 5 rounds, before the silent-app cut-off was added back | 43,222 → 46,065 (+6.6%) | 4,819 → 5,377 (+11.6%, ranges apart) |
+| 5 rounds, final code | 43,539 → 45,143 (+3.7%) | 4,756 → 5,146 (+8.2%) |
+| 11 rounds, final code | 37,195 → 39,929 (+7.4%) | 4,035 → 4,390 (+8.8%) |
+| 9 rounds, final code, paired | 36,645 → 40,610 (+10.8%) | 4,015 → 4,308 (+7.3%) |
+
+Reading, stated carefully: the ranges overlap in all but one cell, because the
+machine was busy and drifted between rounds (the app asked directly swung from
+53,000 to 91,000 requests/s in the last run). Compared round by round in that
+run, the new build was faster in 7 of 9 rounds at both connection counts and
+had the lower median latency in 8 of 9, while the measures the change does not
+touch (the API, the app asked directly) split about evenly. Every comparison
+shows a gain between 4% and 12%. So: a real gain of roughly 5–10% is likely,
+not proven to the standard of non-overlapping ranges. Cost: the binary is 4.4%
+larger (10,512,896 → 10,971,648 bytes).
+
+The comparison script now also reports, per measure, in how many rounds the
+new build was higher and the median change within a round.
+
 ### 2026-12-25, upload memory (SEC-6)
 
 Peak memory of the server process while receiving one 150 MiB upload, previous

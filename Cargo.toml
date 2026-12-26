@@ -13,8 +13,9 @@ chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1"
 futures-util = "0.3"
+http-body = "1"
 hyper = "1"
-hyper-util = { version = "0.1", features = ["server-auto", "http1", "http2", "tokio", "service"] }
+hyper-util = { version = "0.1", features = ["server-auto", "client-legacy", "http1", "http2", "tokio", "service"] }
 ignore = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "blocking", "json"] }
 rusqlite = { version = "0.44", features = ["bundled"] }

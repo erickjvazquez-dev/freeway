@@ -1,6 +1,8 @@
 // Compare two freeway binaries: alternate them ROUNDS times and report, for
 // each measure, the median and the range of each build. A difference is only
-// called real when the two ranges do not overlap.
+// called real when the two ranges do not overlap, or when the new build is on
+// the same side of the old one in every round (the machine drifts between
+// rounds, which widens the ranges without changing which build is faster).
 //   node .ccf/hooks/bench-compare.mjs <bench-exe> <old-binary> <new-binary> [rounds] [requests]
 import { execFileSync } from "node:child_process";
 
@@ -41,15 +43,19 @@ const stats = (xs) => {
   return { median: s[Math.floor(s.length / 2)], min: s[0], max: s[s.length - 1] };
 };
 const fmt = (n) => (Math.abs(n) >= 100 ? Math.round(n).toLocaleString("en-US") : String(Math.round(n * 100) / 100));
-console.log(`| Measure | Old: median (range) | New: median (range) | Change in median | Ranges overlap |`);
-console.log(`|---|---|---|---|---|`);
+console.log(`| Measure | Old: median (range) | New: median (range) | Change in median | Ranges overlap | New higher in rounds | Median change within a round |`);
+console.log(`|---|---|---|---|---|---|---|`);
 for (const key of Object.keys(samples.old[0])) {
   const o = stats(samples.old.map((s) => s[key]));
   const n = stats(samples.new.map((s) => s[key]));
   const change = o.median ? ((n.median - o.median) / o.median) * 100 : 0;
   const overlap = o.min <= n.max && n.min <= o.max;
+  // The machine drifts between rounds, so also compare each round's pair.
+  const pairs = samples.old.map((old, i) => [old[key], samples.new[i][key]]);
+  const higher = pairs.filter(([a, b]) => b > a).length;
+  const within = stats(pairs.filter(([a]) => a).map(([a, b]) => ((b - a) / a) * 100));
   console.log(
-    `| ${key} | ${fmt(o.median)} (${fmt(o.min)}–${fmt(o.max)}) | ${fmt(n.median)} (${fmt(n.min)}–${fmt(n.max)}) | ${change >= 0 ? "+" : ""}${change.toFixed(1)}% | ${overlap ? "yes" : "no"} |`
+    `| ${key} | ${fmt(o.median)} (${fmt(o.min)}–${fmt(o.max)}) | ${fmt(n.median)} (${fmt(n.min)}–${fmt(n.max)}) | ${change >= 0 ? "+" : ""}${change.toFixed(1)}% | ${overlap ? "yes" : "no"} | ${higher} of ${rounds} | ${within.median === undefined ? "" : (within.median >= 0 ? "+" : "") + within.median.toFixed(1) + "%"} |`
   );
 }
 console.log(`\n${rounds} alternated rounds, ${requests} requests per load test.`);

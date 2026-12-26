@@ -9,7 +9,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     Router,
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{future::Future, net::SocketAddr, sync::Arc};
 
 /// Headers that describe one connection and must not be passed along.
 const HOP_BY_HOP: [&str; 9] = [
@@ -38,6 +38,116 @@ fn wants_upgrade(headers: &HeaderMap) -> Option<axum::http::HeaderValue> {
         .flat_map(|v| v.split(','))
         .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
     headers.get(header::UPGRADE).filter(|_| asked).cloned()
+}
+
+pub type Upstream =
+    hyper_util::client::legacy::Client<hyper_util::client::legacy::connect::HttpConnector, Body>;
+
+/// The client used to reach apps: plain HTTP/1.1 on loopback, with kept-alive
+/// connections. Never goes through a proxy from the environment.
+pub fn upstream_client() -> Upstream {
+    let mut connector = hyper_util::client::legacy::connect::HttpConnector::new();
+    connector.set_connect_timeout(Some(std::time::Duration::from_secs(5)));
+    connector.set_nodelay(true);
+    hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .build(connector)
+}
+
+/// Send an ordinary request to the app and pass its answer back.
+async fn forward(
+    st: &AppState,
+    method: axum::http::Method,
+    url: &str,
+    headers: HeaderMap,
+    length: Option<axum::http::HeaderValue>,
+    body: Body,
+) -> Response {
+    let bad_gateway = || {
+        page(
+            StatusCode::BAD_GATEWAY,
+            "The app did not respond",
+            "The service on this address is deployed but did not answer the request.",
+        )
+    };
+    let Ok(mut request) = hyper::Request::builder().method(method).uri(url).body(body) else {
+        return bad_gateway();
+    };
+    *request.headers_mut() = headers;
+    // A known length is kept, so the app sees the same framing the client sent.
+    if let Some(length) = length {
+        request.headers_mut().insert(header::CONTENT_LENGTH, length);
+    }
+    // An app that never answers does not hold the request for ever.
+    let idle = super::UPSTREAM_IDLE;
+    match tokio::time::timeout(idle, st.upstream.request(request)).await {
+        Ok(Ok(answer)) => {
+            let (mut parts, body) = answer.into_parts();
+            for name in HOP_BY_HOP {
+                parts.headers.remove(name);
+            }
+            Response::from_parts(parts, Body::new(IdleLimit::new(body, idle)))
+        }
+        _ => bad_gateway(),
+    }
+}
+
+/// A response body that fails if the app sends nothing for `idle`. An app
+/// that goes silent in the middle of a response would otherwise keep the
+/// client's connection, and one of the proxy's connection slots, for ever.
+struct IdleLimit<B> {
+    inner: B,
+    idle: std::time::Duration,
+    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<B> IdleLimit<B> {
+    fn new(inner: B, idle: std::time::Duration) -> Self {
+        IdleLimit {
+            inner,
+            idle,
+            deadline: Box::pin(tokio::time::sleep(idle)),
+        }
+    }
+}
+
+impl<B> http_body::Body for IdleLimit<B>
+where
+    B: http_body::Body<Data = axum::body::Bytes> + Unpin,
+    B::Error: Into<axum::BoxError>,
+{
+    type Data = axum::body::Bytes;
+    type Error = axum::BoxError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        match std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(frame) => {
+                // Something arrived: the wait starts again.
+                let next = tokio::time::Instant::now() + this.idle;
+                this.deadline.as_mut().reset(next);
+                Poll::Ready(frame.map(|f| f.map_err(Into::into)))
+            }
+            Poll::Pending => match this.deadline.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    Poll::Ready(Some(Err("the app stopped sending its response".into())))
+                }
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 fn page(status: StatusCode, title: &str, detail: &str) -> Response {
@@ -141,6 +251,17 @@ async fn handle(
         Some(n) => n > 0,
         None => parts.headers.contains_key(header::TRANSFER_ENCODING),
     };
+    if upgrade.is_none() {
+        return forward(
+            &st,
+            parts.method,
+            &url,
+            headers,
+            length,
+            if has_body { body } else { Body::empty() },
+        )
+        .await;
+    }
     let mut out = st.http.request(parts.method, url).headers(headers);
     if let Some(protocol) = &upgrade {
         out = out
@@ -374,6 +495,41 @@ mod tests {
         assert_eq!(h["x-forwarded-proto"], "https");
         // Only the two real schemes are passed on.
         assert_eq!(send("gopher").await["x-forwarded-proto"], "http");
+    }
+
+    #[tokio::test]
+    async fn a_response_that_goes_silent_is_cut_off() {
+        use futures_util::StreamExt;
+        let idle = std::time::Duration::from_millis(150);
+        // Sends one piece, then nothing, and never ends.
+        let silent =
+            futures_util::stream::once(async { Ok::<_, std::io::Error>(Bytes::from("first")) })
+                .chain(futures_util::stream::pending());
+        let body = Body::new(IdleLimit::new(Body::from_stream(silent), idle));
+        let started = std::time::Instant::now();
+        let mut pieces = body.into_data_stream();
+        assert_eq!(pieces.next().await.unwrap().unwrap(), "first");
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), pieces.next())
+            .await
+            .expect("a silent response was held open");
+        assert!(
+            end.unwrap().is_err(),
+            "the cut-off must be an error, not a clean end"
+        );
+        assert!(started.elapsed() >= idle);
+
+        // A response that keeps sending, slower than the limit in total, is left alone.
+        let steady = futures_util::stream::iter(0..4).then(|i| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            Ok::<_, std::io::Error>(Bytes::from(i.to_string()))
+        });
+        let whole = axum::body::to_bytes(
+            Body::new(IdleLimit::new(Body::from_stream(Box::pin(steady)), idle)),
+            64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(whole, "0123");
     }
 
     #[test]

@@ -23,7 +23,7 @@ decision or action from the owner and are not for the loop to settle.
 
 - [ ] FLAKE-1 Seen once on Windows (2026-12-26): after a failed deploy the old version answered 502. Not reproduced in 52 further runs; the test now prints status and logs when it happens. Find the cause if it recurs.
 - [ ] COV-1 Coverage campaign: `server/runtime.rs`, `cli.rs`, `server/deploy.rs` are the lowest. Run the docker runtime under coverage in CI on Linux.
-- [ ] PERF-1 The proxy is now the limit (about 36k requests/s against 86k direct). Profile it; candidates: a hyper client instead of reqwest, no per-request allocations for routing.
+- [ ] PERF-1 Proxy speed. Done: hyper client instead of reqwest (likely 5–10% faster, see docs/quality.md). Left: measure on a quiet machine; look at per-request allocations (URL string, header copies); the proxy does each request twice, so the ceiling is about half of direct speed.
 
 
 

@@ -480,6 +480,7 @@ dependencies = [
  "clap",
  "flate2",
  "futures-util",
+ "http-body",
  "hyper",
  "hyper-util",
  "ignore",
