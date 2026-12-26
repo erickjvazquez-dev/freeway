@@ -113,10 +113,15 @@ Fixed since, both medium findings:
   request bodies instead of holding up to 8 MiB each in memory; a silent app
   is cut off after 5 minutes (SEC-5).
 
-Still open, tracked in GOAL.md as SEC-6 and SEC-7 (both low): uploads are held
-in memory and deployments queue without limit; client-supplied
-`X-Forwarded-For` is passed on. Also not covered: a connection that completes
-one request and then sits idle is not timed out, only counted against the ceiling.
+- Client-supplied `X-Forwarded-For` and `X-Forwarded-Proto` are dropped unless
+  the connection comes from a proxy listed with `--trusted-proxy` (SEC-7).
+
+Correction: an earlier version of this page said a connection that sits idle
+after a completed request is never timed out. A test added since shows it is
+closed after the request-head timeout (15 seconds by default).
+
+Still open, tracked in GOAL.md as SEC-6 (low): uploads are held in memory and
+deployments queue without limit.
 
 One finding was not a defect: the base domain is already lower-cased when the
 server starts.

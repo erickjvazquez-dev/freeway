@@ -85,18 +85,29 @@ async fn handle(
             headers.append(name.clone(), value.clone());
         }
     }
-    let forwarded_for = match parts
-        .headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-    {
+    // What a client says about where it came from is believed only when the
+    // connection is from a proxy the operator listed. Anyone else could claim
+    // any address, and apps use this header for rate limits and audit logs.
+    let trusted = st.cfg.trusted_proxies.contains(&peer.ip());
+    let claimed = |name: &str| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .filter(|_| trusted)
+    };
+    let forwarded_for = match claimed("x-forwarded-for") {
         Some(prev) => format!("{prev}, {}", peer.ip()),
         None => peer.ip().to_string(),
+    };
+    let proto = match claimed("x-forwarded-proto") {
+        Some(p) if p.eq_ignore_ascii_case("https") => "https",
+        _ => "http",
     };
     for (name, value) in [
         ("x-forwarded-for", forwarded_for.as_str()),
         ("x-forwarded-host", raw_host.as_str()),
-        ("x-forwarded-proto", "http"),
+        ("x-forwarded-proto", proto),
     ] {
         if let Ok(v) = value.parse() {
             headers.insert(name, v);
@@ -258,7 +269,10 @@ mod tests {
             "the app must see the host the client asked for"
         );
         assert_eq!(h["accept"], "text/plain");
-        assert_eq!(h["x-forwarded-for"], "198.51.100.7, 203.0.113.9");
+        assert_eq!(
+            h["x-forwarded-for"], "203.0.113.9",
+            "a client cannot claim to be another address"
+        );
         assert_eq!(h["x-forwarded-host"], "App.Test:8080");
         assert_eq!(
             h["x-forwarded-proto"], "http",
@@ -277,6 +291,34 @@ mod tests {
         // The response comes back, minus per-connection headers.
         assert_eq!(headers["x-app"], "yes");
         assert!(headers.get("keep-alive").is_none() && headers.get("proxy-authenticate").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_listed_proxy_is_believed_about_the_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::server::testing::config(dir.path());
+        cfg.trusted_proxies = vec!["203.0.113.9".parse().unwrap()];
+        let st = crate::server::testing::state_from(cfg);
+        let port = upstream().await;
+        st.routes.write().unwrap().insert("app.test".into(), port);
+        let send = |proto: &'static str| {
+            let st = st.clone();
+            async move {
+                let req = Request::get("/")
+                    .header("host", "app.test")
+                    .header("x-forwarded-for", "198.51.100.7")
+                    .header("x-forwarded-proto", proto)
+                    .body(Body::empty())
+                    .unwrap();
+                let seen: Value = serde_json::from_str(&through(&st, req).await.2).unwrap();
+                seen["headers"].clone()
+            }
+        };
+        let h = send("HTTPS").await;
+        assert_eq!(h["x-forwarded-for"], "198.51.100.7, 203.0.113.9");
+        assert_eq!(h["x-forwarded-proto"], "https");
+        // Only the two real schemes are passed on.
+        assert_eq!(send("gopher").await["x-forwarded-proto"], "http");
     }
 
     #[tokio::test]

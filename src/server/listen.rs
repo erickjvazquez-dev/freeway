@@ -159,6 +159,27 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_left_idle_after_a_request_is_closed() {
+        let addr = start(8).await;
+        tokio::task::spawn_blocking(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            let mut buf = [0u8; 1024];
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let n = s.read(&mut buf).unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"));
+            // The request is done and the connection is kept alive. Saying
+            // nothing more must not hold it open for ever.
+            assert!(
+                closed_by_server(&mut s, Duration::from_secs(5)),
+                "an idle keep-alive connection was held open"
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn connections_past_the_ceiling_are_closed_and_slots_are_reused() {
         let addr = start(2).await;
         tokio::task::spawn_blocking(move || {

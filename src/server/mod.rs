@@ -37,6 +37,8 @@ pub struct Config {
     pub header_timeout_secs: u64,
     /// Open connections allowed per listener.
     pub max_connections: usize,
+    /// Proxies in front of freeway whose `X-Forwarded-*` headers are believed.
+    pub trusted_proxies: Vec<std::net::IpAddr>,
     /// Shut down when standard input closes. For supervisors and tests that
     /// hold a pipe to the server and want a clean stop without signals.
     pub stop_on_stdin_close: bool,
@@ -290,10 +292,14 @@ pub mod testing {
 
     /// A server state on a fresh data folder (process runtime, nothing listening).
     pub fn state(dir: &std::path::Path) -> Arc<AppState> {
+        state_from(config(dir))
+    }
+
+    pub fn config(dir: &std::path::Path) -> Config {
         for sub in ["builds", "logs", "volumes"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        let cfg = Config {
+        Config {
             data_dir: dir.to_path_buf(),
             api_addr: "127.0.0.1:0".into(),
             proxy_addr: "127.0.0.1:0".into(),
@@ -305,10 +311,14 @@ pub mod testing {
             max_log_bytes: 1024 * 1024,
             header_timeout_secs: 5,
             max_connections: 64,
+            trusted_proxies: Vec::new(),
             stop_on_stdin_close: false,
-        };
+        }
+    }
+
+    pub fn state_from(cfg: Config) -> Arc<AppState> {
         let db = Db::open(
-            &dir.join("freeway.db"),
+            &cfg.data_dir.join("freeway.db"),
             secrets::Cipher::from_key(&[7; 32]).unwrap(),
         )
         .unwrap();
