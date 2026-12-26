@@ -76,6 +76,9 @@ pub struct Domain {
     pub service_id: String,
     pub environment_id: String,
     pub host: String,
+    /// Where the domain is served, filled in when it is listed.
+    #[serde(default)]
+    pub url: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

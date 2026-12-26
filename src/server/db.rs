@@ -126,6 +126,7 @@ fn domain_row(r: &Row) -> R<Domain> {
         service_id: r.get(1)?,
         environment_id: r.get(2)?,
         host: r.get(3)?,
+        url: String::new(),
     })
 }
 
@@ -689,6 +690,7 @@ impl Db {
             service_id: service_id.into(),
             environment_id: env_id.into(),
             host: host.into(),
+            url: String::new(),
         };
         self.c().execute(
             "INSERT INTO domains VALUES(?,?,?,?)",

@@ -39,6 +39,10 @@ struct ServerArgs {
     /// Needs --tls-addr, and the apps' plain-HTTP address reachable on port 80.
     #[arg(long, env = "FREEWAY_ACME", default_value = "off")]
     acme: String,
+    /// Do not send plain-HTTP requests on to HTTPS for names that have a
+    /// certificate.
+    #[arg(long, env = "FREEWAY_KEEP_HTTP")]
+    keep_http: bool,
     /// A contact address for the certificate authority (expiry warnings).
     #[arg(long, env = "FREEWAY_ACME_EMAIL")]
     acme_email: Option<String>,
@@ -278,6 +282,7 @@ fn main() {
                 repo_poll_secs: a.repo_poll,
                 tls_addr: a.tls_addr,
                 acme: server::acme::directory_url(&a.acme).map_err(anyhow::Error::msg)?,
+                keep_http: a.keep_http,
                 acme_email: a.acme_email,
                 acme_ca_file: a.acme_ca_file,
                 trusted_proxies: a.trusted_proxy,

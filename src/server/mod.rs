@@ -39,6 +39,8 @@ pub struct Config {
     pub header_timeout_secs: u64,
     /// Open connections allowed per listener.
     pub max_connections: usize,
+    /// Serve plain HTTP as it is, even for names that have a certificate.
+    pub keep_http: bool,
     /// The ACME directory certificates are got from, if any.
     pub acme: Option<String>,
     /// A contact address given to the certificate authority.
@@ -70,6 +72,9 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// The client the proxy forwards ordinary requests with.
     pub upstream: proxy::Upstream,
+    /// The certificates served over HTTPS and the port they are served on,
+    /// once that listener is up.
+    pub tls: std::sync::OnceLock<(Arc<tls::CertStore>, u16)>,
     /// Answers to the certificate authority's checks in progress, by token.
     pub challenges: Mutex<HashMap<String, String>>,
     /// Failed logins per client address.
@@ -103,6 +108,7 @@ impl AppState {
                 .build()?,
             locks: Mutex::default(),
             challenges: Mutex::default(),
+            tls: std::sync::OnceLock::new(),
             upstream: proxy::upstream_client(),
             logins: api::LoginLimiter::default(),
             cfg,
@@ -162,7 +168,21 @@ impl AppState {
         }
     }
 
+    /// The HTTPS address of a host, if there is a certificate for it.
+    pub fn secure_url(&self, host: &str) -> Option<String> {
+        let (certs, port) = self.tls.get()?;
+        certs.find(host)?;
+        Some(if *port == 443 {
+            format!("https://{host}")
+        } else {
+            format!("https://{host}:{port}")
+        })
+    }
+
     pub fn public_url(&self, host: &str) -> String {
+        if let Some(secure) = self.secure_url(host) {
+            return secure;
+        }
         if self.proxy_port == 80 {
             format!("http://{host}")
         } else {
@@ -368,6 +388,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 certs.display()
             );
             let store = Arc::new(tls::CertStore::new(&certs));
+            let _ = st.tls.set((store.clone(), listener.local_addr()?.port()));
             Some((listener, tls::acceptor(store).map_err(anyhow::Error::msg)?))
         }
         None => None,
@@ -429,6 +450,7 @@ pub mod testing {
             max_connections: 64,
             repo_poll_secs: 0,
             tls_addr: None,
+            keep_http: false,
             acme: None,
             acme_email: None,
             acme_ca_file: None,

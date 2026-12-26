@@ -72,6 +72,10 @@ check "the certificate served for $HOST is signed by the authority" "$(verify "$
 check "and is not accepted by someone who trusts another authority" "$(verify "$W/minica.pem")" "0"
 check "the site answers over HTTPS" \
   "$(curl -sk --resolve "$HOST:17943:127.0.0.1" "https://$HOST:17943/")" "served over https"
+check "plain HTTP is now sent on to HTTPS" \
+  "$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -H "Host: $HOST" "http://127.0.0.1:5002/page?x=1")" "308 https://$HOST:17943/page?x=1"
+check "the command line shows the HTTPS address" \
+  "$(cd "$W/site" && "$BIN" domain | grep -c "https://$HOST:17943")" "1"
 check "nothing is left of the check" \
   "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: nowhere.test' http://127.0.0.1:5002/.well-known/acme-challenge/x)" "404"
 check "the account is kept for next time" "$([ -s "$W/data/acme-account.json" ] && echo yes)" "yes"

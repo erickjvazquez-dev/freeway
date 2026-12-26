@@ -159,6 +159,15 @@ fn environment(st: &AppState, project_id: &str, q: &EnvQuery) -> Result<Environm
     })
 }
 
+/// A service's custom domains, each with the address it is served at.
+fn domains_of(st: &AppState, service_id: &str, env_id: &str) -> Result<Vec<Domain>, ApiError> {
+    let mut domains = st.db.domains(service_id, env_id)?;
+    for domain in &mut domains {
+        domain.url = st.public_url(&domain.host);
+    }
+    Ok(domains)
+}
+
 fn status_of(
     st: &AppState,
     svc: Service,
@@ -171,7 +180,7 @@ fn status_of(
         environment: env.name.clone(),
         active: recent.iter().find(|d| d.status == "active").cloned(),
         latest: recent.first().cloned(),
-        domains: st.db.domains(&svc.id, &env.id)?,
+        domains: domains_of(st, &svc.id, &env.id)?,
         service: svc,
     })
 }
@@ -844,7 +853,7 @@ async fn list_domains(
 ) -> Res<Vec<Domain>> {
     let svc = service(&st, &id)?;
     let env = environment(&st, &svc.project_id, &q)?;
-    Ok(Json(st.db.domains(&svc.id, &env.id)?))
+    Ok(Json(domains_of(&st, &svc.id, &env.id)?))
 }
 
 async fn add_domain(

@@ -195,6 +195,30 @@ async fn handle(
         }
     }
     let host = host_only(&raw_host);
+    // A name that has a certificate is served over HTTPS only: a request that
+    // came in the clear is sent there, before anything is forwarded.
+    if !st.cfg.keep_http && req.extensions().get::<super::listen::Secure>().is_none() {
+        let behind_tls_proxy = st.cfg.trusted_proxies.contains(&peer.ip())
+            && req
+                .headers()
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|p| p.eq_ignore_ascii_case("https"));
+        if !behind_tls_proxy {
+            if let Some(secure) = st.secure_url(&host) {
+                let path = req
+                    .uri()
+                    .path_and_query()
+                    .map(|p| p.as_str())
+                    .unwrap_or("/");
+                return (
+                    StatusCode::PERMANENT_REDIRECT,
+                    [(header::LOCATION, format!("{secure}{path}"))],
+                )
+                    .into_response();
+            }
+        }
+    }
     let port = st.routes.read().unwrap().get(&host).copied();
     let Some(port) = port else {
         return page(
@@ -453,6 +477,103 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _, _) = ask("not-routed.example.com", "/.well-known/acme-challenge/").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_sent_to_https_for_a_name_with_a_certificate() {
+        let (dir, st) = proxy_to_echo().await;
+        st.routes.write().unwrap().insert("plain.test".into(), 1);
+        let certs = dir.path().join("certs");
+        std::fs::create_dir_all(&certs).unwrap();
+        let made = rcgen::generate_simple_self_signed(vec!["app.test".to_string()]).unwrap();
+        std::fs::write(certs.join("app.test.crt"), made.cert.pem()).unwrap();
+        std::fs::write(certs.join("app.test.key"), made.signing_key.serialize_pem()).unwrap();
+        let store = Arc::new(crate::server::tls::CertStore::new(&certs));
+        st.tls.set((store, 8443)).unwrap();
+        assert_eq!(st.public_url("app.test"), "https://app.test:8443");
+        assert!(st.public_url("plain.test").starts_with("http://plain.test"));
+
+        let get = |host: &'static str, path: &'static str| {
+            Request::get(path)
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap()
+        };
+        // In the clear: sent on, path and query kept, and the app is not reached.
+        let (status, headers, body) = through(&st, get("App.Test:8080", "/a/b?c=d")).await;
+        assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(headers["location"], "https://app.test:8443/a/b?c=d");
+        assert!(body.is_empty());
+        // A name without a certificate is served as before.
+        let (status, _, _) = through(&st, get("other.test", "/")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Over HTTPS: forwarded, and the app is told so.
+        let mut secure = get("app.test", "/");
+        secure
+            .extensions_mut()
+            .insert(crate::server::listen::Secure);
+        let (status, _, body) = through(&st, secure).await;
+        assert_eq!(status, StatusCode::OK);
+        let seen: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(seen["headers"]["x-forwarded-proto"], "https");
+        // The authority's check is still answered in the clear.
+        st.challenges
+            .lock()
+            .unwrap()
+            .insert("tok".into(), "tok.answer".into());
+        let (status, _, body) =
+            through(&st, get("app.test", "/.well-known/acme-challenge/tok")).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "tok.answer"));
+        // A proxy in front that already did the HTTPS is not sent in a loop;
+        // anyone else claiming so is not believed.
+        let mut claimed = get("app.test", "/");
+        claimed
+            .headers_mut()
+            .insert("x-forwarded-proto", "https".parse().unwrap());
+        assert_eq!(
+            through(&st, claimed).await.0,
+            StatusCode::PERMANENT_REDIRECT
+        );
+    }
+
+    #[tokio::test]
+    async fn a_trusted_proxy_or_the_keep_http_setting_stops_the_redirect() {
+        let dir = tempfile::tempdir().unwrap();
+        let certs = dir.path().join("certs");
+        std::fs::create_dir_all(&certs).unwrap();
+        let made = rcgen::generate_simple_self_signed(vec!["app.test".to_string()]).unwrap();
+        std::fs::write(certs.join("app.test.crt"), made.cert.pem()).unwrap();
+        std::fs::write(certs.join("app.test.key"), made.signing_key.serialize_pem()).unwrap();
+        let port = upstream().await;
+        for (trusted, keep, claims_https, want) in [
+            (true, false, true, StatusCode::OK),
+            (true, false, false, StatusCode::PERMANENT_REDIRECT),
+            (false, true, false, StatusCode::OK),
+        ] {
+            let mut cfg = crate::server::testing::config(dir.path());
+            cfg.keep_http = keep;
+            if trusted {
+                cfg.trusted_proxies = vec!["203.0.113.9".parse().unwrap()];
+            }
+            let st = crate::server::testing::state_from(cfg);
+            st.routes.write().unwrap().insert("app.test".into(), port);
+            let store = Arc::new(crate::server::tls::CertStore::new(&certs));
+            st.tls.set((store, 443)).unwrap();
+            assert_eq!(st.public_url("app.test"), "https://app.test");
+            let mut req = Request::get("/")
+                .header("host", "app.test")
+                .body(Body::empty())
+                .unwrap();
+            if claims_https {
+                req.headers_mut()
+                    .insert("x-forwarded-proto", "https".parse().unwrap());
+            }
+            assert_eq!(
+                through(&st, req).await.0,
+                want,
+                "{trusted} {keep} {claims_https}"
+            );
+        }
     }
 
     #[tokio::test]

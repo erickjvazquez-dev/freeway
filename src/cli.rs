@@ -633,7 +633,8 @@ pub fn domain(ctx: &Ctx, host: Option<String>, remove: bool) -> Result<()> {
                     .get(&format!("/services/{}{}", ctx.service()?, ctx.q()))?;
             println!("{}", status.url);
             for d in status.domains {
-                println!("{}", d.host);
+                // An older server does not say where a domain is served.
+                println!("{}", if d.url.is_empty() { d.host } else { d.url });
             }
         }
     }
