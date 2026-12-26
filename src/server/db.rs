@@ -509,6 +509,25 @@ impl Db {
         )
     }
 
+    /// Deployments that are waiting or being built: for one service and
+    /// environment, and on the whole server.
+    pub fn in_flight(&self, service_id: &str, env_id: &str) -> R<(usize, usize)> {
+        const MOVING: &str = "status IN ('queued','building','deploying')";
+        let here: Vec<String> = self.list(
+            &format!(
+                "SELECT id FROM deployments WHERE service_id=? AND environment_id=? AND {MOVING}"
+            ),
+            [service_id, env_id],
+            |r| r.get(0),
+        )?;
+        let all: Vec<String> = self.list(
+            &format!("SELECT id FROM deployments WHERE {MOVING}"),
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((here.len(), all.len()))
+    }
+
     pub fn deployment_ids(&self, service_id: &str) -> R<Vec<String>> {
         self.list(
             "SELECT id FROM deployments WHERE service_id=?",

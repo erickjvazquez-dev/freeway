@@ -3,7 +3,7 @@
 use super::{db, deploy, hash_token, AppState};
 use crate::{model::*, validate};
 use axum::{
-    body::Bytes,
+    body::Body,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
@@ -16,11 +16,13 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     io::{Read, Seek, SeekFrom},
+    path::PathBuf,
     sync::Arc,
 };
 
 type St = State<Arc<AppState>>;
 
+#[derive(Debug)]
 pub struct ApiError(StatusCode, String);
 type Res<T> = Result<Json<T>, ApiError>;
 
@@ -110,31 +112,112 @@ fn status_of(
     })
 }
 
+/// Deployments waiting or building at once: per service and environment, and
+/// on the whole server. Past these, new ones are refused instead of piling up.
+pub const MAX_QUEUED_PER_SERVICE: usize = 4;
+pub const MAX_QUEUED: usize = 64;
+
+fn queue_has_room(st: &AppState, svc: &Service, env: &Environment) -> Result<(), ApiError> {
+    let (here, all) = st.db.in_flight(&svc.id, &env.id)?;
+    if here >= MAX_QUEUED_PER_SERVICE {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "this service already has {here} deployments waiting. Try again when one finishes."
+            ),
+        ));
+    }
+    if all >= MAX_QUEUED {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "the server is busy with other deployments. Try again shortly.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Write an upload to disk as it arrives, so its size never sits in memory.
+/// Refuses anything over `limit` bytes or that is not a gzip stream.
+async fn store_upload(body: Body, part: &std::path::Path, limit: u64) -> Result<(), ApiError> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let failed = |e: std::io::Error| {
+        eprintln!("cannot store upload: {e}");
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not store the upload".into(),
+        )
+    };
+    let mut file = tokio::fs::File::create(part).await.map_err(failed)?;
+    let mut stream = body.into_data_stream();
+    let (mut total, mut head) = (0u64, Vec::<u8>::with_capacity(2));
+    while let Some(chunk) = stream.next().await {
+        // Covers a client that went away and a body over the size limit.
+        let chunk = chunk.map_err(|_| {
+            ApiError(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "the upload was cut short or is over the limit of {} MiB",
+                    limit / (1024 * 1024)
+                ),
+            )
+        })?;
+        total += chunk.len() as u64;
+        if total > limit {
+            return Err(ApiError(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "the upload is over the limit of {} MiB",
+                    limit / (1024 * 1024)
+                ),
+            ));
+        }
+        if head.len() < 2 {
+            head.extend(chunk.iter().take(2 - head.len()));
+            // A gzip stream starts with these two bytes.
+            if head.len() == 2 && head != [0x1f, 0x8b] {
+                return Err(bad("the upload must be a gzipped tarball"));
+            }
+        }
+        file.write_all(&chunk).await.map_err(failed)?;
+    }
+    if total < 10 || head != [0x1f, 0x8b] {
+        return Err(bad("the upload must be a gzipped tarball"));
+    }
+    file.flush().await.map_err(failed)
+}
+
 fn start_deployment(
     st: &Arc<AppState>,
     svc: &Service,
     env: &Environment,
     source: &str,
     artifact: Option<&str>,
-    upload: Option<Bytes>,
+    upload: Option<PathBuf>,
 ) -> Result<Deployment, ApiError> {
+    if let Err(full) = queue_has_room(st, svc, env) {
+        if let Some(part) = &upload {
+            let _ = std::fs::remove_file(part);
+        }
+        return Err(full);
+    }
     let dep = st
         .db
         .create_deployment(&svc.id, &env.id, source, artifact)?;
     let tarball = match upload {
-        Some(bytes) => {
-            let path = st
-                .cfg
-                .data_dir
-                .join("builds")
-                .join(format!("{}.tgz", dep.id));
-            std::fs::write(&path, &bytes).map_err(|e| {
+        Some(part) => {
+            let path = part.with_file_name(format!("{}.tgz", dep.id));
+            if let Err(e) = std::fs::rename(&part, &path) {
                 eprintln!("cannot store upload: {e}");
-                ApiError(
+                let _ = std::fs::remove_file(&part);
+                let _ = st
+                    .db
+                    .set_status(&dep.id, "failed", Some("the upload could not be stored"));
+                return Err(ApiError(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "could not store the upload".into(),
-                )
-            })?;
+                ));
+            }
             Some(path)
         }
         None => None,
@@ -409,7 +492,7 @@ async fn upload_service(
     State(st): St,
     Path(id): Path<String>,
     Query(q): Query<EnvQuery>,
-    body: Bytes,
+    body: Body,
 ) -> Res<Deployment> {
     let svc = service(&st, &id)?;
     let env = environment(&st, &svc.project_id, &q)?;
@@ -418,9 +501,17 @@ async fn upload_service(
             "this service deploys from an image or a repository, not from uploads",
         ));
     }
-    // A gzip stream starts with these two bytes.
-    if body.len() < 10 || body[0] != 0x1f || body[1] != 0x8b {
-        return Err(bad("the upload must be a gzipped tarball"));
+    // Refused before the body is read, so a full queue costs nothing.
+    queue_has_room(&st, &svc, &env)?;
+    let part = st
+        .cfg
+        .data_dir
+        .join("builds")
+        .join(format!("{}.part", db::new_id()));
+    let limit = (st.cfg.max_upload_mb as u64) * 1024 * 1024;
+    if let Err(refused) = store_upload(body, &part, limit).await {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(refused);
     }
     Ok(Json(start_deployment(
         &st,
@@ -428,7 +519,7 @@ async fn upload_service(
         &env,
         "upload",
         None,
-        Some(body),
+        Some(part),
     )?))
 }
 
@@ -614,4 +705,150 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/", get(dashboard))
         .nest("/api/v1", api)
         .with_state(st)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::testing;
+    use axum::body::Bytes;
+
+    fn chunks(parts: &[&[u8]]) -> Body {
+        let parts: Vec<Result<Bytes, std::io::Error>> = parts
+            .iter()
+            .map(|p| Ok(Bytes::copy_from_slice(p)))
+            .collect();
+        Body::from_stream(futures_util::stream::iter(parts))
+    }
+
+    #[tokio::test]
+    async fn uploads_are_written_to_disk_as_they_arrive() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("u.part");
+        // The gzip marker may be split across two chunks.
+        let body = chunks(&[&[0x1f], &[0x8b, 1, 2, 3], &[4, 5, 6, 7, 8, 9]]);
+        store_upload(body, &part, 1024).await.unwrap();
+        assert_eq!(
+            std::fs::read(&part).unwrap(),
+            [0x1f, 0x8b, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        );
+    }
+
+    #[tokio::test]
+    async fn uploads_that_are_too_big_or_not_gzip_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("u.part");
+        let status = |r: Result<(), ApiError>| r.unwrap_err().0;
+
+        // Over the limit: refused as soon as the limit is crossed, and no more
+        // than the limit was written.
+        let big = vec![0u8; 600];
+        let body = chunks(&[&[0x1f, 0x8b], &big, &big, &big]);
+        assert_eq!(
+            status(store_upload(body, &part, 1000).await),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert!(std::fs::metadata(&part).unwrap().len() <= 1000);
+
+        // Not gzip: refused on the first bytes, before the rest is read.
+        let body = chunks(&[b"PK", &big, &big]);
+        assert_eq!(
+            status(store_upload(body, &part, 10_000).await),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(std::fs::metadata(&part).unwrap().len() < 600);
+
+        // Too short to be a tarball, and empty.
+        for body in [chunks(&[&[0x1f, 0x8b, 0]]), chunks(&[&[0x1f]]), chunks(&[])] {
+            assert_eq!(
+                status(store_upload(body, &part, 10_000).await),
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        // A body that breaks off part way.
+        let broken: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from_static(&[0x1f, 0x8b, 0, 0])),
+            Err(std::io::Error::other("client went away")),
+        ];
+        let body = Body::from_stream(futures_util::stream::iter(broken));
+        assert_eq!(
+            status(store_upload(body, &part, 10_000).await),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        // A folder that does not exist.
+        let nowhere = dir.path().join("missing").join("u.part");
+        assert_eq!(
+            status(store_upload(chunks(&[&[0x1f, 0x8b]]), &nowhere, 10).await),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn deployments_past_the_queue_limit_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = testing::state(dir.path());
+        let proj = st.db.create_project("shop").unwrap();
+        let env = st.db.environment(&proj.id, "production").unwrap().unwrap();
+        let service = |name: &str| {
+            let svc = Service {
+                id: db::new_id(),
+                project_id: proj.id.clone(),
+                name: name.into(),
+                image: None,
+                repo: None,
+                branch: None,
+                start_command: None,
+                build_command: None,
+                port: None,
+                healthcheck_path: None,
+                volume_path: None,
+                created_at: db::now(),
+            };
+            st.db.insert_service(&svc).unwrap();
+            svc
+        };
+        let web = service("web");
+        for _ in 0..MAX_QUEUED_PER_SERVICE {
+            assert!(queue_has_room(&st, &web, &env).is_ok());
+            st.db
+                .create_deployment(&web.id, &env.id, "upload", None)
+                .unwrap();
+        }
+        let full = queue_has_room(&st, &web, &env).unwrap_err();
+        assert_eq!(full.0, StatusCode::TOO_MANY_REQUESTS);
+        assert!(full.1.contains("deployments waiting"), "{}", full.1);
+
+        // The refusal removes the stored upload and creates no deployment.
+        let part = st.cfg.data_dir.join("builds").join("x.part");
+        std::fs::write(&part, b"upload").unwrap();
+        let before = st.db.in_flight(&web.id, &env.id).unwrap();
+        let refused = start_deployment(&st, &web, &env, "upload", None, Some(part.clone()));
+        assert_eq!(refused.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+        assert!(!part.exists());
+        assert_eq!(st.db.in_flight(&web.id, &env.id).unwrap(), before);
+
+        // Another service is not affected until the whole server is busy.
+        let api = service("api");
+        assert!(queue_has_room(&st, &api, &env).is_ok());
+        let mut n = 0;
+        while st.db.in_flight(&api.id, &env.id).unwrap().1 < MAX_QUEUED {
+            let other = service(&format!("s{n}"));
+            st.db
+                .create_deployment(&other.id, &env.id, "upload", None)
+                .unwrap();
+            n += 1;
+        }
+        let busy = queue_has_room(&st, &api, &env).unwrap_err();
+        assert!(busy.1.contains("the server is busy"), "{}", busy.1);
+
+        // Finished deployments free their place.
+        let done = st
+            .db
+            .create_deployment(&api.id, &env.id, "upload", None)
+            .unwrap();
+        st.db.set_status(&done.id, "failed", None).unwrap();
+        assert_eq!(st.db.in_flight(&api.id, &env.id).unwrap().0, 0);
+    }
 }

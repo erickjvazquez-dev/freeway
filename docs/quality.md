@@ -19,7 +19,9 @@ figure does not include.
 
 | 2026-12-25 | CLI test commit | 88.65% (4,084 of 4,607) | 523 | end-to-end test of list, link, add with templates, environment, delete |
 
-The floor the gate and CI enforce is in `.ccf/coverage-floor` (88). It only moves up.
+| 2026-12-25 | SEC-6 commit | 89.29% (4,369 of 4,893) | 524 | tests for streamed uploads, queue limits, trusted proxies |
+
+The floor the gate and CI enforce is in `.ccf/coverage-floor` (89). It only moves up.
 
 Lowest files at the first measurement: `server/runtime.rs` 44%, `staticserve.rs` 48%,
 `cli.rs` 68%, `server/deploy.rs` 73%.
@@ -75,6 +77,16 @@ with this much spread between runs the benchmark cannot show a difference
 smaller than about 30%. The binary grew 9% (the new connection handling).
 Making the benchmark steadier is tracked as PERF-0 in GOAL.md.
 
+### 2026-12-25, upload memory (SEC-6)
+
+Peak memory of the server process while receiving one 150 MiB upload, previous
+build against new, alternated twice (Windows, peak working set).
+
+| Build | Run 1 | Run 2 |
+|---|---|---|
+| Previous (upload held in memory) | 234,479,616 bytes | 237,101,056 bytes |
+| New (upload streamed to disk) | 18,948,096 bytes | 11,800,576 bytes |
+
 ## Dependency audit
 
 `cargo audit` against the RustSec advisory database.
@@ -120,8 +132,10 @@ Correction: an earlier version of this page said a connection that sits idle
 after a completed request is never timed out. A test added since shows it is
 closed after the request-head timeout (15 seconds by default).
 
-Still open, tracked in GOAL.md as SEC-6 (low): uploads are held in memory and
-deployments queue without limit.
+- Uploads are written to disk as they arrive, and a service can have at most 4
+  deployments waiting (64 on the whole server); past that, new ones get a 429 (SEC-6).
+
+Every finding of the review is now either fixed or recorded as not a defect.
 
 One finding was not a defect: the base domain is already lower-cased when the
 server starts.

@@ -21,7 +21,6 @@ decision or action from the owner and are not for the loop to settle.
 ## TOP PRIORITY
 
 
-- [ ] SEC-6 Stream uploads to disk; limit queued deployments per service and overall.
 - [ ] PERF-0 Make the benchmark steady enough to show a 10% change: longer runs, five alternations, report the median and the spread.
 - [ ] COV-1 Coverage campaign: `server/runtime.rs`, `cli.rs`, `server/deploy.rs` are the lowest. Run the docker runtime under coverage in CI on Linux.
 - [ ] PERF-1 The proxy is now the limit (about 36k requests/s against 86k direct). Profile it; candidates: a hyper client instead of reqwest, no per-request allocations for routing.
@@ -70,6 +69,7 @@ decision or action from the owner and are not for the loop to settle.
 - [x] QA hooks: dashboard in a headless browser; static, Node and redis deploys on real containers.
 - [x] A service deleted mid-deploy does not leave its app running (regression test).
 - [x] SEC-1 Variables are encrypted at rest (XChaCha20-Poly1305, key file beside the database, bound to their row).
+- [x] SEC-6 Uploads stream to disk (peak memory on a 150 MiB upload: 234 MB → 19 MB); queue limits per service and per server.
 - [x] SEC-7 Forwarded headers are believed only from proxies listed with `--trusted-proxy`.
 - [x] SEC-8 Idle keep-alive connections are closed (was already the case; now proven by a test).
 - [x] SEC-5 Request-head timeout and connection ceiling on both listeners; proxied bodies are streamed; silent apps are cut off.
