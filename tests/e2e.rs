@@ -185,7 +185,15 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         // A clean shutdown stops the apps; killing the server would leave them running.
-        stop_server(&mut self.child);
+        let started = Instant::now();
+        let clean = stop_server(&mut self.child);
+        // Said out loud: a killed server leaves apps behind and writes no coverage data.
+        if !clean || started.elapsed() > Duration::from_secs(5) {
+            eprintln!(
+                "SLOW STOP: the server took {:?} to stop (clean: {clean})",
+                started.elapsed()
+            );
+        }
     }
 }
 

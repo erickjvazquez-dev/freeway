@@ -19,7 +19,12 @@ if ! docker info >/dev/null 2>&1; then
   exit 0
 fi
 
-cargo build --quiet || { echo "QA: RED — build failed"; exit 1; }
+# A coverage run has just built the binary with the tests and says so: building
+# it again here relinks it (the tests pull in one more library), and the data
+# the tests wrote would no longer match it.
+if [ -z "${QA_NO_BUILD:-}" ]; then
+  cargo build --quiet || { echo "QA: RED — build failed"; exit 1; }
+fi
 FREEWAY="$ROOT/target/debug/freeway"
 WORK="$(mktemp -d)"
 command -v cygpath >/dev/null && WORK="$(cygpath -m "$WORK")"
@@ -38,6 +43,8 @@ cleanup() {
   (cd "$WORK/site" 2>/dev/null && "$FREEWAY" delete --project --yes >/dev/null 2>&1)
   exec 9>&-
   for _ in $(seq 1 100); do kill -0 "$SERVER" 2>/dev/null || break; sleep 0.2; done
+  # A server that has to be killed writes no coverage data, so say so.
+  kill -0 "$SERVER" 2>/dev/null && echo "QA: note — the server did not stop by itself within 20 s and was killed"
   kill "$SERVER" 2>/dev/null
   wait "$SERVER" 2>/dev/null
   sleep 1

@@ -30,8 +30,9 @@ figure does not include.
 | 2026-12-26 | restart decision tests | 90.34–90.42% over two runs (5,960 lines) | 571–576 | unit tests for giving up, a failed restart, and a deployment replaced during the wait. Before them the measure had slipped to 89.92%: two ticks of container code are exercised only by the container QA script, which this measure does not see |
 
 | 2026-12-26 | container QA measured too | 93.37% (5,960 lines), Windows with Docker | 395 | `.ccf/hooks/coverage.sh` now measures the tests and the container QA together where a container engine runs; the same tests alone read 90.34%. CI measures it on Linux and refuses to fall back to the narrower measure |
+| 2026-12-26 | measurement repaired, floor 93 | 93.45% (8,871 lines), Windows with Docker | 581 | The local figure had fallen to 88.41% while CI read 94.21% on the same commit. Cause: the QA script ran `cargo build` after `cargo test`; the two link the binary against different dependency sets (the tests add a certificate library), so the binary was relinked and the data the end-to-end tests had written no longer matched it on Windows. A coverage run now reuses the binary the tests built (`QA_NO_BUILD`). No test was added or removed to move the number |
 
-The floor the gate and CI enforce is in `.ccf/coverage-floor` (92, raised from 90 on 2026-12-26 after CI measured 94.74% on Linux and the local Windows run 93.37%). The measure moves by about 0.1 between runs and machines (a few lines depend on timing), so the floor is raised only when there is clear room above it. It only moves up.
+The floor the gate and CI enforce is in `.ccf/coverage-floor` (93, raised from 92 on 2026-12-26 after CI measured 94.21% on Linux and the repaired local Windows run 93.45%; before that 90). The measure moves by about 0.1 between runs and machines (a few lines depend on timing), so the floor is raised only when there is clear room above it. It only moves up.
 
 Lowest files at the first measurement: `server/runtime.rs` 44%, `staticserve.rs` 48%,
 `cli.rs` 68%, `server/deploy.rs` 73%.

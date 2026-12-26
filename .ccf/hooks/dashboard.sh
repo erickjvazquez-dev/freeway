@@ -22,7 +22,9 @@ if [ -z "$BROWSER" ] || ! command -v node >/dev/null; then
 fi
 
 command -v cygpath >/dev/null && BROWSER="$(cygpath -m "$BROWSER")"
-cargo build --quiet || { echo "DASHBOARD QA: RED — build failed"; exit 1; }
+if [ -z "${QA_NO_BUILD:-}" ]; then
+  cargo build --quiet || { echo "DASHBOARD QA: RED — build failed"; exit 1; }
+fi
 FREEWAY="$ROOT/target/debug/freeway"
 WORK="$(mktemp -d)"
 command -v cygpath >/dev/null && WORK="$(cygpath -m "$WORK")"

@@ -3,6 +3,9 @@
 # container) for an app served by a freshly started freeway, then checks the
 # app answers over HTTPS with that certificate. Skips without Docker.
 set -u
+# When run from qa.sh this would be the pipe that keeps its server alive;
+# nothing started here may hold it open.
+exec 9>&- 2>/dev/null
 cd "$(dirname "$0")/../.."
 export MSYS_NO_PATHCONV=1
 command -v docker >/dev/null && docker info >/dev/null 2>&1 || { echo "ACME QA: SKIPPED (no container engine)"; exit 0; }
