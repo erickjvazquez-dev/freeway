@@ -715,6 +715,103 @@ mod tests {
         }
     }
 
+    /// A deployment in the given state, whose build is not on disk.
+    fn deployment(st: &Arc<AppState>, status: &str) -> String {
+        let project = st
+            .db
+            .create_project(&format!("p{}", crate::server::db::new_id()))
+            .unwrap();
+        let env = match st.db.environments(&project.id).unwrap().into_iter().next() {
+            Some(env) => env,
+            None => st.db.create_environment(&project.id, "production").unwrap(),
+        };
+        let mut svc = repo_service("unused", None);
+        svc.project_id = project.id.clone();
+        svc.repo = None;
+        st.db.insert_service(&svc).unwrap();
+        let dep = st
+            .db
+            .create_deployment(&svc.id, &env.id, "upload", Some("missing-build"))
+            .unwrap();
+        st.db.set_status(&dep.id, status, None).unwrap();
+        dep.id
+    }
+
+    fn status(st: &Arc<AppState>, id: &str) -> (String, String) {
+        let d = st.db.deployment(id).unwrap().unwrap();
+        (d.status, d.error.unwrap_or_default())
+    }
+
+    fn log_of(st: &Arc<AppState>, id: &str) -> String {
+        std::fs::read_to_string(st.log_path(id)).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn an_app_that_exited_too_often_is_marked_crashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::server::testing::state(dir.path());
+        let id = deployment(&st, "active");
+        let mut restarts = Restarts::default();
+        for _ in 0..MAX_RESTARTS {
+            restarts.next(&id, std::time::Instant::now()).unwrap();
+        }
+        app_exited(&st, &mut restarts, id.clone());
+        let (state, why) = status(&st, &id);
+        assert_eq!(state, "crashed");
+        assert!(why.contains("again and again"), "{why}");
+        assert!(log_of(&st, &id).contains("will not be restarted again"));
+    }
+
+    #[tokio::test]
+    async fn only_an_active_deployment_is_restarted() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::server::testing::state(dir.path());
+        let mut restarts = Restarts::default();
+        // One that was already stopped: nothing happens.
+        let stopped = deployment(&st, "removed");
+        app_exited(&st, &mut restarts, stopped.clone());
+        assert_eq!(status(&st, &stopped).0, "removed");
+        assert_eq!(log_of(&st, &stopped), "");
+        app_exited(&st, &mut restarts, "no-such-deployment".into());
+
+        // One that is replaced during the wait is not brought back.
+        let replaced = deployment(&st, "active");
+        app_exited(&st, &mut restarts, replaced.clone());
+        st.db.set_status(&replaced, "removed", None).unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(status(&st, &replaced).0, "removed");
+        let log = log_of(&st, &replaced);
+        assert!(log.contains("Restarting in 1 s (attempt 1 of 5)"), "{log}");
+        assert!(!log.contains("Could not restart"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn an_app_that_cannot_be_restarted_is_marked_crashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::server::testing::state(dir.path());
+        let id = deployment(&st, "active");
+        app_exited(&st, &mut Restarts::default(), id.clone());
+        // Still active during the wait.
+        assert_eq!(status(&st, &id).0, "active");
+        let started = std::time::Instant::now();
+        while status(&st, &id).0 == "active" {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{}",
+                log_of(&st, &id)
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (state, why) = status(&st, &id);
+        assert_eq!(state, "crashed");
+        assert!(why.contains("could not be restarted"), "{why}");
+        assert!(
+            log_of(&st, &id).contains("Could not restart: the build"),
+            "{}",
+            log_of(&st, &id)
+        );
+    }
+
     #[tokio::test]
     async fn a_repository_is_cloned_without_its_history() {
         let dir = tempfile::tempdir().unwrap();
