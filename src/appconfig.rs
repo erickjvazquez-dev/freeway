@@ -123,6 +123,50 @@ pub fn read(dir: &Path) -> (Derived, Vec<String>) {
 
 /// The port of the last `EXPOSE` line that names one. Protocol suffixes such
 /// as `/tcp` are accepted; ranges and variables are not.
+/// Folders the app's Dockerfile says it keeps data in: `VOLUME` lines, and
+/// `ENV` settings named like a data folder (`…DATA_DIR=/data`). Without a
+/// volume mounted there, what the app writes is gone after the next deploy.
+pub fn data_folders(dir: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(dir.join("Dockerfile")).unwrap_or_default();
+    let mut found: Vec<String> = Vec::new();
+    let mut add = |path: &str| {
+        let path = path.trim_matches(|c| matches!(c, '"' | '\'' | '[' | ']' | ','));
+        let plain = path.len() > 1
+            && path.len() <= 200
+            && path.starts_with('/')
+            && path
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'));
+        if plain && !found.iter().any(|f| f == path) {
+            found.push(path.to_string());
+        }
+    };
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let Some(first) = words.next() else {
+            continue;
+        };
+        if first.eq_ignore_ascii_case("VOLUME") {
+            words.for_each(&mut add);
+        } else if first.eq_ignore_ascii_case("ENV") {
+            let rest: Vec<&str> = words.collect();
+            // Both forms: `ENV NAME=value …` and `ENV NAME value`.
+            let pairs: Vec<(&str, &str)> = match rest.as_slice() {
+                [name, value] if !name.contains('=') => vec![(*name, *value)],
+                pairs => pairs.iter().filter_map(|p| p.split_once('=')).collect(),
+            };
+            for (name, value) in pairs {
+                let name = name.to_ascii_uppercase();
+                if name.ends_with("DATA_DIR") || name.ends_with("DATA_PATH") {
+                    add(value);
+                }
+            }
+        }
+    }
+    found.truncate(5);
+    found
+}
+
 fn exposed_port(dockerfile: &str) -> Option<u16> {
     dockerfile
         .lines()
@@ -209,6 +253,29 @@ mod tests {
         assert_eq!(
             read(dir.path()).0.healthcheck_path.as_deref(),
             Some("/v1/health")
+        );
+    }
+
+    #[test]
+    fn data_folders_are_found_in_a_dockerfile() {
+        let dockerfile = "FROM python:3.12\n\
+            ENV APP_DATA_DIR=/data OTHER=/x\n\
+            ENV MODEL_DIR=/data/models\n\
+            env cache_data_path /var/cache/app\n\
+            VOLUME [\"/srv/files\", \"/data\"]\n\
+            volume /a /b\n\
+            ENV BAD_DATA_DIR=relative\n\
+            ENV EVIL_DATA_DIR=/x;rm\n\
+            VOLUME /\n\
+            RUN echo VOLUME /not-this\n";
+        let dir = app(&[("Dockerfile", dockerfile)]);
+        assert_eq!(
+            data_folders(dir.path()),
+            ["/data", "/var/cache/app", "/srv/files", "/a", "/b"]
+        );
+        assert!(data_folders(app(&[]).path()).is_empty());
+        assert!(
+            data_folders(app(&[("Dockerfile", "FROM scratch\nEXPOSE 80\n")]).path()).is_empty()
         );
     }
 

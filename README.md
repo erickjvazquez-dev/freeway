@@ -24,6 +24,7 @@ and the command-line client. It stores everything in one SQLite file.
 - **Volumes**, **deploy logs**, **rollback** to an earlier build.
 - **Deploy on push**: a service created from a repository is deployed again when its branch gets a new commit. The server checks every minute (`--repo-poll`), so it works on a machine the git host cannot reach. With `watchPatterns` in `railway.toml`, a commit that changes none of those paths is skipped. For a deploy the moment you push, `freeway webhook` prints an address and a secret to add as a webhook on GitHub; the server must be reachable from GitHub for that. A push notice is accepted only with a valid signature (HMAC-SHA256), and its contents are not trusted: it only makes the server check the repository at once.
 - **Builds survive a flaky network**: an image build that fails on a network error (a dropped download, a registry rate limit) is tried again twice; a build that fails because the app is broken is not.
+- **Data that would be lost is pointed out**: if an app's Dockerfile declares a data folder and the service has no volume, the deploy log says so and gives the command to add one.
 - **Coming from Railway**: the health check path and timeout in `railway.toml` or `railway.json`, and the port a `Dockerfile` exposes, are used unless the service sets its own.
 - **Restarts**: on the process runtime, an app that exits on its own is started again (after 1, 2, 4, 8, 16 seconds); after five exits in a row it is marked crashed.
 - **Templates**: `freeway add db --template postgres` (also `redis`).

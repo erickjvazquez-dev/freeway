@@ -637,6 +637,18 @@ async fn pipeline(
             for note in &notes {
                 logline(&log, &format!("==> From the app's files: {note}"));
             }
+            if svc.volume_path.is_none() {
+                let folders = crate::appconfig::data_folders(&src);
+                if let Some(first) = folders.first() {
+                    logline(
+                        &log,
+                        &format!(
+                            "==> Note: this app keeps data in {} but the service has no volume, so that data is lost at the next deploy. To keep it: freeway set --volume {first}",
+                            folders.join(", ")
+                        ),
+                    );
+                }
+            }
             if !derived.is_empty() {
                 let text = serde_json::to_string(&derived).map_err(es)?;
                 std::fs::write(st.derived_path(&dep.id), text).map_err(es)?;
