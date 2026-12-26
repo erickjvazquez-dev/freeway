@@ -108,6 +108,15 @@ and about 695 ms) in both builds, so its median moving is not a finding.
 What the table also shows: the proxy carries about 44% of what the app does
 when asked directly. That gap is the target of PERF-1.
 
+### 2026-12-25, an experiment that did not help (PERF-1)
+
+Tried on the client that talks to apps: HTTP/1 only, no-delay, and no proxy
+lookup. Measured against the build without them, same method: proxy at 64
+connections 41,737 (36,853–42,783) → 40,962 (37,999–42,535) requests/s, ranges
+overlapping on every measure. No gain, so the first two were not kept. The
+third (never use a proxy from the environment to reach an app) was kept as a
+correctness fix, not a speed one.
+
 ### 2026-12-25, upload memory (SEC-6)
 
 Peak memory of the server process while receiving one 150 MiB upload, previous

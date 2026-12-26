@@ -80,6 +80,9 @@ impl AppState {
                 .connect_timeout(std::time::Duration::from_secs(5))
                 // An app that goes silent mid-response does not hold a connection for ever.
                 .read_timeout(UPSTREAM_IDLE)
+                // Apps are on loopback. A proxy set in the environment
+                // (HTTP_PROXY) must never be put between freeway and them.
+                .no_proxy()
                 .build()?,
             locks: Mutex::default(),
             logins: api::LoginLimiter::default(),
