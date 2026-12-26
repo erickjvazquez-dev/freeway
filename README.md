@@ -22,6 +22,7 @@ and the command-line client. It stores everything in one SQLite file.
 - **Environments** (production, staging, ...) with separate variables and deployments.
 - **Private networking** between a project's containers, by service name.
 - **Volumes**, **deploy logs**, **rollback** to an earlier build.
+- **Restarts**: on the process runtime, an app that exits on its own is started again (after 1, 2, 4, 8, 16 seconds); after five exits in a row it is marked crashed.
 - **Templates**: `freeway add db --template postgres` (also `redis`).
 - **A dashboard** on the API port.
 

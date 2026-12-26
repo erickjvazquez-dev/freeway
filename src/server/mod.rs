@@ -277,17 +277,13 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
     deploy::reconcile(&st).await;
 
-    // A process that dies on its own takes its deployment out of rotation.
+    // An app that dies on its own is started again; one that keeps dying
+    // is taken out of rotation.
     let watcher = st.clone();
     tokio::spawn(async move {
+        let mut restarts = deploy::Restarts::default();
         while let Some(dep_id) = exit_rx.recv().await {
-            if matches!(watcher.db.deployment(&dep_id), Ok(Some(d)) if d.status == "active") {
-                runtime::logline(&watcher.log_path(&dep_id), "==> The app exited.");
-                let _ = watcher
-                    .db
-                    .set_status(&dep_id, "crashed", Some("the app exited"));
-                watcher.rebuild_routes();
-            }
+            deploy::app_exited(&watcher, &mut restarts, dep_id);
         }
     });
 

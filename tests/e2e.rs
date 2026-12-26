@@ -1060,3 +1060,70 @@ fn active_id(s: &Server, project: &str, service: &str) -> String {
         .unwrap_or_else(|| panic!("no active deployment for {service}: {detail}"))
         .to_string()
 }
+
+#[test]
+fn an_app_that_dies_is_started_again() {
+    let s = Server::start();
+    s.login();
+    let app = s.app("web", &[("index.html", "still here")]);
+    s.ok(&app, &["init", "phoenix"]);
+    s.ok(&app, &["up"]);
+    let id = active_id(&s, "phoenix", "web");
+    let before = active_port(&s, "phoenix", "web");
+
+    // Kill the app from outside, as a crash would.
+    kill_app(&id);
+    let started = Instant::now();
+    while listening(before) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the app was not killed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // It comes back by itself, as the same deployment.
+    let started = Instant::now();
+    loop {
+        let (status, body) = s.site("web.phoenix.localhost", "/");
+        if status == 200 {
+            assert_eq!(body, "still here");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the app did not come back: {status} {}",
+            printed(&s.cli(&app, &["logs"]))
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(active_id(&s, "phoenix", "web"), id);
+    let logs = s.ok(&app, &["logs"]);
+    assert!(
+        logs.contains("The app exited. Restarting in 1 s (attempt 1 of 5)."),
+        "{logs}"
+    );
+}
+
+/// Kill the process that runs a deployment's app, without telling the server.
+fn kill_app(dep_id: &str) {
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq 'freeway.exe' -and $_.CommandLine -like '*static-serve*{dep_id}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", printed(&out));
+    }
+    #[cfg(not(windows))]
+    {
+        let out = Command::new("pkill")
+            .args(["-9", "-f", &format!("static-serve.*{dep_id}")])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", printed(&out));
+    }
+}

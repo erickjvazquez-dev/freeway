@@ -534,7 +534,9 @@ pub async fn reconcile(st: &Arc<AppState>) {
             }
             up
         } else {
-            relaunch(st, &dep).await.is_ok()
+            relaunch(st, &dep, "==> Restarting with the server")
+                .await
+                .is_ok()
         };
         if !revived {
             let _ = st.db.set_status(
@@ -547,7 +549,92 @@ pub async fn reconcile(st: &Arc<AppState>) {
     st.rebuild_routes();
 }
 
-async fn relaunch(st: &Arc<AppState>, dep: &Deployment) -> Result<(), String> {
+/// The most times in a row an app is restarted after it exits on its own.
+pub const MAX_RESTARTS: u32 = 5;
+/// An app that stayed up this long starts again from the first attempt.
+pub const RESTART_RESET: Duration = Duration::from_secs(60);
+
+/// Decides whether an app that exited on its own is started again, and after
+/// how long: 1, 2, 4, 8 then 16 seconds. An app that keeps exiting is given up
+/// on, so a broken app does not restart for ever.
+#[derive(Default)]
+pub struct Restarts {
+    /// Deployment id to the attempts made and when it last exited.
+    seen: HashMap<String, (u32, std::time::Instant)>,
+}
+
+use std::collections::HashMap;
+
+impl Restarts {
+    /// The wait before the next attempt and its number, or `None` to give up.
+    pub fn next(&mut self, dep_id: &str, now: std::time::Instant) -> Option<(Duration, u32)> {
+        // Apps that have been quiet are forgotten, which also resets them.
+        self.seen
+            .retain(|_, (_, last)| now.duration_since(*last) < RESTART_RESET);
+        let made = self.seen.get(dep_id).map_or(0, |(n, _)| *n);
+        if made >= MAX_RESTARTS {
+            self.seen.remove(dep_id);
+            return None;
+        }
+        self.seen.insert(dep_id.to_string(), (made + 1, now));
+        Some((Duration::from_secs(1 << made), made + 1))
+    }
+}
+
+/// What to do about an active deployment whose app exited on its own:
+/// start it again after a wait, or mark it crashed once it has exited too often.
+pub fn app_exited(st: &Arc<AppState>, restarts: &mut Restarts, dep_id: String) {
+    if !matches!(st.db.deployment(&dep_id), Ok(Some(d)) if d.status == "active") {
+        return;
+    }
+    let log = st.log_path(&dep_id);
+    let Some((wait, attempt)) = restarts.next(&dep_id, std::time::Instant::now()) else {
+        logline(
+            &log,
+            "==> The app keeps exiting. It will not be restarted again.",
+        );
+        let _ = st.db.set_status(
+            &dep_id,
+            "crashed",
+            Some("the app exited again and again; see its logs"),
+        );
+        st.rebuild_routes();
+        return;
+    };
+    logline(
+        &log,
+        &format!(
+            "==> The app exited. Restarting in {} s (attempt {attempt} of {MAX_RESTARTS}).",
+            wait.as_secs()
+        ),
+    );
+    let st = st.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
+        // It may have been replaced or stopped while waiting.
+        let dep = match st.db.deployment(&dep_id) {
+            Ok(Some(d)) if d.status == "active" => d,
+            _ => return,
+        };
+        if let Err(e) = relaunch(&st, &dep, "==> Restarting").await {
+            logline(
+                &st.log_path(&dep_id),
+                &format!("==> Could not restart: {e}"),
+            );
+            let _ = st.db.set_status(
+                &dep_id,
+                "crashed",
+                Some("the app exited and could not be restarted"),
+            );
+        } else if !matches!(st.db.deployment(&dep_id), Ok(Some(d)) if d.status == "active") {
+            // Replaced or stopped in the meantime: do not leave it running.
+            st.runtime.stop(&dep_id).await;
+        }
+        st.rebuild_routes();
+    });
+}
+
+async fn relaunch(st: &Arc<AppState>, dep: &Deployment, why: &str) -> Result<(), String> {
     let svc = st
         .db
         .service(&dep.service_id)
@@ -564,7 +651,7 @@ async fn relaunch(st: &Arc<AppState>, dep: &Deployment) -> Result<(), String> {
         .map_err(es)?
         .ok_or("environment gone")?;
     let artifact = dep.artifact.clone().ok_or("no artifact")?;
-    logline(&st.log_path(&dep.id), "==> Restarting with the server");
+    logline(&st.log_path(&dep.id), why);
     let port = launch(st, dep, &svc, &proj, &env, &artifact).await?;
     st.db.set_port(&dep.id, port).map_err(es)
 }
@@ -714,6 +801,28 @@ mod tests {
         }
         h.set_cksum();
         b.append(&h, body).unwrap();
+    }
+
+    #[test]
+    fn an_app_that_keeps_exiting_is_given_up_on() {
+        let mut r = Restarts::default();
+        let t = std::time::Instant::now();
+        let waits: Vec<u64> = (0..MAX_RESTARTS)
+            .map(|i| {
+                let (wait, attempt) = r.next("a", t).expect("an attempt is left");
+                assert_eq!(attempt, i + 1);
+                wait.as_secs()
+            })
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16]);
+        assert!(r.next("a", t).is_none(), "the sixth exit in a row gives up");
+        // Another app is counted on its own.
+        assert_eq!(r.next("b", t).unwrap().1, 1);
+        // An app that then stayed up for a while starts from the first attempt.
+        assert_eq!(r.next("b", t + Duration::from_secs(1)).unwrap().1, 2);
+        let later = t + Duration::from_secs(1) + RESTART_RESET;
+        assert_eq!(r.next("b", later).unwrap(), (Duration::from_secs(1), 1));
+        assert_eq!(r.seen.len(), 1, "quiet apps are forgotten");
     }
 
     #[test]
