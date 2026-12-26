@@ -58,6 +58,10 @@ CREATE TABLE IF NOT EXISTS repo_heads(
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
   sha TEXT NOT NULL,
   PRIMARY KEY(service_id, environment_id));
+CREATE TABLE IF NOT EXISTS copies(
+  deployment_id TEXT NOT NULL REFERENCES deployments(id) ON DELETE CASCADE,
+  n INTEGER NOT NULL, port INTEGER NOT NULL,
+  PRIMARY KEY(deployment_id, n));
 CREATE TABLE IF NOT EXISTS crons(
   id TEXT PRIMARY KEY,
   service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
@@ -74,7 +78,7 @@ CREATE TABLE IF NOT EXISTS domains(
   host TEXT NOT NULL UNIQUE);
 ";
 
-const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli";
+const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas";
 const DEP: &str =
     "id,service_id,environment_id,status,source,artifact,host_port,error,created_at,finished_at";
 
@@ -109,6 +113,7 @@ fn service_row(r: &Row) -> R<Service> {
         volume_path: r.get(10)?,
         memory_mb: r.get(12)?,
         cpu_milli: r.get(13)?,
+        replicas: r.get(14)?,
         created_at: r.get(11)?,
     })
 }
@@ -168,7 +173,7 @@ impl Db {
             conn.execute_batch("ALTER TABLE variables ADD COLUMN enc INTEGER NOT NULL DEFAULT 0")?;
         }
         // Databases made before resource limits lack their columns.
-        for column in ["memory_mb", "cpu_milli"] {
+        for column in ["memory_mb", "cpu_milli", "replicas"] {
             let has = conn
                 .prepare("SELECT 1 FROM pragma_table_info('services') WHERE name=?")?
                 .exists([column])?;
@@ -382,7 +387,7 @@ impl Db {
     pub fn insert_service(&self, s: &Service) -> R<()> {
         self.c()
             .execute(
-                &format!("INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+                &format!("INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
                 params![
                     s.id,
                     s.project_id,
@@ -397,7 +402,8 @@ impl Db {
                     s.volume_path,
                     s.created_at,
                     s.memory_mb,
-                    s.cpu_milli
+                    s.cpu_milli,
+                    s.replicas
                 ],
             )
             .map(|_| ())
@@ -407,7 +413,7 @@ impl Db {
         self.c()
             .execute(
                 "UPDATE services SET name=?,image=?,repo=?,branch=?,start_command=?,build_command=?,
-                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=? WHERE id=?",
+                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=?,replicas=? WHERE id=?",
                 params![
                     s.name,
                     s.image,
@@ -420,6 +426,7 @@ impl Db {
                     s.volume_path,
                     s.memory_mb,
                     s.cpu_milli,
+                    s.replicas,
                     s.id
                 ],
             )
@@ -684,6 +691,25 @@ impl Db {
         Ok(())
     }
 
+    // The second and later copies of a deployment that runs as several.
+
+    pub fn add_copy(&self, dep_id: &str, n: u32, port: u16) -> R<()> {
+        self.c().execute(
+            "INSERT OR REPLACE INTO copies VALUES(?,?,?)",
+            params![dep_id, n, port],
+        )?;
+        Ok(())
+    }
+
+    /// The number and local port of each extra copy, in order.
+    pub fn copies(&self, dep_id: &str) -> R<Vec<(u32, u16)>> {
+        self.list(
+            "SELECT n,port FROM copies WHERE deployment_id=? ORDER BY n",
+            [dep_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+
     // Commands run on a schedule.
 
     pub fn crons(&self, service_id: &str, env_id: &str) -> R<Vec<Cron>> {
@@ -854,6 +880,7 @@ mod tests {
             volume_path: None,
             memory_mb: None,
             cpu_milli: None,
+            replicas: None,
             created_at: now(),
         };
         db.insert_service(&svc).unwrap();

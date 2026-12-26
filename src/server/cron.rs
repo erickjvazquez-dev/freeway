@@ -152,6 +152,7 @@ mod tests {
             created_at: 0,
             memory_mb: None,
             cpu_milli: None,
+            replicas: None,
         };
         st.db.insert_service(&svc).unwrap();
         let every = st

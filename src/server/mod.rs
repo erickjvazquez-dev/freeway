@@ -70,6 +70,9 @@ pub struct AppState {
     pub proxy_port: u16,
     /// Hostname to the local port of the deployment that serves it.
     pub routes: RwLock<HashMap<String, u16>>,
+    /// For a deployment that runs as several copies: its first port (the one
+    /// in `routes`) to all of them. Changed only while `routes` is held.
+    pub pools: RwLock<HashMap<u16, Arc<Pool>>>,
     pub http: reqwest::Client,
     /// The client the proxy forwards ordinary requests with.
     pub upstream: proxy::Upstream,
@@ -98,6 +101,7 @@ impl AppState {
             db,
             proxy_port,
             routes: RwLock::default(),
+            pools: RwLock::default(),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(5))
@@ -197,7 +201,13 @@ impl AppState {
         // Held while reading the database, so two rebuilds at once cannot
         // leave the older answer in place.
         let mut routes = self.routes.write().unwrap();
-        *routes = self.route_table();
+        self.set_routes(&mut routes);
+    }
+
+    fn set_routes(&self, routes: &mut HashMap<String, u16>) {
+        let (table, pools) = self.route_table();
+        *routes = table;
+        *self.pools.write().unwrap() = pools;
     }
 
     /// Make a deployment the active one and retire the ones it replaces, as a
@@ -214,12 +224,13 @@ impl AppState {
                 .iter()
                 .try_for_each(|old| self.db.set_status(&old.id, "removed", None))
         });
-        *routes = self.route_table();
+        self.set_routes(&mut routes);
         changed
     }
 
-    fn route_table(&self) -> HashMap<String, u16> {
+    fn route_table(&self) -> (HashMap<String, u16>, HashMap<u16, Arc<Pool>>) {
         let mut table = HashMap::new();
+        let mut pools = HashMap::new();
         for dep in self
             .db
             .deployments_with_status(&["active"])
@@ -235,12 +246,40 @@ impl AppState {
             let Ok(Some(env)) = self.db.environment_by_id(&dep.environment_id) else {
                 continue;
             };
+            let copies = self.db.copies(&dep.id).unwrap_or_default();
+            if !copies.is_empty() {
+                let ports = std::iter::once(port).chain(copies.into_iter().map(|(_, p)| p));
+                pools.insert(port, Arc::new(Pool::new(ports.collect())));
+            }
             table.insert(self.default_host(&svc, &proj, &env), port);
             for d in self.db.domains(&svc.id, &env.id).unwrap_or_default() {
                 table.insert(d.host, port);
             }
         }
-        table
+        (table, pools)
+    }
+}
+
+/// The local ports of a deployment's copies, handed out in turn.
+pub struct Pool {
+    ports: Vec<u16>,
+    turn: std::sync::atomic::AtomicUsize,
+}
+
+impl Pool {
+    pub fn new(ports: Vec<u16>) -> Self {
+        Pool {
+            ports,
+            turn: Default::default(),
+        }
+    }
+
+    /// Every port, starting with the one whose turn it is.
+    pub fn in_turn(&self) -> Vec<u16> {
+        let first = self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (0..self.ports.len())
+            .map(|i| self.ports[(first + i) % self.ports.len()])
+            .collect()
     }
 }
 
@@ -494,6 +533,7 @@ pub mod testing {
             volume_path: None,
             memory_mb: None,
             cpu_milli: None,
+            replicas: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();
@@ -530,6 +570,38 @@ pub mod testing {
         assert_eq!(routes.get("web.shop.localhost"), Some(&4321));
         assert_eq!(routes.get("www.example.com"), Some(&4321));
         assert_eq!(routes.len(), 2);
+        assert!(
+            st.pools.read().unwrap().is_empty(),
+            "one copy needs no pool"
+        );
+
+        // Extra copies are reached through the first one's port, in turn.
+        st.db.add_copy(&dep.id, 2, 4322).unwrap();
+        st.db.add_copy(&dep.id, 3, 4323).unwrap();
+        st.rebuild_routes();
+        assert_eq!(
+            st.routes.read().unwrap().get("web.shop.localhost"),
+            Some(&4321)
+        );
+        let pool = st.pools.read().unwrap().get(&4321).cloned().unwrap();
+        assert_eq!(pool.in_turn(), [4321, 4322, 4323]);
+        assert_eq!(pool.in_turn(), [4322, 4323, 4321]);
+        assert_eq!(pool.in_turn(), [4323, 4321, 4322]);
+        assert_eq!(pool.in_turn(), [4321, 4322, 4323]);
+        assert_eq!(
+            crate::server::deploy::copy_ids(&st, &dep.id),
+            [
+                dep.id.clone(),
+                format!("{}-r2", dep.id),
+                format!("{}-r3", dep.id)
+            ]
+        );
+        // Gone with the deployment going out of service.
+        st.db.set_status(&dep.id, "removed", None).unwrap();
+        st.rebuild_routes();
+        assert!(st.pools.read().unwrap().is_empty() && st.routes.read().unwrap().is_empty());
+        st.db.set_status(&dep.id, "active", None).unwrap();
+        st.rebuild_routes();
 
         // The same lock is handed out for the same service and environment.
         assert!(Arc::ptr_eq(
@@ -565,6 +637,7 @@ pub mod testing {
             volume_path: None,
             memory_mb: None,
             cpu_milli: None,
+            replicas: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();

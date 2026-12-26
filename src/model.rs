@@ -41,6 +41,9 @@ pub struct Service {
     /// The most processor time it may use, in thousandths of a core.
     #[serde(default)]
     pub cpu_milli: Option<u32>,
+    /// How many copies run at once, when more than one.
+    #[serde(default)]
+    pub replicas: Option<u32>,
 }
 
 /// A command run in a service on a schedule.
@@ -88,6 +91,9 @@ pub struct ServiceInput {
     pub memory_mb: Option<u32>,
     #[serde(default)]
     pub cpu_milli: Option<u32>,
+    /// Copies to run at once; 0 or 1 means one.
+    #[serde(default)]
+    pub replicas: Option<u32>,
 }
 
 /// Deployment statuses, in the order a healthy deployment passes through them:

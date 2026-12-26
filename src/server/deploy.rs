@@ -385,6 +385,27 @@ async fn launch(
     Ok(host_port)
 }
 
+/// The name the runtime knows a deployment's nth copy by. The first copy is
+/// the deployment itself.
+fn copy_id(dep_id: &str, n: u32) -> String {
+    format!("{dep_id}-r{n}")
+}
+
+/// A deployment and its extra copies, as the runtime knows them.
+pub fn copy_ids(st: &AppState, dep_id: &str) -> Vec<String> {
+    let extra = st.db.copies(dep_id).unwrap_or_default();
+    std::iter::once(dep_id.to_string())
+        .chain(extra.into_iter().map(|(n, _)| copy_id(dep_id, n)))
+        .collect()
+}
+
+/// Stop a deployment's app, every copy of it.
+pub async fn stop_copies(st: &AppState, dep_id: &str) {
+    for id in copy_ids(st, dep_id) {
+        st.runtime.stop(&id).await;
+    }
+}
+
 /// How long a command run on its own may take.
 pub const RUN_LIMIT: Duration = Duration::from_secs(900);
 
@@ -566,7 +587,7 @@ pub async fn stop_in_flight(st: &AppState, service_id: &str) {
         .deployments_with_status(&["queued", "building", "deploying"])
         .unwrap_or_default();
     for dep in in_flight.iter().filter(|d| d.service_id == service_id) {
-        st.runtime.stop(&dep.id).await;
+        stop_copies(st, &dep.id).await;
     }
 }
 
@@ -777,6 +798,21 @@ async fn pipeline(
     wait_healthy(st, &dep.id, port, path.as_deref(), limit).await?;
     still_wanted(st, &dep.id)?;
 
+    // The other copies, each checked like the first. None takes requests
+    // until all are healthy and the deployment goes live.
+    for n in 2..=svc.replicas.unwrap_or(1) {
+        logline(&log, &format!("==> Starting copy {n}"));
+        let mut plan = plan_launch(st, dep, &svc, &proj, &env, &artifact)?;
+        plan.dep_id = copy_id(&dep.id, n);
+        let copy_port = plan.host_port;
+        // Noted first, so a failure from here on still stops this copy.
+        st.db.add_copy(&dep.id, n, copy_port).map_err(es)?;
+        let id = plan.dep_id.clone();
+        st.runtime.launch(plan).await?;
+        wait_healthy(st, &id, copy_port, path.as_deref(), limit).await?;
+        still_wanted(st, &dep.id)?;
+    }
+
     // Healthy: send traffic to it, then stop what it replaces.
     let previous = st
         .db
@@ -796,7 +832,7 @@ async fn pipeline(
     // would ever stop this app. Failing here stops it.
     still_wanted(st, &dep.id)?;
     for old in &previous {
-        st.runtime.stop(&old.id).await;
+        stop_copies(st, &old.id).await;
     }
     prune_builds(st, &svc.id);
     Ok(())
@@ -812,7 +848,7 @@ pub async fn run(st: Arc<AppState>, dep: Deployment, tarball: Option<PathBuf>) {
             &st.log_path(&dep.id),
             &format!("==> Deployment failed: {error}"),
         );
-        st.runtime.stop(&dep.id).await;
+        stop_copies(&st, &dep.id).await;
         let _ = st.db.set_status(&dep.id, "failed", Some(&error));
         // It may have gone live an instant before failing.
         st.rebuild_routes();
@@ -837,7 +873,7 @@ pub async fn stop_service(st: &AppState, service_id: &str, env_id: Option<&str>)
     {
         let _ = st.db.set_status(&dep.id, "removed", None);
         st.rebuild_routes();
-        st.runtime.stop(&dep.id).await;
+        stop_copies(st, &dep.id).await;
         logline(&st.log_path(&dep.id), "==> Stopped");
     }
     st.rebuild_routes();
@@ -851,7 +887,7 @@ pub async fn reconcile(st: &Arc<AppState>) {
         .deployments_with_status(&["queued", "building", "deploying"])
         .unwrap_or_default()
     {
-        st.runtime.stop(&dep.id).await;
+        stop_copies(st, &dep.id).await;
         let _ = st.db.set_status(
             &dep.id,
             "failed",
@@ -870,6 +906,13 @@ pub async fn reconcile(st: &Arc<AppState>) {
                 // The copy of its output into the log ended with the old server.
                 st.runtime
                     .follow_container(&dep.id, &st.log_path(&dep.id), false);
+                // Extra copies come back on a best effort: the first one serves meanwhile.
+                for id in copy_ids(st, &dep.id).iter().skip(1) {
+                    if st.runtime.is_running(id).await || st.runtime.restart_existing(id).await {
+                        st.runtime
+                            .follow_container(id, &st.log_path(&dep.id), false);
+                    }
+                }
             }
             up
         } else {
@@ -940,7 +983,7 @@ pub fn app_exited(st: &Arc<AppState>, restarts: &mut Restarts, dep_id: String) {
         );
         st.rebuild_routes();
         let st = st.clone();
-        tokio::spawn(async move { st.runtime.stop(&dep_id).await });
+        tokio::spawn(async move { stop_copies(&st, &dep_id).await });
         return;
     }
     let Some((wait, attempt)) = restarts.next(&dep_id, std::time::Instant::now()) else {
@@ -983,7 +1026,7 @@ pub fn app_exited(st: &Arc<AppState>, restarts: &mut Restarts, dep_id: String) {
             );
         } else if !matches!(st.db.deployment(&dep_id), Ok(Some(d)) if d.status == "active") {
             // Replaced or stopped in the meantime: do not leave it running.
-            st.runtime.stop(&dep_id).await;
+            stop_copies(&st, &dep_id).await;
         }
         st.rebuild_routes();
     });
@@ -1052,6 +1095,7 @@ mod tests {
             volume_path: None,
             memory_mb: None,
             cpu_milli: None,
+            replicas: None,
             created_at: 0,
         }
     }

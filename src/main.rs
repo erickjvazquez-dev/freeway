@@ -118,6 +118,10 @@ struct ServiceFlags {
     /// (0 for no limit).
     #[arg(long)]
     cpus: Option<f64>,
+    /// How many copies to run at once, with requests shared between them
+    /// (docker runtime; 1 for a single copy).
+    #[arg(long)]
+    replicas: Option<u32>,
 }
 
 impl From<ServiceFlags> for ServiceInput {
@@ -132,6 +136,7 @@ impl From<ServiceFlags> for ServiceInput {
             port: f.port,
             healthcheck_path: f.healthcheck,
             volume_path: f.volume,
+            replicas: f.replicas,
             memory_mb: f.memory,
             cpu_milli: f
                 .cpus

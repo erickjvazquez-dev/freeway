@@ -1372,6 +1372,12 @@ fn a_pre_deploy_command_runs_before_the_new_version_and_can_stop_it() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
 
+    // Several copies need containers; this server runs plain processes.
+    let out = s.cli(&app, &["set", "--replicas", "3"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("docker runtime"));
+    s.ok(&app, &["set", "--replicas", "1"]);
+
     // Schedules: added, listed, checked, removed.
     assert!(s.ok(&app, &["cron"]).contains("No schedules"));
     let out = s.ok(

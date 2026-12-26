@@ -72,7 +72,7 @@ From my knowledge of Railway, not checked against its current documentation. "Ye
 | Cron jobs, one-off commands with the service variables | Yes: `freeway run` and `freeway cron` (Railway runs a cron as its own service; here it is a command in an existing one) |
 | Metrics (CPU, memory, requests) | Partly: memory and processor limits per service, and live usage (`freeway stats`); no history or graphs |
 | Resource limits | No |
-| Replicas, more than one machine, regions | No |
+| Replicas, more than one machine, regions | Partly: `--replicas N` on one machine (docker runtime); no second machine, no regions |
 | TCP proxy for non-HTTP services from outside | No |
 | Sleep when idle | No |
 | Teams and roles | No (tokens only) |
@@ -94,7 +94,7 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [ ] Roles: read-only and deploy-only tokens, per-project scope.
 - [ ] Metrics per service (requests, status codes, CPU, memory) in the dashboard.
 - [ ] Cron services and one-off commands (`freeway run`).
-- [ ] Multiple replicas of a service behind the proxy.
+- [x] Multiple replicas of a service behind the proxy: `freeway set --replicas N` (up to 16, docker runtime, not with a volume). Each copy is health-checked before the deployment goes live; requests take turns; a copy that is not accepting connections is passed over; `stats` adds the copies up. Container QA runs two copies, sees both answer, stops one and sees no failed request. Not done: copies on the process runtime; a copy that keeps crashing is restarted by the engine but not reported; a copy whose app hangs while its port stays open still gets its turn.
 - [ ] More than one machine.
 - [ ] Release binaries and an install script.
 

@@ -228,6 +228,14 @@ async fn handle(
         );
     };
 
+    // A service running as several copies: each takes a turn, and a copy
+    // that is not accepting connections is passed over.
+    let pool = st.pools.read().unwrap().get(&port).cloned();
+    let port = match pool {
+        Some(pool) => first_open(&pool.in_turn()).await,
+        None => port,
+    };
+
     let path = req
         .uri()
         .path_and_query()
@@ -370,6 +378,22 @@ pub fn router(st: Arc<AppState>) -> Router {
     Router::new().fallback(handle).with_state(st)
 }
 
+/// The first of these local ports that accepts a connection, or the first
+/// of all when none does (the request then fails as it would have).
+async fn first_open(ports: &[u16]) -> u16 {
+    for &port in ports {
+        let open = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await;
+        if matches!(open, Ok(Ok(_))) {
+            return port;
+        }
+    }
+    ports[0]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,6 +459,58 @@ mod tests {
         let port = upstream().await;
         st.routes.write().unwrap().insert("app.test".into(), port);
         (dir, st)
+    }
+
+    /// An upstream that answers with its own name.
+    async fn named(name: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().fallback(any(move || async move { name }));
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn copies_of_a_service_take_turns_and_a_dead_one_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::server::testing::state(dir.path());
+        let (a, _a) = named("a").await;
+        let (b, b_task) = named("b").await;
+        st.routes.write().unwrap().insert("many.test".into(), a);
+        st.pools
+            .write()
+            .unwrap()
+            .insert(a, Arc::new(crate::server::Pool::new(vec![a, b])));
+        let ask = || {
+            let st = st.clone();
+            async move {
+                let req = Request::builder()
+                    .uri("/")
+                    .header("host", "many.test")
+                    .body(Body::empty())
+                    .unwrap();
+                through(&st, req).await
+            }
+        };
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let (status, _, body) = ask().await;
+            assert_eq!(status, StatusCode::OK);
+            seen.push(body);
+        }
+        assert_eq!(seen, ["a", "b", "a", "b", "a", "b"]);
+
+        // One copy goes away: every request is answered by the other.
+        b_task.abort();
+        let _ = b_task.await;
+        for _ in 0..4 {
+            let (status, _, body) = ask().await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, "a"));
+        }
+        // With none open the first is tried, and the request fails as usual.
+        assert_eq!(first_open(&[b]).await, b);
     }
 
     #[tokio::test]

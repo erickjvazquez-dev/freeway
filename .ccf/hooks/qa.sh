@@ -85,7 +85,7 @@ console.log("boot " + process.pid + " " + Date.now());
 http.createServer((req, res) => {
   if (req.url === "/health") return res.end("ok");
   if (req.url === "/crash") { console.log("crashing on request"); process.exit(1); }
-  res.end(`greeting=${process.env.GREETING} redis=${process.env.REDIS_URL} lines=${(process.env.MULTI || "").split("\n").length} spaced=[${process.env.SPACED}]`);
+  res.end(`host=${require("os").hostname()} greeting=${process.env.GREETING} redis=${process.env.REDIS_URL} lines=${(process.env.MULTI || "").split("\n").length} spaced=[${process.env.SPACED}]`);
 }).listen(process.env.PORT, "0.0.0.0");
 JS
 
@@ -167,6 +167,28 @@ done
 (cd "$WORK/site" && "$FREEWAY" status)
 left="$(docker ps --filter label=freeway=1 -q | wc -l | tr -d ' ')"
 [ "$left" = "$((containers_before + 3))" ] && echo "  ok   exactly one container per service" || { echo "  FAIL expected $((containers_before + 3)) containers, found $left"; fails=$((fails + 1)); }
+
+echo "QA: several copies of a service"
+# The engine cannot filter by a name on a network, so each container is asked.
+# With -a, stopped ones count too.
+copies_of_api() {
+  docker ps $1 --filter label=freeway=1 --format '{{.Names}}' | sort | while read -r n; do
+    docker inspect "$n" --format '{{range .NetworkSettings.Networks}}{{.Aliases}}{{end}}' 2>/dev/null | grep -qw api && echo "$n"
+  done
+}
+hosts_seen() { for _ in $(seq 1 "$1"); do curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" | sed 's/ .*//'; echo; done | grep host= | sort -u | wc -l | tr -d ' '; }
+(cd "$WORK/api" && "$FREEWAY" set --replicas 2 >/dev/null && "$FREEWAY" deploy >"$WORK/up5.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up5.log"; }
+[ "$(copies_of_api "" | wc -l | tr -d ' ')" = "2" ] && echo "  ok   two containers run, and the old one is gone" || { echo "  FAIL copies running: $(copies_of_api "" | tr '\n' ' ')"; fails=$((fails + 1)); }
+seen="$(hosts_seen 6)"
+[ "$seen" = "2" ] && echo "  ok   requests are shared between the copies" || { echo "  FAIL requests reached $seen copies, wanted 2"; fails=$((fails + 1)); }
+stats="$(cd "$WORK/api" && "$FREEWAY" stats 2>&1)"
+echo "$stats" | grep -q "of 192 MiB" && echo "  ok   usage adds the copies up" || { echo "  FAIL usage with two copies: $stats"; fails=$((fails + 1)); }
+docker stop "$(copies_of_api "" | tail -1)" >/dev/null 2>&1
+bad=0; for _ in $(seq 1 6); do curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" | grep -q "greeting=hola" || bad=$((bad + 1)); done
+[ "$bad" = "0" ] && echo "  ok   with one copy stopped every request is still answered" || { echo "  FAIL $bad of 6 requests failed with one copy stopped"; fails=$((fails + 1)); }
+(cd "$WORK/api" && "$FREEWAY" set --replicas 1 >/dev/null && "$FREEWAY" deploy >"$WORK/up6.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up6.log"; }
+left_copies="$(copies_of_api -a | wc -l | tr -d ' ')"
+[ "$left_copies" = "1" ] && echo "  ok   back to one copy, and the stopped one was removed too" || { echo "  FAIL $left_copies api containers left, wanted 1"; fails=$((fails + 1)); }
 
 echo "QA: a command on a schedule"
 # It fires at the next minute and is noticed within 30 s of that.

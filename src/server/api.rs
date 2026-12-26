@@ -394,7 +394,7 @@ async fn create_environment(
 // Services.
 
 /// Copy the fields a client sent onto a service. An empty value clears a field.
-fn apply(svc: &mut Service, input: ServiceInput) -> Result<(), ApiError> {
+fn apply(svc: &mut Service, input: ServiceInput, docker: bool) -> Result<(), ApiError> {
     fn field(
         target: &mut Option<String>,
         value: Option<String>,
@@ -457,6 +457,23 @@ fn apply(svc: &mut Service, input: ServiceInput) -> Result<(), ApiError> {
         }
         svc.cpu_milli = (milli != 0).then_some(milli);
     }
+    if let Some(n) = input.replicas {
+        if n > 16 {
+            return Err(bad("a service runs at most 16 copies"));
+        }
+        svc.replicas = (n > 1).then_some(n);
+    }
+    if svc.replicas.is_some() {
+        if !docker {
+            return Err(bad("several copies of a service need the docker runtime"));
+        }
+        // Two copies writing the same files would corrupt most data stores.
+        if svc.volume_path.is_some() {
+            return Err(bad(
+                "a service with a volume runs as one copy: remove the volume or set --replicas 1",
+            ));
+        }
+    }
     if svc.image.is_some() && svc.repo.is_some() {
         return Err(bad(
             "a service runs either an image or a repository, not both",
@@ -488,9 +505,10 @@ async fn create_service(
         volume_path: None,
         memory_mb: None,
         cpu_milli: None,
+        replicas: None,
         created_at: db::now(),
     };
-    apply(&mut svc, input)?;
+    apply(&mut svc, input, st.runtime.is_docker())?;
     st.db.insert_service(&svc)?;
     Ok(Json(svc))
 }
@@ -542,7 +560,16 @@ async fn get_usage(
             "the service is not running".into(),
         ));
     };
-    match st.runtime.usage(&active.id).await {
+    let mut total = st.runtime.usage(&active.id).await;
+    // Several copies: what they use together, against their limits together.
+    for id in deploy::copy_ids(&st, &active.id).iter().skip(1) {
+        if let (Some(sum), Some(one)) = (total.as_mut(), st.runtime.usage(id).await) {
+            sum.cpu_percent += one.cpu_percent;
+            sum.memory_bytes += one.memory_bytes;
+            sum.memory_limit_bytes += one.memory_limit_bytes;
+        }
+    }
+    match total {
         Some(usage) => Ok(Json(usage)),
         None => Err(ApiError(
             StatusCode::CONFLICT,
@@ -557,7 +584,7 @@ async fn update_service(
     Json(input): Json<ServiceInput>,
 ) -> Res<Service> {
     let mut svc = service(&st, &id)?;
-    apply(&mut svc, input)?;
+    apply(&mut svc, input, st.runtime.is_docker())?;
     st.db.update_service(&svc)?;
     st.rebuild_routes();
     Ok(Json(svc))
@@ -1417,6 +1444,68 @@ mod tests {
         );
     }
 
+    #[test]
+    fn copies_are_limited_and_do_not_mix_with_a_volume() {
+        let blank = || Service {
+            id: "s".into(),
+            project_id: "p".into(),
+            name: "web".into(),
+            image: None,
+            repo: None,
+            branch: None,
+            start_command: None,
+            build_command: None,
+            port: None,
+            healthcheck_path: None,
+            volume_path: None,
+            created_at: 0,
+            memory_mb: None,
+            cpu_milli: None,
+            replicas: None,
+        };
+        let set = |svc: &mut Service, input: ServiceInput, docker: bool| {
+            apply(svc, input, docker).map_err(|e| e.1)
+        };
+        let copies = |n| ServiceInput {
+            replicas: Some(n),
+            ..Default::default()
+        };
+        let mut svc = blank();
+        set(&mut svc, copies(3), true).unwrap();
+        assert_eq!(svc.replicas, Some(3));
+        // Other settings leave it alone; 1 and 0 both mean a single copy.
+        set(&mut svc, ServiceInput::default(), true).unwrap();
+        assert_eq!(svc.replicas, Some(3));
+        set(&mut svc, copies(1), true).unwrap();
+        assert_eq!(svc.replicas, None);
+        set(&mut svc, copies(16), true).unwrap();
+        set(&mut svc, copies(0), true).unwrap();
+        assert_eq!(svc.replicas, None);
+        assert!(set(&mut svc, copies(17), true)
+            .unwrap_err()
+            .contains("at most 16"));
+
+        // Not without containers, and not with a volume, whichever comes first.
+        assert!(set(&mut blank(), copies(2), false)
+            .unwrap_err()
+            .contains("docker runtime"));
+        set(&mut blank(), copies(1), false).unwrap();
+        let volume = || ServiceInput {
+            volume_path: Some("/data".into()),
+            ..Default::default()
+        };
+        let mut svc = blank();
+        set(&mut svc, copies(2), true).unwrap();
+        assert!(set(&mut svc, volume(), true)
+            .unwrap_err()
+            .contains("one copy"));
+        let mut svc = blank();
+        set(&mut svc, volume(), true).unwrap();
+        assert!(set(&mut svc, copies(2), true)
+            .unwrap_err()
+            .contains("one copy"));
+    }
+
     #[tokio::test]
     async fn deployments_past_the_queue_limit_are_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -1438,6 +1527,7 @@ mod tests {
                 volume_path: None,
                 memory_mb: None,
                 cpu_milli: None,
+                replicas: None,
                 created_at: db::now(),
             };
             st.db.insert_service(&svc).unwrap();
