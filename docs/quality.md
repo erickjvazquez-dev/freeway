@@ -21,6 +21,8 @@ figure does not include.
 
 | 2026-12-25 | SEC-6 commit | 89.29% (4,369 of 4,893) | 524 | tests for streamed uploads, queue limits, trusted proxies |
 
+| 2026-12-26 | supervisor and clone tests | 89.92% (4,916 of 5,467) | 551 | direct tests of the app supervisor and of cloning a repository |
+
 The floor the gate and CI enforce is in `.ccf/coverage-floor` (89). It only moves up.
 
 Lowest files at the first measurement: `server/runtime.rs` 44%, `staticserve.rs` 48%,

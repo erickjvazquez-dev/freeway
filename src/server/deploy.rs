@@ -570,6 +570,114 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git is needed for this test");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn repo_service(repo: &str, branch: Option<&str>) -> Service {
+        Service {
+            id: crate::server::db::new_id(),
+            project_id: "p".into(),
+            name: "web".into(),
+            image: None,
+            repo: Some(repo.into()),
+            branch: branch.map(String::from),
+            start_command: None,
+            build_command: None,
+            port: None,
+            healthcheck_path: None,
+            volume_path: None,
+            created_at: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repository_is_cloned_without_its_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::server::testing::state(&dir.path().join("data"));
+        let origin = dir.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q"]);
+        std::fs::write(origin.join("index.html"), "on main").unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-q", "-m", "one"]);
+        git(&origin, &["checkout", "-q", "-b", "next"]);
+        std::fs::write(origin.join("index.html"), "on next").unwrap();
+        git(&origin, &["commit", "-q", "-am", "two"]);
+        git(&origin, &["checkout", "-q", "main"]);
+        let url = origin.to_str().unwrap();
+        let log = dir.path().join("d.log");
+
+        let dst = dir.path().join("a");
+        clone_repo(&st, &repo_service(url, None), &dst, &log)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst.join("index.html")).unwrap(),
+            "on main"
+        );
+        assert!(
+            !dst.join(".git").exists(),
+            "the history must not be kept in the build"
+        );
+
+        let dst = dir.path().join("b");
+        clone_repo(&st, &repo_service(url, Some("next")), &dst, &log)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst.join("index.html")).unwrap(),
+            "on next"
+        );
+
+        // A branch or a repository that does not exist fails, with git's words in the log.
+        let err = clone_repo(
+            &st,
+            &repo_service(url, Some("nope")),
+            &dir.path().join("c"),
+            &log,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("git clone failed"), "{err}");
+        let missing = dir.path().join("no-such-repo");
+        assert!(clone_repo(
+            &st,
+            &repo_service(missing.to_str().unwrap(), None),
+            &dir.path().join("d"),
+            &log
+        )
+        .await
+        .is_err());
+        assert!(std::fs::read_to_string(&log)
+            .unwrap()
+            .to_lowercase()
+            .contains("nope"));
+
+        let mut no_repo = repo_service(url, None);
+        no_repo.repo = None;
+        assert!(clone_repo(&st, &no_repo, &dir.path().join("e"), &log)
+            .await
+            .is_err());
+    }
+
     fn tarball(
         dir: &Path,
         build: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<std::fs::File>>),

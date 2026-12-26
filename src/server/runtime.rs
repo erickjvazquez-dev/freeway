@@ -51,6 +51,20 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 /// The body of `freeway supervise`: run one app, pass its exit code on, and
 /// stop it and everything it started when standard input closes.
 pub async fn supervise(static_dir: Option<PathBuf>, line: Option<String>) -> Result<i32, String> {
+    let parent_gone = async {
+        let mut stdin = tokio::io::stdin();
+        let mut buf = [0u8; 64];
+        while matches!(stdin.read(&mut buf).await, Ok(n) if n > 0) {}
+    };
+    supervise_until(static_dir, line, parent_gone).await
+}
+
+/// `supervise`, with the signal to stop given by the caller.
+async fn supervise_until(
+    static_dir: Option<PathBuf>,
+    line: Option<String>,
+    parent_gone: impl std::future::Future<Output = ()>,
+) -> Result<i32, String> {
     let mut c = match (static_dir, line) {
         (Some(dir), _) => {
             let exe = std::env::current_exe()
@@ -69,11 +83,6 @@ pub async fn supervise(static_dir: Option<PathBuf>, line: Option<String>) -> Res
         .spawn()
         .map_err(|e| format!("could not start the app: {e}"))?;
     let pid = child.id();
-    let parent_gone = async {
-        let mut stdin = tokio::io::stdin();
-        let mut buf = [0u8; 64];
-        while matches!(stdin.read(&mut buf).await, Ok(n) if n > 0) {}
-    };
     tokio::select! {
         status = child.wait() => Ok(status.ok().and_then(|s| s.code()).unwrap_or(1)),
         _ = parent_gone => {
@@ -586,6 +595,45 @@ mod tests {
             text.starts_with("1234\n==> Log limit") && !text.contains('5'),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_supervisor_passes_on_the_exit_code_of_an_app_that_ends() {
+        let never = std::future::pending::<()>();
+        let code = supervise_until(None, Some("exit 3".into()), never).await;
+        assert_eq!(code, Ok(3));
+        let never = std::future::pending::<()>();
+        assert_eq!(
+            supervise_until(None, Some("exit 0".into()), never).await,
+            Ok(0)
+        );
+        assert!(supervise_until(None, None, std::future::pending::<()>())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn the_supervisor_stops_the_app_and_its_children_when_told() {
+        // The app is a shell that starts another program: two levels of processes.
+        let slow = if cfg!(windows) {
+            "ping -n 60 127.0.0.1"
+        } else {
+            "sleep 60"
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let started = std::time::Instant::now();
+        let run = tokio::spawn(supervise_until(None, Some(slow.into()), async move {
+            let _ = stopped.await;
+        }));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!run.is_finished(), "the app ended by itself");
+        stop.send(()).unwrap();
+        let code = tokio::time::timeout(Duration::from_secs(15), run)
+            .await
+            .expect("the supervisor did not stop the app")
+            .unwrap();
+        assert_eq!(code, Ok(1));
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     fn runtime(cap: u64) -> Runtime {
