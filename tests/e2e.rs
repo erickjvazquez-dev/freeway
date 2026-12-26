@@ -708,6 +708,37 @@ fn the_cli_lists_links_and_adds_services() {
     assert_eq!(s.site("extra.shop.localhost", "/"), (200, "third".into()));
     s.ok(&third, &["up", "--service", "site", "--detach"]);
 
+    // `--service` works on another service of the project from any linked
+    // folder, without changing what the folder is linked to.
+    s.ok(
+        &other,
+        &["--service", "extra", "variables", "set", "ONLY_EXTRA=1"],
+    );
+    assert!(s
+        .ok(&other, &["variables", "-s", "extra"])
+        .contains("ONLY_EXTRA=1"));
+    assert!(!s.ok(&other, &["variables"]).contains("ONLY_EXTRA"));
+    assert!(s
+        .ok(&other, &["domain", "--service", "extra"])
+        .contains("http://extra.shop.localhost"));
+    assert!(s
+        .ok(&other, &["logs", "--service", "extra"])
+        .contains("Live at http://extra.shop.localhost"));
+    assert!(s
+        .ok(&other, &["deploy", "--service", "extra"])
+        .contains("Live at http://extra.shop.localhost"));
+    assert!(s
+        .ok(&other, &["domain"])
+        .contains("http://site.shop.localhost"));
+    let out = s.cli(&other, &["logs", "--service", "nope"]);
+    assert!(!out.status.success());
+    assert!(
+        printed(&out).contains("no service named nope") && printed(&out).contains("extra, site")
+            || printed(&out).contains("site, extra"),
+        "{}",
+        printed(&out)
+    );
+
     // A plain service is created but has nothing to deploy yet.
     let out = s.ok(&third, &["add", "api"]);
     assert!(

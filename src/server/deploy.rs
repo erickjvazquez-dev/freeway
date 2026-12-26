@@ -423,6 +423,68 @@ async fn wait_healthy(
 
 /// A deployment whose service was deleted while it was in progress must not
 /// start, or stay running if it already has.
+/// How long to wait before each further try of a build that failed because
+/// the network did. Layers already built are kept, so a retry is cheap.
+const BUILD_RETRY_WAITS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(20)];
+
+/// True if the output of a failed build says the network failed, not the app.
+fn network_failure(output: &str) -> bool {
+    const SIGNS: [&str; 14] = [
+        "sslerror",
+        "record layer failure",
+        "tls handshake timeout",
+        "temporary failure in name resolution",
+        "could not resolve host",
+        "connection reset",
+        "connection timed out",
+        "network is unreachable",
+        "i/o timeout",
+        "readtimeouterror",
+        "econnreset",
+        "etimedout",
+        "unexpected eof",
+        "toomanyrequests",
+    ];
+    let output = output.to_ascii_lowercase();
+    SIGNS.iter().any(|sign| output.contains(sign))
+}
+
+/// Run a build step, and run it again if it failed on a network error, once
+/// per wait given. Any other failure is returned at once.
+async fn with_network_retries<F, Fut>(
+    log: &Path,
+    waits: &[Duration],
+    mut attempt: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut waits = waits.iter();
+    loop {
+        let before = std::fs::metadata(log).map(|m| m.len()).unwrap_or(0);
+        let failed = match attempt().await {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        // Only what this try printed, and only its end, is looked at.
+        let bytes = std::fs::read(log).unwrap_or_default();
+        let from = (before as usize).max(bytes.len().saturating_sub(16 * 1024));
+        let printed = String::from_utf8_lossy(bytes.get(from..).unwrap_or_default()).into_owned();
+        let (true, Some(wait)) = (network_failure(&printed), waits.next()) else {
+            return Err(failed);
+        };
+        logline(
+            log,
+            &format!(
+                "==> The build failed on a network error; trying again in {} s",
+                wait.as_secs()
+            ),
+        );
+        tokio::time::sleep(*wait).await;
+    }
+}
+
 fn still_wanted(st: &AppState, dep_id: &str) -> Result<(), String> {
     match st.db.deployment(dep_id) {
         Ok(Some(_)) => Ok(()),
@@ -580,7 +642,11 @@ async fn pipeline(
                 };
                 let tag = super::runtime::image_tag(&svc.id, &dep.id);
                 logline(&log, "==> Building the image");
-                let built = st.runtime.build_image(&src, &dockerfile, &tag, &log).await;
+                let built = with_network_retries(&log, &BUILD_RETRY_WAITS, || async {
+                    still_wanted(st, &dep.id)?;
+                    st.runtime.build_image(&src, &dockerfile, &tag, &log).await
+                })
+                .await;
                 let _ = std::fs::remove_dir_all(&src);
                 if plan.dockerfile.is_some() {
                     let _ = std::fs::remove_file(&dockerfile);
@@ -1004,6 +1070,81 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(60), "{all:?}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    #[test]
+    fn a_network_failure_is_told_from_a_broken_app() {
+        for yes in [
+            "pip._vendor.urllib3.exceptions.SSLError: [SSL] record layer failure (_ssl.c:2580)",
+            "curl: (6) Could not resolve host: deb.debian.org",
+            "npm ERR! code ECONNRESET",
+            "net/http: TLS handshake timeout",
+            "toomanyrequests: You have reached your pull rate limit",
+        ] {
+            assert!(network_failure(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "ERROR: No matching distribution found for torch==9.9",
+            "error TS2304: Cannot find name 'x'.",
+            "npm ERR! missing script: build",
+        ] {
+            assert!(!network_failure(no), "{no}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_build_is_tried_again_only_after_a_network_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("build.log");
+        let short = [Duration::from_millis(1), Duration::from_millis(1)];
+        let run = |fails: usize, says: &'static str| {
+            let log = log.clone();
+            let tries = std::sync::Arc::new(AtomicUsize::new(0));
+            let counted = tries.clone();
+            async move {
+                let _ = std::fs::remove_file(&log);
+                let result = with_network_retries(&log, &short, || async {
+                    let n = counted.fetch_add(1, Ordering::SeqCst);
+                    if n < fails {
+                        logline(&log, says);
+                        Err(format!("failed {n}"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await;
+                (
+                    result,
+                    tries.load(Ordering::SeqCst),
+                    std::fs::read_to_string(&log).unwrap_or_default(),
+                )
+            }
+        };
+        // The network fails twice, then the build goes through.
+        let (result, tries, text) = run(2, "SSLError: record layer failure").await;
+        assert_eq!((result, tries), (Ok(()), 3));
+        assert_eq!(text.matches("trying again").count(), 2, "{text}");
+        // It never comes back: two more tries, then the last error.
+        let (result, tries, _) = run(9, "Connection reset by peer").await;
+        assert_eq!((result, tries), (Err("failed 2".into()), 3));
+        // The app is broken: no second try.
+        let (result, tries, text) = run(9, "No matching distribution found").await;
+        assert_eq!((result, tries), (Err("failed 0".into()), 1));
+        assert!(!text.contains("trying again"), "{text}");
+        // An earlier network error in the log does not excuse a later failure.
+        std::fs::write(&log, "SSLError long ago\n").unwrap();
+        let tries = AtomicUsize::new(0);
+        let result = with_network_retries(&log, &short, || async {
+            tries.fetch_add(1, Ordering::SeqCst);
+            Err("broken".to_string())
+        })
+        .await;
+        assert_eq!(
+            (result, tries.load(Ordering::SeqCst)),
+            (Err("broken".into()), 1)
+        );
     }
 
     #[test]

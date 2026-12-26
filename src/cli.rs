@@ -149,6 +149,34 @@ impl Ctx {
         })
     }
 
+    /// Work on the named service of the project instead of the linked one.
+    pub fn on_service(mut self, name: Option<&str>) -> Result<Self> {
+        let Some(name) = name else {
+            return Ok(self);
+        };
+        let detail: ProjectDetail = self
+            .client
+            .get(&format!("/projects/{}", self.link.project))?;
+        let found = detail.services.iter().find(|s| s.service.name == name);
+        let Some(found) = found else {
+            let known: Vec<&str> = detail
+                .services
+                .iter()
+                .map(|s| s.service.name.as_str())
+                .collect();
+            return Err(anyhow!(
+                "this project has no service named {name}; it has: {}",
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            ));
+        };
+        self.link.service = Some(found.service.id.clone());
+        Ok(self)
+    }
+
     fn q(&self) -> String {
         format!("?environment={}", self.env)
     }

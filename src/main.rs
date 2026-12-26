@@ -12,6 +12,9 @@ struct Cli {
     /// The environment to work in (default: production).
     #[arg(short, long, global = true)]
     environment: Option<String>,
+    /// The service to work on, by name, instead of the one linked to this folder.
+    #[arg(short, long, global = true)]
+    service: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -170,9 +173,6 @@ enum Cmd {
     },
     /// Deploy this folder.
     Up {
-        /// Deploy to this service (created if it does not exist).
-        #[arg(long)]
-        service: Option<String>,
         /// Do not wait for the deployment to finish.
         #[arg(short, long)]
         detach: bool,
@@ -237,7 +237,8 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 fn main() {
     let args = Cli::parse();
     let env = args.environment;
-    let ctx = || cli::Ctx::load(env.clone());
+    let service = args.service;
+    let ctx = || cli::Ctx::load(env.clone()).and_then(|c| c.on_service(service.as_deref()));
     let result = match args.cmd {
         Cmd::Server(a) => runtime().and_then(|rt| {
             rt.block_on(server::run(server::Config {
@@ -285,7 +286,7 @@ fn main() {
             template,
             flags,
         } => ctx().and_then(|c| cli::add(&c, name, template, flags.into())),
-        Cmd::Up { service, detach } => cli::up(env.clone(), service, detach),
+        Cmd::Up { detach } => cli::up(env.clone(), service.clone(), detach),
         Cmd::Deploy { deployment, detach } => {
             ctx().and_then(|c| cli::deploy(&c, deployment, detach))
         }
