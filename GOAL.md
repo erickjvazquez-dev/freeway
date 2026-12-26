@@ -31,7 +31,6 @@ decision or action from the owner and are not for the loop to settle.
 
 - [ ] TLS on the proxy with automatic certificates (ACME).
 - [ ] Deploy on git push: webhook endpoint per service, with a shared secret.
-- [ ] If the supervisor of an app is itself killed hard, the app it started keeps running with nobody watching it (seen 2026-12-26 with a static site). On Windows a job object would fix it; on Unix the app already shares the supervisor's process group but nothing kills the group.
 - [ ] Restart policy for containers (docker `--restart` or the same policy as processes).
 - [ ] Detect a crashed container and mark its deployment (today only processes are watched).
 - [ ] Resource limits per service (memory, CPU) on the docker runtime.
@@ -65,6 +64,7 @@ decision or action from the owner and are not for the loop to settle.
 - [x] QA hooks: dashboard in a headless browser; static, Node and redis deploys on real containers.
 - [x] A service deleted mid-deploy does not leave its app running (regression test).
 - [x] SEC-1 Variables are encrypted at rest (XChaCha20-Poly1305, key file beside the database, bound to their row).
+- [x] An app whose supervisor is killed outright is stopped by the server (from a process-id note the supervisor keeps) and started again, so nothing runs unwatched.
 - [x] Process runtime: an app that exits on its own is started again after 1, 2, 4, 8 then 16 seconds; after five exits in a row it is marked crashed. Staying up for a minute resets the count.
 - [x] Rollback: the last three replaced builds of a service are kept, so `freeway deploy <id>` brings an earlier deployment back.
 - [x] Container deployment checks run in CI on every push (static site, redis, Node app, dashboard); a skip there is a failure.

@@ -50,19 +50,24 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// The body of `freeway supervise`: run one app, pass its exit code on, and
 /// stop it and everything it started when standard input closes.
-pub async fn supervise(static_dir: Option<PathBuf>, line: Option<String>) -> Result<i32, String> {
+pub async fn supervise(
+    static_dir: Option<PathBuf>,
+    line: Option<String>,
+    pid_file: Option<PathBuf>,
+) -> Result<i32, String> {
     let parent_gone = async {
         let mut stdin = tokio::io::stdin();
         let mut buf = [0u8; 64];
         while matches!(stdin.read(&mut buf).await, Ok(n) if n > 0) {}
     };
-    supervise_until(static_dir, line, parent_gone).await
+    supervise_until(static_dir, line, pid_file, parent_gone).await
 }
 
 /// `supervise`, with the signal to stop given by the caller.
 async fn supervise_until(
     static_dir: Option<PathBuf>,
     line: Option<String>,
+    pid_file: Option<PathBuf>,
     parent_gone: impl std::future::Future<Output = ()>,
 ) -> Result<i32, String> {
     let mut c = match (static_dir, line) {
@@ -83,8 +88,13 @@ async fn supervise_until(
         .spawn()
         .map_err(|e| format!("could not start the app: {e}"))?;
     let pid = child.id();
-    tokio::select! {
-        status = child.wait() => Ok(status.ok().and_then(|s| s.code()).unwrap_or(1)),
+    // Noted for the server: if this supervisor is killed outright it cannot
+    // stop the app, and the server then stops it from this note.
+    if let (Some(path), Some(pid)) = (&pid_file, pid) {
+        let _ = std::fs::write(path, pid.to_string());
+    }
+    let code = tokio::select! {
+        status = child.wait() => status.ok().and_then(|s| s.code()).unwrap_or(1),
         _ = parent_gone => {
             if let Some(pid) = pid {
                 kill_tree(pid).await;
@@ -92,8 +102,26 @@ async fn supervise_until(
             if tokio::time::timeout(STOP_GRACE + Duration::from_secs(1), child.wait()).await.is_err() {
                 let _ = child.kill().await;
             }
-            Ok(1)
+            1
         }
+    };
+    // The app is gone, so there is nothing left for the server to stop.
+    if let Some(path) = &pid_file {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(code)
+}
+
+/// Stop the app a supervisor left behind. A supervisor removes its note when
+/// its app has ended, so a note that is still there after the supervisor has
+/// exited means the supervisor was killed and the app may still be running.
+async fn stop_left_behind(pid_file: &std::path::Path) {
+    let Ok(text) = std::fs::read_to_string(pid_file) else {
+        return;
+    };
+    let _ = std::fs::remove_file(pid_file);
+    if let Ok(pid) = text.trim().parse::<u32>() {
+        kill_tree(pid).await;
     }
 }
 
@@ -443,6 +471,10 @@ impl Runtime {
                     .ok_or("this deployment has no start command")?,
             );
         }
+        // A note from an earlier run says nothing about this one.
+        let pid_file = l.log.with_extension("pid");
+        let _ = std::fs::remove_file(&pid_file);
+        c.arg("--pid-file").arg(&pid_file);
         c.current_dir(&l.artifact).envs(l.env.iter().cloned());
         c.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -468,6 +500,7 @@ impl Runtime {
         let (procs, exits, dep_id) = (self.procs.clone(), self.exits.clone(), l.dep_id);
         tokio::spawn(async move {
             let _ = child.wait().await;
+            stop_left_behind(&pid_file).await;
             let _ = gone_tx.send(true);
             // Still registered means nobody asked it to stop: it died on its own.
             let mut map = procs.lock().unwrap();
@@ -598,18 +631,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_supervisor_notes_its_app_and_clears_the_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("a.pid");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let slow = if cfg!(windows) {
+            "ping -n 60 127.0.0.1 >NUL"
+        } else {
+            "sleep 60"
+        };
+        let run = tokio::spawn(supervise_until(
+            None,
+            Some(slow.into()),
+            Some(note.clone()),
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        // While the app runs, the note holds a process id.
+        let started = std::time::Instant::now();
+        while !note.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "no note was written"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid: u32 = std::fs::read_to_string(&note).unwrap().parse().unwrap();
+        assert!(pid > 0);
+        stop.send(()).unwrap();
+        run.await.unwrap().unwrap();
+        assert!(!note.exists(), "the note outlived the app");
+
+        // A note with nothing useful in it is removed without harm.
+        std::fs::write(&note, "not a number").unwrap();
+        stop_left_behind(&note).await;
+        assert!(!note.exists());
+        stop_left_behind(&note).await;
+    }
+
+    #[tokio::test]
     async fn the_supervisor_passes_on_the_exit_code_of_an_app_that_ends() {
         let never = std::future::pending::<()>();
-        let code = supervise_until(None, Some("exit 3".into()), never).await;
+        let code = supervise_until(None, Some("exit 3".into()), None, never).await;
         assert_eq!(code, Ok(3));
         let never = std::future::pending::<()>();
         assert_eq!(
-            supervise_until(None, Some("exit 0".into()), never).await,
+            supervise_until(None, Some("exit 0".into()), None, never).await,
             Ok(0)
         );
-        assert!(supervise_until(None, None, std::future::pending::<()>())
-            .await
-            .is_err());
+        assert!(
+            supervise_until(None, None, None, std::future::pending::<()>())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -622,7 +697,7 @@ mod tests {
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let started = std::time::Instant::now();
-        let run = tokio::spawn(supervise_until(None, Some(slow.into()), async move {
+        let run = tokio::spawn(supervise_until(None, Some(slow.into()), None, async move {
             let _ = stopped.await;
         }));
         tokio::time::sleep(Duration::from_millis(500)).await;

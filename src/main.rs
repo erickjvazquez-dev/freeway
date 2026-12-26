@@ -134,6 +134,9 @@ enum Cmd {
         static_dir: Option<PathBuf>,
         #[arg(long)]
         shell: Option<String>,
+        /// Where to note the app's process id while it runs
+        #[arg(long)]
+        pid_file: Option<PathBuf>,
     },
     /// Save the server address and token. With no flags, logs in to a server on this machine.
     Login {
@@ -250,9 +253,15 @@ fn main() {
             }))
         }),
         Cmd::StaticServe { dir } => runtime().and_then(|rt| rt.block_on(staticserve::serve(dir))),
-        Cmd::Supervise { static_dir, shell } => runtime().and_then(|rt| {
+        Cmd::Supervise {
+            static_dir,
+            shell,
+            pid_file,
+        } => runtime().and_then(|rt| {
             let code = rt
-                .block_on(freeway::server::runtime::supervise(static_dir, shell))
+                .block_on(freeway::server::runtime::supervise(
+                    static_dir, shell, pid_file,
+                ))
                 .map_err(anyhow::Error::msg)?;
             // Exit here, before the runtime is dropped: dropping it would wait
             // for the thread that is still blocked reading standard input.

@@ -1072,7 +1072,7 @@ fn an_app_that_dies_is_started_again() {
     let before = active_port(&s, "phoenix", "web");
 
     // Kill the app from outside, as a crash would.
-    kill_app(&id);
+    kill_app("static-serve", &id);
     let started = Instant::now();
     while listening(before) {
         assert!(
@@ -1106,11 +1106,12 @@ fn an_app_that_dies_is_started_again() {
 }
 
 /// Kill the process that runs a deployment's app, without telling the server.
-fn kill_app(dep_id: &str) {
+/// `role` picks the process: `static-serve` is the app, `supervise` its supervisor.
+fn kill_app(role: &str, dep_id: &str) {
     #[cfg(windows)]
     {
         let script = format!(
-            "Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq 'freeway.exe' -and $_.CommandLine -like '*static-serve*{dep_id}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
+            "Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq 'freeway.exe' -and $_.CommandLine -like '* {role} *{dep_id}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
         );
         let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -1121,9 +1122,55 @@ fn kill_app(dep_id: &str) {
     #[cfg(not(windows))]
     {
         let out = Command::new("pkill")
-            .args(["-9", "-f", &format!("static-serve.*{dep_id}")])
+            .args(["-9", "-f", &format!(" {role} .*{dep_id}")])
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", printed(&out));
     }
+}
+
+#[test]
+fn an_app_is_not_left_running_when_its_supervisor_is_killed() {
+    let s = Server::start();
+    s.login();
+    let app = s.app("web", &[("index.html", "watched")]);
+    s.ok(&app, &["init", "orphan"]);
+    s.ok(&app, &["up"]);
+    let id = active_id(&s, "orphan", "web");
+    let before = active_port(&s, "orphan", "web");
+
+    // Kill only the supervisor. It gets no chance to stop its app.
+    kill_app("supervise", &id);
+
+    // The server stops the app that was left behind...
+    let started = Instant::now();
+    while listening(before) {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the app kept running with nobody watching it"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // ...and starts the deployment again.
+    let started = Instant::now();
+    while s.site("web.orphan.localhost", "/").0 != 200 {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the app did not come back: {}",
+            printed(&s.cli(&app, &["logs"]))
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(active_id(&s, "orphan", "web"), id);
+    let notes = std::fs::read_dir(s.data().join("logs"))
+        .unwrap()
+        .filter(|f| {
+            f.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|e| e == "pid")
+        })
+        .count();
+    assert_eq!(notes, 1, "one note, for the app that is running now");
 }
