@@ -247,6 +247,12 @@ enum Cmd {
         #[arg(long)]
         remove: bool,
     },
+    /// Run one command in the linked service's live build, with its
+    /// variables and volume: freeway run -- npm run migrate
+    Run {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Show what the linked service is using right now.
     Stats,
     /// Stop the linked service.
@@ -344,6 +350,7 @@ fn main() {
         Cmd::Status => ctx().and_then(|c| cli::status(&c)),
         Cmd::Set { flags } => ctx().and_then(|c| cli::set(&c, flags.into())),
         Cmd::Webhook { remove } => ctx().and_then(|c| cli::webhook(&c, remove)),
+        Cmd::Run { command } => ctx().and_then(|c| cli::run(&c, command)),
         Cmd::Stats => ctx().and_then(|c| cli::stats(&c)),
         Cmd::Down => ctx().and_then(|c| cli::down(&c)),
         Cmd::Environment { name } => cli::environment(name),

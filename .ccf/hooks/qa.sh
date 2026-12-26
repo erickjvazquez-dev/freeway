@@ -114,6 +114,11 @@ limits="$(docker inspect "$api_container" --format '{{.HostConfig.Memory}} {{.Ho
 stats="$(cd "$WORK/api" && "$FREEWAY" stats 2>&1)"
 echo "$stats" | grep -q "of 96 MiB" && echo "$stats" | grep -q "% of one core" \
   && echo "  ok   usage is reported against the limit" || { echo "  FAIL usage: $stats"; fails=$((fails + 1)); }
+ran="$(cd "$WORK/api" && "$FREEWAY" run -- node -e 'console.log("run sees " + process.env.GREETING)' 2>&1)"
+echo "$ran" | grep -q "run sees hola" && echo "  ok   a one-off command runs in the service's image with its variables" || { echo "  FAIL one-off command: $ran"; fails=$((fails + 1)); }
+(cd "$WORK/api" && "$FREEWAY" run -- exit 7 >/dev/null 2>&1) && { echo "  FAIL a failing one-off command was reported as a success"; fails=$((fails + 1)); } || echo "  ok   a failing one-off command is reported as failed"
+left_run="$(docker ps -aq --filter name=freeway-run- | wc -l | tr -d ' ')"
+[ "$left_run" = "0" ] && echo "  ok   no one-off container is left behind" || { echo "  FAIL $left_run one-off container(s) left"; fails=$((fails + 1)); }
 left_env="$(find "$WORK/data/logs" -name '*.env' | wc -l | tr -d ' ')"
 [ "$left_env" = "0" ] && echo "  ok   no variables file is left on disk" || { echo "  FAIL $left_env variables file(s) left on disk"; fails=$((fails + 1)); }
 

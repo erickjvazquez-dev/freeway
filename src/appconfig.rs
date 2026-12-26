@@ -17,6 +17,13 @@ pub struct Derived {
     pub healthcheck_path: Option<String>,
     /// Seconds the app gets to pass its health check.
     pub healthcheck_timeout: Option<u64>,
+    /// The command that starts the app, in place of the image's own.
+    #[serde(default)]
+    pub start_command: Option<String>,
+    /// A command run in the new build before it takes over, such as a
+    /// database migration. If it fails, the deployment does.
+    #[serde(default)]
+    pub pre_deploy: Option<String>,
     /// Paths that matter to the running app, as gitignore-style patterns. A
     /// new commit that changes none of them is not deployed. Empty: every
     /// commit is.
@@ -91,6 +98,35 @@ pub fn read(dir: &Path) -> (Derived, Vec<String>) {
             } else {
                 notes.push(format!(
                     "the health check path in {file} is not usable and is ignored"
+                ));
+            }
+        }
+        if let Some(start) = deploy["startCommand"].as_str() {
+            if crate::validate::command(start).is_ok() {
+                found.start_command = Some(start.to_string());
+                notes.push(format!("start command `{start}` ({file})"));
+            } else {
+                notes.push(format!(
+                    "the start command in {file} is not usable and is ignored"
+                ));
+            }
+        }
+        // One command, or a list of them run in order.
+        let before = match &deploy["preDeployCommand"] {
+            serde_json::Value::String(one) => Some(one.clone()),
+            serde_json::Value::Array(many) => {
+                let parts: Vec<&str> = many.iter().filter_map(|p| p.as_str()).collect();
+                (!parts.is_empty() && parts.len() == many.len()).then(|| parts.join(" && "))
+            }
+            _ => None,
+        };
+        if let Some(before) = before {
+            if crate::validate::command(&before).is_ok() {
+                notes.push(format!("pre-deploy command `{before}` ({file})"));
+                found.pre_deploy = Some(before);
+            } else {
+                notes.push(format!(
+                    "the pre-deploy command in {file} is not usable and is ignored"
                 ));
             }
         }
@@ -237,6 +273,8 @@ mod tests {
                 port: Some(8080),
                 healthcheck_path: Some("/v1/health".into()),
                 healthcheck_timeout: Some(300),
+                start_command: None,
+                pre_deploy: None,
                 watch_patterns: Vec::new(),
             }
         );
@@ -254,6 +292,45 @@ mod tests {
             read(dir.path()).0.healthcheck_path.as_deref(),
             Some("/v1/health")
         );
+    }
+
+    #[test]
+    fn start_and_pre_deploy_commands_are_read() {
+        let dir = app(&[(
+            "railway.toml",
+            "[deploy]\nstartCommand = \"node server.js\"\npreDeployCommand = [\"npm run migrate\", \"npm run seed\"]\n",
+        )]);
+        let (found, notes) = read(dir.path());
+        assert_eq!(found.start_command.as_deref(), Some("node server.js"));
+        assert_eq!(
+            found.pre_deploy.as_deref(),
+            Some("npm run migrate && npm run seed")
+        );
+        assert_eq!(notes.len(), 2, "{notes:?}");
+
+        let dir = app(&[(
+            "railway.json",
+            r#"{"deploy":{"preDeployCommand":"./migrate.sh"}}"#,
+        )]);
+        assert_eq!(
+            read(dir.path()).0.pre_deploy.as_deref(),
+            Some("./migrate.sh")
+        );
+
+        // More than one line, a list with something that is not text, nothing at all.
+        for bad in [
+            "[deploy]\nstartCommand = \"a\\nb\"\npreDeployCommand = \"a\\nb\"\n",
+            "[deploy]\npreDeployCommand = [\"ok\", 7]\n",
+            "[deploy]\npreDeployCommand = []\nstartCommand = \"\"\n",
+        ] {
+            let dir = app(&[("railway.toml", bad)]);
+            let (found, _) = read(dir.path());
+            assert_eq!(
+                (found.start_command, found.pre_deploy),
+                (None, None),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

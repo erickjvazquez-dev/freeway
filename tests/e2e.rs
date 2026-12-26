@@ -1301,3 +1301,72 @@ fn a_railway_project_deploys_with_its_own_health_check() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[test]
+fn a_pre_deploy_command_runs_before_the_new_version_and_can_stop_it() {
+    let s = Server::start();
+    s.login();
+    // The command runs in the new build: what it writes is served by it.
+    let app = s.app(
+        "web",
+        &[
+            ("index.html", "one"),
+            (
+                "railway.toml",
+                "[deploy]\npreDeployCommand = \"echo migrated> migrated.txt\"\n",
+            ),
+        ],
+    );
+    s.ok(&app, &["init", "pre"]);
+    let out = s.ok(&app, &["up"]);
+    assert!(
+        out.contains("From the app's files: pre-deploy command `echo migrated> migrated.txt`"),
+        "{out}"
+    );
+    let ran = out.find("Running the pre-deploy command").expect(&out);
+    assert!(ran < out.find("==> Starting").expect(&out), "{out}");
+    assert_eq!(
+        s.site("web.pre.localhost", "/migrated.txt").1.trim(),
+        "migrated"
+    );
+
+    // A command that fails stops the deployment; the old version keeps serving.
+    std::fs::write(app.join("index.html"), "two").unwrap();
+    std::fs::write(
+        app.join("railway.toml"),
+        "[deploy]\npreDeployCommand = [\"echo first\", \"exit 3\"]\n",
+    )
+    .unwrap();
+    let out = s.cli(&app, &["up"]);
+    let text = printed(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("the pre-deploy command failed"), "{text}");
+    assert!(text.contains("first"), "its output is in the log: {text}");
+    assert!(!text.contains("==> Starting"), "{text}");
+    assert_eq!(s.site("web.pre.localhost", "/").1, "one");
+
+    // One-off commands run in the live build and bring their output back.
+    let out = s.ok(&app, &["run", "--", "echo", "hello-from-run"]);
+    assert!(out.contains("hello-from-run"), "{out}");
+    let out = s.cli(&app, &["run", "exit", "4"]);
+    assert!(!out.status.success());
+    assert!(
+        printed(&out).contains("the command failed"),
+        "{}",
+        printed(&out)
+    );
+    // Nothing is left of a run.
+    let left: Vec<_> = std::fs::read_dir(s.data().join("logs"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("run-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // A service that is not running has nothing to run a command in.
+    s.ok(&app, &["down"]);
+    let out = s.cli(&app, &["run", "echo", "x"]);
+    assert!(!out.status.success());
+    assert!(printed(&out).contains("not running"), "{}", printed(&out));
+}

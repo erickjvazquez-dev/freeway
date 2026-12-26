@@ -506,6 +506,27 @@ async fn get_service(
     Ok(Json(status_of(&st, svc, &proj, &env)?))
 }
 
+#[derive(Deserialize)]
+struct RunInput {
+    command: String,
+}
+
+/// Run one command in the service's live build and return what it printed.
+async fn run_in_service(
+    State(st): St,
+    Path(id): Path<String>,
+    Query(q): Query<EnvQuery>,
+    Json(input): Json<RunInput>,
+) -> Res<Value> {
+    validate::command(&input.command).map_err(bad)?;
+    let svc = service(&st, &id)?;
+    let env = environment(&st, &svc.project_id, &q)?;
+    let (ok, output) = deploy::run_command(&st, &svc, &env, &input.command)
+        .await
+        .map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+    Ok(Json(json!({ "ok": ok, "output": output })))
+}
+
 /// What the service's live deployment is using right now.
 async fn get_usage(
     State(st): St,
@@ -990,6 +1011,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/services/{id}/upload", post(upload_service))
         .route("/services/{id}/stop", post(stop_service))
         .route("/services/{id}/usage", get(get_usage))
+        .route("/services/{id}/run", post(run_in_service))
         .route(
             "/services/{id}/webhook",
             post(create_webhook).delete(delete_webhook),

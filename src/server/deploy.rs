@@ -295,16 +295,21 @@ fn free_port() -> Result<u16, String> {
 }
 
 /// Start a deployment from its artifact. Returns the local port it listens on.
-async fn launch(
+/// Everything needed to start a service's build: its variables, volume,
+/// network and limits.
+fn plan_launch(
     st: &AppState,
     dep: &Deployment,
     svc: &Service,
     proj: &Project,
     env: &Environment,
     artifact: &str,
-) -> Result<u16, String> {
+) -> Result<Launch, String> {
     let host_port = free_port()?;
-    let internal_port = svc.port.or(st.derived(artifact).port).unwrap_or(8080);
+    let derived = st.derived(artifact);
+    let internal_port = svc.port.or(derived.port).unwrap_or(8080);
+    // The service's own start command wins over the app's file.
+    let start_command = svc.start_command.clone().or(derived.start_command);
     let docker = st.runtime.is_docker();
     let mut envs = resolve_env(
         st,
@@ -319,12 +324,7 @@ async fn launch(
             .volume_path
             .clone()
             .map(|mount| (super::runtime::volume_name(&svc.id, &env.name), mount));
-        (
-            artifact.to_string(),
-            svc.start_command.clone(),
-            false,
-            volume,
-        )
+        (artifact.to_string(), start_command, false, volume)
     } else {
         let dir = st.build_dir(artifact);
         if !dir.is_dir() {
@@ -332,7 +332,7 @@ async fn launch(
                 "the build this deployment ran from is no longer stored; deploy again".into(),
             );
         }
-        let plan = detect::detect(&dir, svc.start_command.as_deref(), None)?;
+        let plan = detect::detect(&dir, start_command.as_deref(), None)?;
         if svc.volume_path.is_some() {
             let vol = st
                 .cfg
@@ -354,24 +354,74 @@ async fn launch(
         )
     };
 
-    st.runtime
-        .launch(Launch {
-            dep_id: dep.id.clone(),
-            artifact,
-            start,
-            static_site,
-            env: envs,
-            host_port,
-            internal_port,
-            network: super::runtime::network_name(&proj.id, &env.name),
-            alias: svc.name.clone(),
-            volume,
-            memory_mb: svc.memory_mb,
-            cpu_milli: svc.cpu_milli,
-            log: st.log_path(&dep.id),
-        })
-        .await?;
+    Ok(Launch {
+        dep_id: dep.id.clone(),
+        artifact,
+        start,
+        static_site,
+        env: envs,
+        host_port,
+        internal_port,
+        network: super::runtime::network_name(&proj.id, &env.name),
+        alias: svc.name.clone(),
+        volume,
+        memory_mb: svc.memory_mb,
+        cpu_milli: svc.cpu_milli,
+        log: st.log_path(&dep.id),
+    })
+}
+
+async fn launch(
+    st: &AppState,
+    dep: &Deployment,
+    svc: &Service,
+    proj: &Project,
+    env: &Environment,
+    artifact: &str,
+) -> Result<u16, String> {
+    let plan = plan_launch(st, dep, svc, proj, env, artifact)?;
+    let host_port = plan.host_port;
+    st.runtime.launch(plan).await?;
     Ok(host_port)
+}
+
+/// How long a command run on its own may take.
+pub const RUN_LIMIT: Duration = Duration::from_secs(900);
+
+/// Run one command in the service's live build, with its variables and
+/// volume. Returns what it printed, and whether it succeeded.
+pub async fn run_command(
+    st: &AppState,
+    svc: &Service,
+    env: &Environment,
+    command: &str,
+) -> Result<(bool, String), String> {
+    let proj = st
+        .db
+        .project(&svc.project_id)
+        .map_err(es)?
+        .ok_or("the project is gone")?;
+    let recent = st.db.deployments(&svc.id, &env.id, 20).map_err(es)?;
+    let live = recent
+        .iter()
+        .find(|d| d.status == "active")
+        .ok_or("the service is not running; deploy it first")?;
+    let artifact = live
+        .artifact
+        .clone()
+        .ok_or("the live deployment has no build")?;
+    let mut plan = plan_launch(st, live, svc, &proj, env, &artifact)?;
+    let id = crate::server::db::new_id();
+    plan.dep_id = id.clone();
+    plan.log = st.cfg.data_dir.join("logs").join(format!("run-{id}.log"));
+    let log = plan.log.clone();
+    let ran = st.runtime.run_once(plan, command, RUN_LIMIT).await;
+    let output = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_file(&log);
+    Ok(match ran {
+        Ok(()) => (true, output),
+        Err(why) => (false, format!("{output}{why}\n")),
+    })
 }
 
 async fn tcp_open(port: u16) -> bool {
@@ -696,8 +746,24 @@ async fn pipeline(
     st.db.set_artifact(&dep.id, &artifact).map_err(es)?;
 
     st.db.set_status(&dep.id, "deploying", None).map_err(es)?;
-    logline(&log, "==> Starting");
     still_wanted(st, &dep.id)?;
+    // The app may name a command to run in the new build before it takes
+    // over (a database migration). The old version keeps serving meanwhile,
+    // and if the command fails this deployment does.
+    if let Some(before) = st.derived(&artifact).pre_deploy {
+        logline(
+            &log,
+            &format!("==> Running the pre-deploy command: {before}"),
+        );
+        let mut once = plan_launch(st, dep, &svc, &proj, &env, &artifact)?;
+        once.dep_id = format!("pre-{}", dep.id);
+        st.runtime
+            .run_once(once, &before, RUN_LIMIT)
+            .await
+            .map_err(|e| format!("the pre-deploy command failed: {e}"))?;
+        still_wanted(st, &dep.id)?;
+    }
+    logline(&log, "==> Starting");
     let port = launch(st, dep, &svc, &proj, &env, &artifact).await?;
     st.db.set_port(&dep.id, port).map_err(es)?;
     // The service's own settings win over what the app's files say.

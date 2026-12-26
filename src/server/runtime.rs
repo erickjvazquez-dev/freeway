@@ -145,6 +145,42 @@ pub struct Launch {
     pub log: PathBuf,
 }
 
+/// Add a launch's volume, limits and variables to an engine command. Returns
+/// the private file the variables were written to, to remove afterwards.
+fn with_settings(c: &mut Command, l: &Launch) -> Result<PathBuf, String> {
+    if let Some((volume, mount)) = &l.volume {
+        c.args(["-v", &format!("{volume}:{mount}")]);
+    }
+    if let Some(mb) = l.memory_mb {
+        // Swap is capped at the same figure, so the limit is a real one.
+        c.args([
+            "--memory",
+            &format!("{mb}m"),
+            "--memory-swap",
+            &format!("{mb}m"),
+        ]);
+    }
+    if let Some(milli) = l.cpu_milli {
+        c.args(["--cpus", &format!("{:.3}", f64::from(milli) / 1000.0)]);
+    }
+    // Values are kept off the command line, which other users of the
+    // machine can read while the command runs.
+    let env = ContainerEnv::plan(&l.env);
+    let env_file = l.log.with_extension("env");
+    if !env.file.is_empty() {
+        crate::fsutil::write_private(&env_file, &env.file)
+            .map_err(|e| format!("could not write the variables: {e}"))?;
+        c.arg("--env-file").arg(&env_file);
+    }
+    for (k, v) in &env.inherited {
+        c.arg("-e").arg(k).env(k, v);
+    }
+    for (k, v) in &env.visible {
+        c.arg("-e").arg(format!("{k}={v}"));
+    }
+    Ok(env_file)
+}
+
 /// The size the container engine prints, such as `788MiB` or `1.5GiB`, in bytes.
 fn size_in_bytes(text: &str) -> Option<u64> {
     let text = text.trim();
@@ -505,6 +541,43 @@ impl Runtime {
         }
     }
 
+    /// Run one command to its end in the service's build, with the service's
+    /// variables, volume, network and limits, and its output in `l.log`.
+    /// Nothing is published and nothing is restarted.
+    pub async fn run_once(&self, l: Launch, command: &str, limit: Duration) -> Result<(), String> {
+        if !self.docker {
+            let mut c = shell(command);
+            c.current_dir(&l.artifact).envs(l.env.iter().cloned());
+            return self.run_logged(c, &l.log, "the command", limit).await;
+        }
+        let _ = Command::new(&self.cli)
+            .args(["network", "create", &l.network])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        let name = format!("freeway-run-{}", l.dep_id);
+        let mut c = Command::new(&self.cli);
+        c.args(["run", "--rm", "--name", &name, "--label", "freeway=1"]);
+        c.args(["--network", &l.network]);
+        let env_file = with_settings(&mut c, &l)?;
+        c.arg(&l.artifact).args(["sh", "-c", command]);
+        let ran = self.run_logged(c, &l.log, "the command", limit).await;
+        let _ = std::fs::remove_file(&env_file);
+        if ran.is_err() {
+            // Out of time: the client was stopped, the container may not have been.
+            let _ = Command::new(&self.cli)
+                .args(["rm", "-f", &name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        ran
+    }
+
     async fn launch_container(&self, l: Launch) -> Result<(), String> {
         let name = container_name(&l.dep_id);
         // Fails harmlessly when the network already exists.
@@ -533,36 +606,7 @@ impl Runtime {
             "-p",
             &format!("127.0.0.1:{}:{}", l.host_port, l.internal_port),
         ]);
-        if let Some((volume, mount)) = &l.volume {
-            c.args(["-v", &format!("{volume}:{mount}")]);
-        }
-        if let Some(mb) = l.memory_mb {
-            // Swap is capped at the same figure, so the limit is a real one.
-            c.args([
-                "--memory",
-                &format!("{mb}m"),
-                "--memory-swap",
-                &format!("{mb}m"),
-            ]);
-        }
-        if let Some(milli) = l.cpu_milli {
-            c.args(["--cpus", &format!("{:.3}", f64::from(milli) / 1000.0)]);
-        }
-        // Values are kept off the command line, which other users of the
-        // machine can read while the command runs.
-        let env = ContainerEnv::plan(&l.env);
-        let env_file = l.log.with_extension("env");
-        if !env.file.is_empty() {
-            crate::fsutil::write_private(&env_file, &env.file)
-                .map_err(|e| format!("could not write the variables: {e}"))?;
-            c.arg("--env-file").arg(&env_file);
-        }
-        for (k, v) in &env.inherited {
-            c.arg("-e").arg(k).env(k, v);
-        }
-        for (k, v) in &env.visible {
-            c.arg("-e").arg(format!("{k}={v}"));
-        }
+        let env_file = with_settings(&mut c, &l)?;
         c.arg(&l.artifact);
         if let Some(start) = &l.start {
             c.args(["sh", "-c", start]);

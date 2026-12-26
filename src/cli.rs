@@ -720,6 +720,59 @@ pub fn webhook(ctx: &Ctx, remove: bool) -> Result<()> {
     Ok(())
 }
 
+/// Arguments as one shell line that means the same. A single argument is
+/// taken as a line already (`freeway run "a && b"`); of several, each that
+/// holds anything a shell would act on is quoted, so it arrives as typed.
+pub fn shell_line(args: &[String]) -> String {
+    if let [line] = args {
+        return line.clone();
+    }
+    let plain = |arg: &str| {
+        !arg.is_empty()
+            && arg.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b',' | b'@' | b'+' | b'%'
+                    )
+            })
+    };
+    args.iter()
+        .map(|arg| {
+            if plain(arg) {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Run one command in the linked service's live build, with its variables
+/// and volume, and print what it prints.
+pub fn run(ctx: &Ctx, command: Vec<String>) -> Result<()> {
+    let line = shell_line(&command);
+    // A command may run for a long time; the usual limit on a request is too short.
+    let slow = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(960))
+        .build()?;
+    let done: Value = ctx.client.send(
+        slow.post(format!(
+            "{}/services/{}/run{}",
+            ctx.client.base,
+            ctx.service()?,
+            ctx.q()
+        ))
+        .json(&json!({ "command": line })),
+    )?;
+    print!("{}", done["output"].as_str().unwrap_or_default());
+    if done["ok"].as_bool() != Some(true) {
+        bail!("the command failed");
+    }
+    Ok(())
+}
+
 fn mib(bytes: u64) -> String {
     let mib = bytes as f64 / (1024.0 * 1024.0);
     if mib >= 1024.0 {
@@ -832,6 +885,26 @@ pub fn delete(ctx: &Ctx, whole_project: bool, yes: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_reach_the_shell_as_typed() {
+        let line =
+            |args: &[&str]| shell_line(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        assert_eq!(line(&["npm", "run", "migrate"]), "npm run migrate");
+        assert_eq!(
+            line(&["npm run migrate && npm run seed"]),
+            "npm run migrate && npm run seed"
+        );
+        assert_eq!(
+            line(&["node", "-e", "console.log(\"a b\")"]),
+            "node -e 'console.log(\"a b\")'"
+        );
+        assert_eq!(line(&["echo", "it's", ""]), "echo 'it'\\''s' ''");
+        assert_eq!(
+            line(&["echo", "$HOME", "a;b", "KEY=v"]),
+            "echo '$HOME' 'a;b' KEY=v"
+        );
+    }
 
     #[test]
     fn slugs_are_valid_names() {
