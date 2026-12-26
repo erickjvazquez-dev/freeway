@@ -74,7 +74,87 @@ fn extract_limited(
     Ok(())
 }
 
-async fn clone_repo(st: &AppState, svc: &Service, dst: &Path, log: &Path) -> Result<(), String> {
+/// Run git and return what it printed, or `None` if it failed or took too long.
+async fn git_says(args: &[&str]) -> Option<String> {
+    let mut c = tokio::process::Command::new("git");
+    c.args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(30), c.output())
+        .await
+        .ok()?
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// A commit id as git prints it, and nothing else.
+fn commit_id(text: &str) -> Option<String> {
+    let id = text.split_whitespace().next()?;
+    (matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| id.to_string())
+}
+
+/// The commit at the tip of a service's branch in its repository.
+pub async fn remote_head(repo: &str, branch: Option<&str>) -> Option<String> {
+    let name = match branch {
+        Some(branch) => format!("refs/heads/{branch}"),
+        None => "HEAD".to_string(),
+    };
+    commit_id(&git_says(&["ls-remote", "--", repo, &name]).await?)
+}
+
+/// Deploy every service whose repository has a commit newer than the one it
+/// was last deployed from. Returns how many deployments were started.
+///
+/// A service that has never been deployed from its repository is left alone:
+/// the first deploy is the owner's to start. The commit is recorded when it is
+/// cloned, so a commit whose build fails is not built again and again.
+pub async fn poll_repos(st: &Arc<AppState>) -> usize {
+    let mut started = 0;
+    for proj in st.db.projects().unwrap_or_default() {
+        let envs = st.db.environments(&proj.id).unwrap_or_default();
+        let Some(env) = envs
+            .iter()
+            .find(|e| e.name == "production")
+            .or(envs.first())
+        else {
+            continue;
+        };
+        for svc in st.db.services(&proj.id).unwrap_or_default() {
+            let Some(repo) = svc.repo.as_deref() else {
+                continue;
+            };
+            let Ok(Some(deployed)) = st.db.repo_head(&svc.id, &env.id) else {
+                continue;
+            };
+            // One at a time: a deployment on its way will pick up the newest commit.
+            if !matches!(st.db.in_flight(&svc.id, &env.id), Ok((0, _))) {
+                continue;
+            }
+            let Some(head) = remote_head(repo, svc.branch.as_deref()).await else {
+                continue;
+            };
+            if head != deployed
+                && super::api::start_deployment(st, &svc, env, "repo", None, None).is_ok()
+            {
+                started += 1;
+            }
+        }
+    }
+    started
+}
+
+/// Clone the service's repository into `dst`. Returns the commit it is at.
+async fn clone_repo(
+    st: &AppState,
+    svc: &Service,
+    dst: &Path,
+    log: &Path,
+) -> Result<Option<String>, String> {
     let url = svc
         .repo
         .as_deref()
@@ -89,8 +169,12 @@ async fn clone_repo(st: &AppState, svc: &Service, dst: &Path, log: &Path) -> Res
     st.runtime
         .run_logged(c, log, "git clone", Duration::from_secs(600))
         .await?;
+    let at = match dst.to_str() {
+        Some(dir) => git_says(&["-C", dir, "rev-parse", "HEAD"]).await,
+        None => None,
+    };
     let _ = std::fs::remove_dir_all(dst.join(".git"));
-    Ok(())
+    Ok(at.as_deref().and_then(commit_id))
 }
 
 /// The environment a deployment runs with: variables freeway provides, then the
@@ -400,7 +484,12 @@ async fn pipeline(
                     &log,
                     &format!("==> Cloning {}", svc.repo.as_deref().unwrap_or("")),
                 );
-                clone_repo(st, &svc, &src, &log).await?;
+                if let Some(commit) = clone_repo(st, &svc, &src, &log).await? {
+                    logline(&log, &format!("==> Commit {}", &commit[..12]));
+                    // Noted now, not when the deploy succeeds: a commit that
+                    // fails to build is not tried again by the repository check.
+                    st.db.set_repo_head(&svc.id, &env.id, &commit).map_err(es)?;
+                }
                 crate::fsutil::remove_symlinks(&src).map_err(es)?;
             }
             let plan = detect::detect(
@@ -841,6 +930,131 @@ mod tests {
             "{}",
             log_of(&st, &id)
         );
+    }
+
+    /// Wait until no deployment of the service is on its way, and return them all.
+    async fn settled(st: &Arc<AppState>, svc: &str, env: &str) -> Vec<Deployment> {
+        let started = std::time::Instant::now();
+        loop {
+            let all = st.db.deployments(svc, env, 50).unwrap();
+            let moving = all
+                .iter()
+                .any(|d| matches!(d.status.as_str(), "queued" | "building" | "deploying"));
+            if !moving {
+                return all;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "{all:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[test]
+    fn only_a_commit_id_is_taken_from_git() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(commit_id(&format!("{id}\tHEAD\n")).as_deref(), Some(id));
+        assert_eq!(
+            commit_id(&"a".repeat(64)).as_deref(),
+            Some("a".repeat(64).as_str())
+        );
+        for not in [
+            "",
+            "  ",
+            "HEAD",
+            "0123",
+            &format!("{id}0"),
+            &id.replace('0', "g"),
+        ] {
+            assert_eq!(commit_id(not), None, "{not}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_commit_is_deployed_and_an_old_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        // Nothing freeway knows how to run: the deploy fails after the clone,
+        // which is all this test needs.
+        std::fs::write(repo.join("notes.txt"), "one").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "one"]);
+        let head = |repo: &Path| {
+            let out = std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let first = head(&repo);
+        assert_eq!(
+            remote_head(repo.to_str().unwrap(), None).await,
+            Some(first.clone())
+        );
+        assert_eq!(
+            remote_head(repo.to_str().unwrap(), Some("no-such-branch")).await,
+            None
+        );
+        assert_eq!(
+            remote_head(dir.path().join("nowhere").to_str().unwrap(), None).await,
+            None
+        );
+
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let st = crate::server::testing::state(&data);
+        let project = st.db.create_project("auto").unwrap();
+        let env = match st.db.environments(&project.id).unwrap().into_iter().next() {
+            Some(env) => env,
+            None => st.db.create_environment(&project.id, "production").unwrap(),
+        };
+        let mut svc = repo_service(repo.to_str().unwrap(), None);
+        svc.project_id = project.id.clone();
+        st.db.insert_service(&svc).unwrap();
+
+        // Never deployed: the check does not start the first deploy by itself.
+        assert_eq!(poll_repos(&st).await, 0);
+
+        // The owner deploys. The commit is noted even though the build fails.
+        crate::server::api::start_deployment(&st, &svc, &env, "repo", None, None)
+            .map_err(|e| format!("{e:?}"))
+            .unwrap();
+        let all = settled(&st, &svc.id, &env.id).await;
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            st.db.repo_head(&svc.id, &env.id).unwrap(),
+            Some(first.clone())
+        );
+        let log = std::fs::read_to_string(st.log_path(&all[0].id)).unwrap();
+        assert!(
+            log.contains(&format!("==> Commit {}", &first[..12])),
+            "{log}"
+        );
+
+        // Nothing new: nothing happens, however often it is checked.
+        assert_eq!(poll_repos(&st).await, 0);
+        assert_eq!(poll_repos(&st).await, 0);
+
+        // A new commit is deployed, once.
+        std::fs::write(repo.join("notes.txt"), "two").unwrap();
+        git(&repo, &["commit", "-q", "-am", "two"]);
+        let second = head(&repo);
+        assert_ne!(first, second);
+        assert_eq!(poll_repos(&st).await, 1);
+        let all = settled(&st, &svc.id, &env.id).await;
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|d| d.source == "repo"));
+        assert_eq!(st.db.repo_head(&svc.id, &env.id).unwrap(), Some(second));
+        assert_eq!(poll_repos(&st).await, 0);
+
+        // A service without a repository is never touched.
+        let mut plain = repo_service("unused", None);
+        plain.project_id = project.id.clone();
+        plain.name = "plain".into();
+        plain.repo = None;
+        st.db.insert_service(&plain).unwrap();
+        assert_eq!(poll_repos(&st).await, 0);
     }
 
     #[tokio::test]

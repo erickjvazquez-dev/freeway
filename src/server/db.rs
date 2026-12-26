@@ -53,6 +53,11 @@ CREATE TABLE IF NOT EXISTS deployments(
   status TEXT NOT NULL, source TEXT NOT NULL, artifact TEXT, host_port INTEGER, error TEXT,
   created_at INTEGER NOT NULL, finished_at INTEGER);
 CREATE INDEX IF NOT EXISTS deployments_by_service ON deployments(service_id, environment_id, created_at);
+CREATE TABLE IF NOT EXISTS repo_heads(
+  service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+  environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  sha TEXT NOT NULL,
+  PRIMARY KEY(service_id, environment_id));
 CREATE TABLE IF NOT EXISTS domains(
   id TEXT PRIMARY KEY,
   service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
@@ -578,6 +583,28 @@ impl Db {
             [service_id],
             |r| r.get(0),
         )
+    }
+
+    // The commit a service was last deployed from, per environment.
+
+    pub fn repo_head(&self, service_id: &str, env_id: &str) -> R<Option<String>> {
+        Ok(self
+            .list(
+                "SELECT sha FROM repo_heads WHERE service_id=? AND environment_id=?",
+                [service_id, env_id],
+                |r| r.get(0),
+            )?
+            .into_iter()
+            .next())
+    }
+
+    pub fn set_repo_head(&self, service_id: &str, env_id: &str, sha: &str) -> R<()> {
+        self.c().execute(
+            "INSERT INTO repo_heads VALUES(?,?,?)
+             ON CONFLICT(service_id, environment_id) DO UPDATE SET sha=excluded.sha",
+            params![service_id, env_id, sha],
+        )?;
+        Ok(())
     }
 
     // Domains.

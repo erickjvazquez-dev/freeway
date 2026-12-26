@@ -51,6 +51,10 @@ struct ServerArgs {
     /// Open connections allowed on each of the two ports.
     #[arg(long, env = "FREEWAY_MAX_CONNECTIONS", default_value_t = 4096)]
     max_connections: usize,
+    /// Seconds between checks of each service's repository for new commits,
+    /// which are deployed when found. 0 turns the checks off.
+    #[arg(long, env = "FREEWAY_REPO_POLL", default_value_t = 60)]
+    repo_poll: u64,
     /// Address of a proxy in front of freeway whose X-Forwarded-For and
     /// X-Forwarded-Proto are passed on to apps. Repeat it, or separate with commas.
     #[arg(long, env = "FREEWAY_TRUSTED_PROXIES", value_delimiter = ',')]
@@ -248,6 +252,7 @@ fn main() {
                 max_log_bytes: a.max_log_mb.max(1) * 1024 * 1024,
                 header_timeout_secs: a.header_timeout,
                 max_connections: a.max_connections,
+                repo_poll_secs: a.repo_poll,
                 trusted_proxies: a.trusted_proxy,
                 stop_on_stdin_close: a.stop_on_stdin_close,
             }))

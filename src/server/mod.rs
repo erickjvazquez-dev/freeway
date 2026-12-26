@@ -37,6 +37,8 @@ pub struct Config {
     pub header_timeout_secs: u64,
     /// Open connections allowed per listener.
     pub max_connections: usize,
+    /// Seconds between checks of repositories for new commits; 0 for never.
+    pub repo_poll_secs: u64,
     /// Proxies in front of freeway whose `X-Forwarded-*` headers are believed.
     pub trusted_proxies: Vec<std::net::IpAddr>,
     /// Shut down when standard input closes. For supervisors and tests that
@@ -300,6 +302,18 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
     deploy::reconcile(&st).await;
 
+    // A new commit on a service's branch is deployed without anyone asking.
+    if st.cfg.repo_poll_secs > 0 {
+        let poller = st.clone();
+        tokio::spawn(async move {
+            let every = std::time::Duration::from_secs(poller.cfg.repo_poll_secs);
+            loop {
+                tokio::time::sleep(every).await;
+                deploy::poll_repos(&poller).await;
+            }
+        });
+    }
+
     // An app that dies on its own is started again; one that keeps dying
     // is taken out of rotation.
     let watcher = st.clone();
@@ -365,6 +379,7 @@ pub mod testing {
             max_log_bytes: 1024 * 1024,
             header_timeout_secs: 5,
             max_connections: 64,
+            repo_poll_secs: 0,
             trusted_proxies: Vec::new(),
             stop_on_stdin_close: false,
         }

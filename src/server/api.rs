@@ -251,7 +251,7 @@ async fn store_upload(body: Body, part: &std::path::Path, limit: u64) -> Result<
     file.flush().await.map_err(failed)
 }
 
-fn start_deployment(
+pub(super) fn start_deployment(
     st: &Arc<AppState>,
     svc: &Service,
     env: &Environment,
