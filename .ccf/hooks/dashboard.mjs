@@ -2,9 +2,15 @@
 // data, raises no script errors, and shows hostile text as text.
 // Usage: node dashboard.mjs <browser.exe> <api-url> <token> <scratch-dir>
 import { spawn } from "node:child_process";
+import { openSync, readFileSync } from "node:fs";
 const [exe, base, token, scratch] = process.argv.slice(2);
 const port = 9300 + Math.floor(Math.random() * 500);
-const browser = spawn(exe, ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${scratch}/browser-profile`, "--window-size=1100,1400", "about:blank"], { stdio: "ignore" });
+const flags = ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${scratch}/browser-profile`, "--window-size=1100,1400"];
+// CI runners do not allow the browser's own sandbox; the page loaded is ours.
+if (process.env.CI) flags.push("--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage");
+const browserLog = `${scratch}/browser.log`;
+const logFd = openSync(browserLog, "a");
+const browser = spawn(exe, [...flags, "about:blank"], { stdio: ["ignore", logFd, logFd] });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const failures = [];
 const expect = (ok, what) => { console.log(`  ${ok ? "ok  " : "FAIL"} ${what}`); if (!ok) failures.push(what); };
@@ -14,7 +20,11 @@ try {
     await sleep(200);
     try { target = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t) => t.type === "page"); } catch {}
   }
-  if (!target) throw new Error("the browser did not start");
+  if (!target) {
+    let said = "";
+    try { said = readFileSync(browserLog, "utf8").trim().split("\n").slice(-8).join(" | "); } catch {}
+    throw new Error(`the browser did not start (${exe}): ${said || "it printed nothing"}`);
+  }
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
   let id = 0;
