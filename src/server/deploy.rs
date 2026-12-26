@@ -107,6 +107,40 @@ pub async fn remote_head(repo: &str, branch: Option<&str>) -> Option<String> {
     commit_id(&git_says(&["ls-remote", "--", repo, &name]).await?)
 }
 
+/// The paths that differ between two commits of a repository, or `None` if
+/// that could not be found out. Only the lists of files are fetched, not
+/// their contents.
+async fn changed_paths(st: &AppState, repo: &str, old: &str, new: &str) -> Option<Vec<String>> {
+    let dir = st
+        .cfg
+        .data_dir
+        .join("builds")
+        .join(format!("{}.diff", crate::server::db::new_id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let at = dir.to_str()?.to_string();
+    let listed = async {
+        git_says(&["-C", &at, "init", "-q"]).await?;
+        git_says(&[
+            "-C",
+            &at,
+            "fetch",
+            "-q",
+            "--depth",
+            "1",
+            "--filter=blob:none",
+            "--",
+            repo,
+            old,
+            new,
+        ])
+        .await?;
+        git_says(&["-C", &at, "diff", "--name-only", "--no-renames", old, new]).await
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(listed?.lines().map(str::to_string).collect())
+}
+
 /// Deploy every service whose repository has a commit newer than the one it
 /// was last deployed from. Returns how many deployments were started.
 ///
@@ -138,9 +172,29 @@ pub async fn poll_repos(st: &Arc<AppState>) -> usize {
             let Some(head) = remote_head(repo, svc.branch.as_deref()).await else {
                 continue;
             };
-            if head != deployed
-                && super::api::start_deployment(st, &svc, env, "repo", None, None).is_ok()
-            {
+            if head == deployed {
+                continue;
+            }
+            // The app may say which paths matter to what runs. A commit that
+            // changes none of them is noted and not deployed. If the change
+            // cannot be worked out, it is deployed: a wasted build is better
+            // than a fix that never ships.
+            let watch = st.db.repo_watch(&svc.id, &env.id).unwrap_or_default();
+            if !watch.is_empty() {
+                if let Some(changed) = changed_paths(st, repo, &deployed, &head).await {
+                    if !crate::appconfig::touches_watched(&watch, &changed) {
+                        println!(
+                            "{}/{}: commit {} changes no watched path, not deployed",
+                            proj.name,
+                            svc.name,
+                            &head[..12]
+                        );
+                        let _ = st.db.set_repo_head(&svc.id, &env.id, &head);
+                        continue;
+                    }
+                }
+            }
+            if super::api::start_deployment(st, &svc, env, "repo", None, None).is_ok() {
                 started += 1;
             }
         }
@@ -489,6 +543,10 @@ async fn pipeline(
                     // Noted now, not when the deploy succeeds: a commit that
                     // fails to build is not tried again by the repository check.
                     st.db.set_repo_head(&svc.id, &env.id, &commit).map_err(es)?;
+                    // Which paths matter, for the repository check, until the
+                    // next commit is cloned. Kept even if this build fails.
+                    let watch = crate::appconfig::read(&src).0.watch_patterns;
+                    st.db.set_repo_watch(&svc.id, &env.id, &watch).map_err(es)?;
                 }
                 crate::fsutil::remove_symlinks(&src).map_err(es)?;
             }
@@ -1047,6 +1105,61 @@ mod tests {
         assert!(all.iter().all(|d| d.source == "repo"));
         assert_eq!(st.db.repo_head(&svc.id, &env.id).unwrap(), Some(second));
         assert_eq!(poll_repos(&st).await, 0);
+
+        // The app now says which paths matter. The commit that says so is
+        // itself deployed (the rule comes from the build before it).
+        std::fs::write(
+            repo.join("railway.toml"),
+            "[build]\nwatchPatterns = [\"src/**\", \"railway.toml\"]\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "watch"]);
+        assert_eq!(poll_repos(&st).await, 1);
+        assert_eq!(settled(&st, &svc.id, &env.id).await.len(), 3);
+        assert_eq!(
+            st.db.repo_watch(&svc.id, &env.id).unwrap(),
+            ["src/**", "railway.toml"]
+        );
+
+        // A commit that changes nothing watched is noted but not deployed...
+        std::fs::write(repo.join("notes.txt"), "three").unwrap();
+        git(&repo, &["commit", "-q", "-am", "docs only"]);
+        let docs_only = head(&repo);
+        assert_eq!(
+            changed_paths(&st, repo.to_str().unwrap(), &first, &docs_only).await,
+            Some(vec!["notes.txt".to_string(), "railway.toml".to_string()])
+        );
+        assert_eq!(poll_repos(&st).await, 0);
+        assert_eq!(settled(&st, &svc.id, &env.id).await.len(), 3);
+        assert_eq!(st.db.repo_head(&svc.id, &env.id).unwrap(), Some(docs_only));
+        assert_eq!(poll_repos(&st).await, 0);
+
+        // ...and one that changes a watched path is.
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/app.py"), "print(1)").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "code"]);
+        assert_eq!(poll_repos(&st).await, 1);
+        assert_eq!(settled(&st, &svc.id, &env.id).await.len(), 4);
+        assert_eq!(
+            changed_paths(&st, repo.to_str().unwrap(), "zz", "yy").await,
+            None
+        );
+        let leftovers = std::fs::read_dir(data.join("builds"))
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".diff")
+            })
+            .count();
+        assert_eq!(
+            leftovers, 0,
+            "a folder used for comparing commits was left behind"
+        );
 
         // A service without a repository is never touched.
         let mut plain = repo_service("unused", None);

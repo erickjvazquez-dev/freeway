@@ -22,7 +22,7 @@ and the command-line client. It stores everything in one SQLite file.
 - **Environments** (production, staging, ...) with separate variables and deployments.
 - **Private networking** between a project's containers, by service name.
 - **Volumes**, **deploy logs**, **rollback** to an earlier build.
-- **Deploy on push**: a service created from a repository is deployed again when its branch gets a new commit. The server checks every minute (`--repo-poll`), so it works on a machine the git host cannot reach.
+- **Deploy on push**: a service created from a repository is deployed again when its branch gets a new commit. The server checks every minute (`--repo-poll`), so it works on a machine the git host cannot reach. With `watchPatterns` in `railway.toml`, a commit that changes none of those paths is skipped.
 - **Coming from Railway**: the health check path and timeout in `railway.toml` or `railway.json`, and the port a `Dockerfile` exposes, are used unless the service sets its own.
 - **Restarts**: on the process runtime, an app that exits on its own is started again (after 1, 2, 4, 8, 16 seconds); after five exits in a row it is marked crashed.
 - **Templates**: `freeway add db --template postgres` (also `redis`).

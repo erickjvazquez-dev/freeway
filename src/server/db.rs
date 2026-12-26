@@ -142,6 +142,13 @@ impl Db {
         if !has_marker {
             conn.execute_batch("ALTER TABLE variables ADD COLUMN enc INTEGER NOT NULL DEFAULT 0")?;
         }
+        // Databases made before watch paths lack their column.
+        let has_watch = conn
+            .prepare("SELECT 1 FROM pragma_table_info('repo_heads') WHERE name='watch'")?
+            .exists([])?;
+        if !has_watch {
+            conn.execute_batch("ALTER TABLE repo_heads ADD COLUMN watch TEXT")?;
+        }
         let db = Db(Mutex::new(conn), cipher);
         db.encrypt_plain_variables()?;
         Ok(db)
@@ -600,9 +607,33 @@ impl Db {
 
     pub fn set_repo_head(&self, service_id: &str, env_id: &str, sha: &str) -> R<()> {
         self.c().execute(
-            "INSERT INTO repo_heads VALUES(?,?,?)
+            "INSERT INTO repo_heads(service_id, environment_id, sha) VALUES(?,?,?)
              ON CONFLICT(service_id, environment_id) DO UPDATE SET sha=excluded.sha",
             params![service_id, env_id, sha],
+        )?;
+        Ok(())
+    }
+
+    /// The watch patterns of the build a service was last deployed from.
+    pub fn repo_watch(&self, service_id: &str, env_id: &str) -> R<Vec<String>> {
+        let stored: Vec<Option<String>> = self.list(
+            "SELECT watch FROM repo_heads WHERE service_id=? AND environment_id=?",
+            [service_id, env_id],
+            |r| r.get(0),
+        )?;
+        Ok(stored
+            .into_iter()
+            .flatten()
+            .next()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn set_repo_watch(&self, service_id: &str, env_id: &str, patterns: &[String]) -> R<()> {
+        let json = serde_json::to_string(patterns).unwrap_or_else(|_| "[]".into());
+        self.c().execute(
+            "UPDATE repo_heads SET watch=? WHERE service_id=? AND environment_id=?",
+            params![json, service_id, env_id],
         )?;
         Ok(())
     }

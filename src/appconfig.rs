@@ -17,6 +17,33 @@ pub struct Derived {
     pub healthcheck_path: Option<String>,
     /// Seconds the app gets to pass its health check.
     pub healthcheck_timeout: Option<u64>,
+    /// Paths that matter to the running app, as gitignore-style patterns. A
+    /// new commit that changes none of them is not deployed. Empty: every
+    /// commit is.
+    #[serde(default)]
+    pub watch_patterns: Vec<String>,
+}
+
+/// The most watch patterns taken from an app's file, and their longest length.
+const MAX_WATCH_PATTERNS: usize = 200;
+const MAX_WATCH_PATTERN_LEN: usize = 300;
+
+/// True if any of the changed paths matches the watch patterns.
+/// Patterns are read as in a `.gitignore` at the top of the repository.
+pub fn touches_watched(patterns: &[String], changed: &[String]) -> bool {
+    let mut builder = ignore::gitignore::GitignoreBuilder::new("/");
+    for pattern in patterns {
+        // A pattern that cannot be read is left out; the others still count.
+        let _ = builder.add_line(None, pattern);
+    }
+    let Ok(watched) = builder.build() else {
+        return true;
+    };
+    changed.iter().any(|path| {
+        watched
+            .matched_path_or_any_parents(std::path::Path::new("/").join(path), false)
+            .is_ignore()
+    })
 }
 
 impl Derived {
@@ -71,6 +98,22 @@ pub fn read(dir: &Path) -> (Derived, Vec<String>) {
             let seconds = seconds.clamp(1, MAX_HEALTH_TIMEOUT);
             found.healthcheck_timeout = Some(seconds);
             notes.push(format!("health check may take {seconds} s ({file})"));
+        }
+        if let Some(list) = config["build"]["watchPatterns"].as_array() {
+            let patterns: Vec<String> = list
+                .iter()
+                .filter_map(|p| p.as_str())
+                .filter(|p| !p.is_empty() && p.len() <= MAX_WATCH_PATTERN_LEN && !p.contains('\n'))
+                .take(MAX_WATCH_PATTERNS)
+                .map(str::to_string)
+                .collect();
+            if !patterns.is_empty() {
+                notes.push(format!(
+                    "a new commit is deployed only if it changes one of {} watched paths ({file})",
+                    patterns.len()
+                ));
+                found.watch_patterns = patterns;
+            }
         }
         // The first of the two files wins, as on Railway.
         break;
@@ -150,6 +193,7 @@ mod tests {
                 port: Some(8080),
                 healthcheck_path: Some("/v1/health".into()),
                 healthcheck_timeout: Some(300),
+                watch_patterns: Vec::new(),
             }
         );
         assert_eq!(notes.len(), 3, "{notes:?}");
@@ -166,6 +210,45 @@ mod tests {
             read(dir.path()).0.healthcheck_path.as_deref(),
             Some("/v1/health")
         );
+    }
+
+    #[test]
+    fn watch_patterns_decide_whether_a_commit_matters() {
+        let toml = "[build]\nwatchPatterns = [\"api/**\", \"requirements*.txt\", \"Dockerfile\", \"!api/README.md\", \"\", 7]\n";
+        let dir = app(&[("railway.toml", toml)]);
+        let (found, notes) = read(dir.path());
+        let patterns = found.watch_patterns;
+        assert_eq!(
+            patterns,
+            [
+                "api/**",
+                "requirements*.txt",
+                "Dockerfile",
+                "!api/README.md"
+            ]
+        );
+        assert!(notes[0].contains("4 watched paths"), "{notes:?}");
+
+        let changed = |paths: &[&str]| paths.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        for yes in [
+            &["api/server.py"][..],
+            &["docs/x.md", "api/deep/er/file.py"],
+            &["requirements-ml.txt"],
+            &["Dockerfile"],
+        ] {
+            assert!(touches_watched(&patterns, &changed(yes)), "{yes:?}");
+        }
+        for no in [
+            &["GOAL.md"][..],
+            &["tests/test_api.py", "docs/api/notes.md"],
+            &["api/README.md"],
+            &["scripts/Dockerfile.old"],
+            &[],
+        ] {
+            assert!(!touches_watched(&patterns, &changed(no)), "{no:?}");
+        }
+        // No patterns were declared: this function is not asked, but says no.
+        assert!(!touches_watched(&[], &changed(&["api/server.py"])));
     }
 
     #[test]
