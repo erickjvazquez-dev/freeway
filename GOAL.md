@@ -26,7 +26,6 @@ decision or action from the owner and are not for the loop to settle.
 - [ ] PERF-1 The proxy is now the limit (about 36k requests/s against 86k direct). Profile it; candidates: a hyper client instead of reqwest, no per-request allocations for routing.
 
 
-- [ ] P1 Docker end-to-end test in the gate when an engine is available (today: `.ccf/hooks/qa.sh` only).
 
 ## Next
 
@@ -65,6 +64,7 @@ decision or action from the owner and are not for the loop to settle.
 - [x] QA hooks: dashboard in a headless browser; static, Node and redis deploys on real containers.
 - [x] A service deleted mid-deploy does not leave its app running (regression test).
 - [x] SEC-1 Variables are encrypted at rest (XChaCha20-Poly1305, key file beside the database, bound to their row).
+- [x] Container deployment checks run in CI on every push (static site, redis, Node app, dashboard); a skip there is a failure.
 - [x] PERF-0 Benchmark comparison script (5 alternated rounds, median and range); spread is now about 5%. The security work cost no measurable speed.
 - [x] Apps on the process runtime stop when the server dies, even if it is killed outright (each runs under `freeway supervise`). Test fails on the old code, passes on the new.
 - [x] WebSocket and other protocol upgrades pass through the proxy (checked with a real WebSocket app on the process runtime).
