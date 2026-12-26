@@ -28,6 +28,18 @@ fn is_hop(name: &HeaderName) -> bool {
     HOP_BY_HOP.contains(&name.as_str())
 }
 
+/// The protocol a request asks to switch to, if it asks: it must say so in
+/// both the Connection and the Upgrade header.
+fn wants_upgrade(headers: &HeaderMap) -> Option<axum::http::HeaderValue> {
+    let asked = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    headers.get(header::UPGRADE).filter(|_| asked).cloned()
+}
+
 fn page(status: StatusCode, title: &str, detail: &str) -> Response {
     let html = format!(
         "<!doctype html><meta charset=utf-8><title>{title}</title>\
@@ -77,7 +89,13 @@ async fn handle(
         .map(|p| p.as_str())
         .unwrap_or("/");
     let url = format!("http://127.0.0.1:{port}{path}");
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
+    // A request to switch protocols (WebSocket is the usual one). The header
+    // is hop-by-hop, so it is passed on here deliberately, and only then.
+    let upgrade = wants_upgrade(&parts.headers);
+    let client_side = upgrade
+        .as_ref()
+        .and_then(|_| parts.extensions.remove::<hyper::upgrade::OnUpgrade>());
 
     let mut headers = HeaderMap::new();
     for (name, value) in &parts.headers {
@@ -124,6 +142,11 @@ async fn handle(
         None => parts.headers.contains_key(header::TRANSFER_ENCODING),
     };
     let mut out = st.http.request(parts.method, url).headers(headers);
+    if let Some(protocol) = &upgrade {
+        out = out
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, protocol);
+    }
     if has_body {
         // The body is passed along as it arrives, never held in memory. A
         // known length is kept, so the app sees the same framing the client sent.
@@ -134,6 +157,38 @@ async fn handle(
     }
 
     match out.send().await {
+        Ok(upstream) if upstream.status() == StatusCode::SWITCHING_PROTOCOLS => {
+            // The app agreed. Answer the client the same way, then carry bytes
+            // in both directions until either side closes.
+            let (Some(client_side), Some(protocol)) = (
+                client_side,
+                upstream.headers().get(header::UPGRADE).cloned(),
+            ) else {
+                return page(
+                    StatusCode::BAD_GATEWAY,
+                    "The app did not respond",
+                    "The service tried to switch protocols on a request that did not ask for it.",
+                );
+            };
+            let mut response = Response::builder()
+                .status(StatusCode::SWITCHING_PROTOCOLS)
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, protocol);
+            for (name, value) in upstream.headers() {
+                if !is_hop(name) {
+                    response = response.header(name, value);
+                }
+            }
+            tokio::spawn(async move {
+                if let (Ok(client), Ok(mut app)) = (client_side.await, upstream.upgrade().await) {
+                    let mut client = hyper_util::rt::TokioIo::new(client);
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut app).await;
+                }
+            });
+            response
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+        }
         Ok(upstream) => {
             let mut response = Response::builder().status(upstream.status());
             for (name, value) in upstream.headers() {
@@ -319,6 +374,149 @@ mod tests {
         assert_eq!(h["x-forwarded-proto"], "https");
         // Only the two real schemes are passed on.
         assert_eq!(send("gopher").await["x-forwarded-proto"], "http");
+    }
+
+    #[test]
+    fn an_upgrade_must_be_asked_for_in_both_headers() {
+        let h = |pairs: &[(&'static str, &'static str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.append(*k, v.parse().unwrap());
+            }
+            m
+        };
+        assert_eq!(
+            wants_upgrade(&h(&[
+                ("connection", "keep-alive, Upgrade"),
+                ("upgrade", "websocket")
+            ]))
+            .unwrap(),
+            "websocket"
+        );
+        assert!(wants_upgrade(&h(&[
+            ("connection", "keep-alive"),
+            ("upgrade", "websocket")
+        ]))
+        .is_none());
+        assert!(wants_upgrade(&h(&[("connection", "upgrade")])).is_none());
+        assert!(wants_upgrade(&h(&[("upgrade", "websocket")])).is_none());
+        assert!(wants_upgrade(&h(&[])).is_none());
+    }
+
+    /// An app that accepts a protocol switch, reports the request head it
+    /// saw, then sends back whatever it receives in upper case.
+    async fn upgrading_app() -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if s.read(&mut b).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(b[0]);
+                    }
+                    let _ = s
+                        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: shout\r\nX-App: yes\r\n\r\n")
+                        .await;
+                    let _ = s.write_all(&head).await;
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = s.write_all(&buf[..n].to_ascii_uppercase()).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// Read from a socket until `marker` has been seen.
+    async fn read_until(s: &mut tokio::net::TcpStream, marker: &str) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut got = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !String::from_utf8_lossy(&got).contains(marker) {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), s.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("timed out; got {:?}", String::from_utf8_lossy(&got)))
+                .unwrap();
+            assert!(
+                n > 0,
+                "closed early; got {:?}",
+                String::from_utf8_lossy(&got)
+            );
+            got.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_protocol_switch_is_carried_in_both_directions() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::server::testing::state(dir.path());
+        let (app, plain) = (upgrading_app().await, upstream().await);
+        st.routes.write().unwrap().insert("ws.test".into(), app);
+        st.routes
+            .write()
+            .unwrap()
+            .insert("plain.test".into(), plain);
+        // Upgrades need a real connection, so the proxy listens for this test.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = crate::server::listen::Limits {
+            header_read: std::time::Duration::from_secs(5),
+            max_connections: 16,
+        };
+        tokio::spawn(crate::server::listen::serve(listener, router(st), limits));
+
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /socket?room=1 HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\nUpgrade: shout\r\nSec-WebSocket-Key: abc\r\nX-Forwarded-For: 198.51.100.7\r\n\r\n")
+            .await
+            .unwrap();
+        // The client gets the app's agreement, then what the app saw.
+        let mut text = read_until(&mut s, "\r\n\r\nGET").await;
+        while text.matches("\r\n\r\n").count() < 2 {
+            text += &read_until(&mut s, "\n").await;
+        }
+        let (reply, seen) = text.split_once("\r\n\r\n").unwrap();
+        let reply = reply.to_ascii_lowercase();
+        assert!(reply.starts_with("http/1.1 101"), "{reply}");
+        assert!(
+            reply.contains("upgrade: shout") && reply.contains("connection: upgrade"),
+            "{reply}"
+        );
+        assert!(reply.contains("x-app: yes"), "{reply}");
+        let seen = seen.to_ascii_lowercase();
+        assert!(seen.starts_with("get /socket?room=1 http/1.1"), "{seen}");
+        assert!(
+            seen.contains("upgrade: shout") && seen.contains("connection: upgrade"),
+            "{seen}"
+        );
+        assert!(seen.contains("sec-websocket-key: abc"), "{seen}");
+        assert!(seen.contains("x-forwarded-for: 127.0.0.1"), "{seen}");
+        assert!(!seen.contains("198.51.100.7"), "{seen}");
+
+        // Bytes flow both ways, more than once.
+        s.write_all(b"hello").await.unwrap();
+        assert!(read_until(&mut s, "HELLO").await.ends_with("HELLO"));
+        s.write_all(b"again").await.unwrap();
+        assert!(read_until(&mut s, "AGAIN").await.ends_with("AGAIN"));
+
+        // An app that does not switch answers as usual.
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /x HTTP/1.1\r\nHost: plain.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+            .await
+            .unwrap();
+        let text = read_until(&mut s, "\"uri\"").await;
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
     }
 
     #[tokio::test]

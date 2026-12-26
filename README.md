@@ -124,8 +124,7 @@ because it is plain HTTP and its token gives full control.
 ## What is missing
 
 Tracked in [GOAL.md](GOAL.md). The larger gaps: TLS and automatic certificates,
-WebSocket proxying, more than one access level, deploy on
-git push, resource limits, metrics, and running across more than one machine.
+more than one access level, deploy on git push, resource limits, metrics, and running across more than one machine.
 
 ## Development
 
