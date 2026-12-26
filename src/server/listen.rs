@@ -24,6 +24,30 @@ pub struct Limits {
 /// Serve `app` on `listener` until the task is dropped. Handlers can read the
 /// client's address with `ConnectInfo<SocketAddr>`.
 pub async fn serve(listener: TcpListener, app: Router, limits: Limits) -> std::io::Result<()> {
+    serve_on(listener, app, limits, None).await
+}
+
+/// Present on every request that arrived over HTTPS.
+#[derive(Clone, Copy, Debug)]
+pub struct Secure;
+
+/// As `serve`, over TLS. A client must finish the handshake within the time
+/// it would have to send a request head.
+pub async fn serve_tls(
+    listener: TcpListener,
+    app: Router,
+    limits: Limits,
+    tls: tokio_rustls::TlsAcceptor,
+) -> std::io::Result<()> {
+    serve_on(listener, app, limits, Some(tls)).await
+}
+
+async fn serve_on(
+    listener: TcpListener,
+    app: Router,
+    limits: Limits,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> std::io::Result<()> {
     let slots = Arc::new(Semaphore::new(limits.max_connections));
     let mut builder = Builder::new(TokioExecutor::new());
     builder
@@ -47,21 +71,41 @@ pub async fn serve(listener: TcpListener, app: Router, limits: Limits) -> std::i
         let _ = stream.set_nodelay(true);
         let app = app.clone();
         let builder = builder.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
-            let service =
-                tower::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                    req.extensions_mut().insert(ConnectInfo(peer));
-                    app.clone().oneshot(req.map(Body::new))
-                });
-            let _ = builder
-                .serve_connection_with_upgrades(
-                    TokioIo::new(stream),
-                    TowerToHyperService::new(service),
-                )
-                .await;
+            match tls {
+                None => connection(builder, stream, app, peer, false).await,
+                Some(tls) => {
+                    let shaken = tokio::time::timeout(limits.header_read, tls.accept(stream));
+                    if let Ok(Ok(stream)) = shaken.await {
+                        connection(builder, stream, app, peer, true).await;
+                    }
+                }
+            }
             drop(slot);
         });
     }
+}
+
+async fn connection<S>(
+    builder: Builder<TokioExecutor>,
+    stream: S,
+    app: Router,
+    peer: std::net::SocketAddr,
+    secure: bool,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = tower::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+        req.extensions_mut().insert(ConnectInfo(peer));
+        if secure {
+            req.extensions_mut().insert(Secure);
+        }
+        app.clone().oneshot(req.map(Body::new))
+    });
+    let _ = builder
+        .serve_connection_with_upgrades(TokioIo::new(stream), TowerToHyperService::new(service))
+        .await;
 }
 
 #[cfg(test)]

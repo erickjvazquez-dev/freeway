@@ -30,6 +30,10 @@ struct ServerArgs {
     /// Address that serves the deployed apps.
     #[arg(long, env = "FREEWAY_PROXY_ADDR", default_value = "127.0.0.1:8080")]
     proxy_addr: String,
+    /// Also serve the apps over HTTPS on this address (for example
+    /// 0.0.0.0:443), with the certificates in <data-dir>/certs.
+    #[arg(long, env = "FREEWAY_TLS_ADDR")]
+    tls_addr: Option<String>,
     /// Apps are served at <service>.<project>.<base-domain>.
     #[arg(long, env = "FREEWAY_BASE_DOMAIN", default_value = "localhost")]
     base_domain: String,
@@ -261,6 +265,7 @@ fn main() {
                 header_timeout_secs: a.header_timeout,
                 max_connections: a.max_connections,
                 repo_poll_secs: a.repo_poll,
+                tls_addr: a.tls_addr,
                 trusted_proxies: a.trusted_proxy,
                 stop_on_stdin_close: a.stop_on_stdin_close,
             }))

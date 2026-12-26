@@ -8,6 +8,7 @@ pub mod listen;
 pub mod proxy;
 pub mod runtime;
 pub mod secrets;
+pub mod tls;
 
 use crate::model::{Environment, Project, ServerInfo, Service};
 use db::Db;
@@ -37,6 +38,8 @@ pub struct Config {
     pub header_timeout_secs: u64,
     /// Open connections allowed per listener.
     pub max_connections: usize,
+    /// Address that serves the apps over HTTPS, if any.
+    pub tls_addr: Option<String>,
     /// Seconds between checks of repositories for new commits; 0 for never.
     pub repo_poll_secs: u64,
     /// Proxies in front of freeway whose `X-Forwarded-*` headers are believed.
@@ -278,6 +281,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let api_listener = tokio::net::TcpListener::bind(&cfg.api_addr).await?;
     let proxy_listener = tokio::net::TcpListener::bind(&cfg.proxy_addr).await?;
     let (api_addr, proxy_addr) = (api_listener.local_addr()?, proxy_listener.local_addr()?);
+    let tls_listener = match &cfg.tls_addr {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+        None => None,
+    };
 
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let runtime = Runtime::new(
@@ -340,6 +347,20 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         st.public_url(&format!("<service>.<project>.{}", st.cfg.base_domain))
     );
 
+    let certs = st.cfg.data_dir.join("certs");
+    let secure = match tls_listener {
+        Some(listener) => {
+            std::fs::create_dir_all(&certs)?;
+            println!(
+                "  Apps over HTTPS    https://{} (certificates: {})",
+                listener.local_addr()?,
+                certs.display()
+            );
+            let store = Arc::new(tls::CertStore::new(&certs));
+            Some((listener, tls::acceptor(store).map_err(anyhow::Error::msg)?))
+        }
+        None => None,
+    };
     let limits = listen::Limits {
         header_read: std::time::Duration::from_secs(st.cfg.header_timeout_secs.max(1)),
         max_connections: st.cfg.max_connections.max(1),
@@ -347,6 +368,14 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     tokio::select! {
         r = listen::serve(api_listener, api::router(st.clone()), limits) => r?,
         r = listen::serve(proxy_listener, proxy::router(st.clone()), limits) => r?,
+        r = async {
+            match secure {
+                Some((listener, tls)) => {
+                    listen::serve_tls(listener, proxy::router(st.clone()), limits, tls).await
+                }
+                None => std::future::pending().await,
+            }
+        } => r?,
         _ = shutdown_requested(st.cfg.stop_on_stdin_close) => println!("shutting down"),
     }
     st.runtime.stop_all_processes().await;
@@ -380,6 +409,7 @@ pub mod testing {
             header_timeout_secs: 5,
             max_connections: 64,
             repo_poll_secs: 0,
+            tls_addr: None,
             trusted_proxies: Vec::new(),
             stop_on_stdin_close: false,
         }

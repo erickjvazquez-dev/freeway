@@ -228,7 +228,9 @@ async fn handle(
         Some(prev) => format!("{prev}, {}", peer.ip()),
         None => peer.ip().to_string(),
     };
+    let secure = parts.extensions.get::<super::listen::Secure>().is_some();
     let proto = match claimed("x-forwarded-proto") {
+        _ if secure => "https",
         Some(p) if p.eq_ignore_ascii_case("https") => "https",
         _ => "http",
     };
