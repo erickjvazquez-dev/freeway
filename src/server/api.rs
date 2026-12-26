@@ -485,6 +485,7 @@ fn remove_service_files(st: &Arc<AppState>, service_id: &str) -> Result<(), ApiE
     let mut stuck = Vec::new();
     for dep_id in st.db.deployment_ids(service_id)? {
         let _ = std::fs::remove_file(st.log_path(&dep_id));
+        let _ = std::fs::remove_file(st.derived_path(&dep_id));
         let dir = st.build_dir(&dep_id);
         if dir.exists() && std::fs::remove_dir_all(&dir).is_err() {
             stuck.push(dir);

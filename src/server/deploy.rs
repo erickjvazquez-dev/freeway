@@ -151,7 +151,7 @@ async fn launch(
     artifact: &str,
 ) -> Result<u16, String> {
     let host_port = free_port()?;
-    let internal_port = svc.port.unwrap_or(8080);
+    let internal_port = svc.port.or(st.derived(artifact).port).unwrap_or(8080);
     let docker = st.runtime.is_docker();
     let mut envs = resolve_env(
         st,
@@ -242,9 +242,9 @@ async fn wait_healthy(
     dep_id: &str,
     port: u16,
     path: Option<&str>,
+    limit: Duration,
 ) -> Result<(), String> {
     let started = Instant::now();
-    let limit = Duration::from_secs(st.cfg.health_timeout_secs);
     let mut pause = Duration::from_millis(10);
     loop {
         if !st.runtime.is_running(dep_id).await {
@@ -394,6 +394,14 @@ async fn pipeline(
                 svc.build_command.as_deref(),
             )?;
             logline(&log, &format!("==> Detected a {} app", plan.kind));
+            let (derived, notes) = crate::appconfig::read(&src);
+            for note in &notes {
+                logline(&log, &format!("==> From the app's files: {note}"));
+            }
+            if !derived.is_empty() {
+                let text = serde_json::to_string(&derived).map_err(es)?;
+                std::fs::write(st.derived_path(&dep.id), text).map_err(es)?;
+            }
             if docker {
                 let dockerfile = match &plan.dockerfile {
                     Some(text) => {
@@ -435,7 +443,15 @@ async fn pipeline(
     still_wanted(st, &dep.id)?;
     let port = launch(st, dep, &svc, &proj, &env, &artifact).await?;
     st.db.set_port(&dep.id, port).map_err(es)?;
-    wait_healthy(st, &dep.id, port, svc.healthcheck_path.as_deref()).await?;
+    // The service's own settings win over what the app's files say.
+    let derived = st.derived(&artifact);
+    let path = svc.healthcheck_path.clone().or(derived.healthcheck_path);
+    let limit = Duration::from_secs(
+        derived
+            .healthcheck_timeout
+            .unwrap_or(st.cfg.health_timeout_secs),
+    );
+    wait_healthy(st, &dep.id, port, path.as_deref(), limit).await?;
     still_wanted(st, &dep.id)?;
 
     // Healthy: send traffic to it, then stop what it replaces.

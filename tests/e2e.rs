@@ -1174,3 +1174,65 @@ fn an_app_is_not_left_running_when_its_supervisor_is_killed() {
         .count();
     assert_eq!(notes, 1, "one note, for the app that is running now");
 }
+
+#[test]
+fn a_railway_project_deploys_with_its_own_health_check() {
+    let s = Server::start();
+    s.login();
+    // The health check path comes from the app's railway.toml, not from a setting.
+    let railway = "[deploy]\nhealthcheckPath = \"/ok.html\"\nhealthcheckTimeout = 30\n";
+    let app = s.app(
+        "web",
+        &[
+            ("index.html", "from railway"),
+            ("ok.html", "healthy"),
+            ("railway.toml", railway),
+        ],
+    );
+    s.ok(&app, &["init", "moved"]);
+    let out = s.ok(&app, &["up"]);
+    assert!(
+        out.contains("From the app's files: health check on /ok.html (railway.toml)"),
+        "{out}"
+    );
+    assert!(out.contains("health check may take 30 s"), "{out}");
+    assert!(out.contains("Live at"), "{out}");
+    assert_eq!(s.site("web.moved.localhost", "/").1, "from railway");
+
+    // A path that does not answer fails the deploy, which shows the path is used...
+    std::fs::write(
+        app.join("railway.toml"),
+        "[deploy]\nhealthcheckPath = \"/missing\"\nhealthcheckTimeout = 2\n",
+    )
+    .unwrap();
+    std::fs::write(app.join("index.html"), "second").unwrap();
+    let out = s.cli(&app, &["up"]);
+    let text = printed(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("the health check on /missing did not pass within 2 seconds"),
+        "{text}"
+    );
+    assert_eq!(s.site("web.moved.localhost", "/").1, "from railway");
+
+    // ...and a setting on the service wins over the file.
+    s.ok(&app, &["set", "--healthcheck", "/ok.html"]);
+    let out = s.ok(&app, &["up"]);
+    assert!(out.contains("Live at"), "{out}");
+    assert_eq!(s.site("web.moved.localhost", "/").1, "second");
+
+    // Deleting the project leaves no settings file behind.
+    s.ok(&app, &["delete", "--project", "--yes"]);
+    let started = Instant::now();
+    loop {
+        let left = std::fs::read_dir(s.data().join("logs")).unwrap().count();
+        if left == 0 {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{left} file(s) left in logs"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

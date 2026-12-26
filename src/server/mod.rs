@@ -97,6 +97,29 @@ impl AppState {
         self.cfg.data_dir.join("logs").join(format!("{dep_id}.log"))
     }
 
+    /// Where the settings read from an app's own files are kept, by the id
+    /// of the deployment that built it.
+    pub fn derived_path(&self, build_id: &str) -> PathBuf {
+        self.cfg
+            .data_dir
+            .join("logs")
+            .join(format!("{build_id}.settings.json"))
+    }
+
+    /// The settings an artifact's app carries in its own files. An artifact
+    /// is a build id, or an image tag that ends in one.
+    pub fn derived(&self, artifact: &str) -> crate::appconfig::Derived {
+        let build_id = artifact.rsplit(':').next().unwrap_or(artifact);
+        // Ids are plain; anything else (an image from a registry) has none.
+        if build_id.is_empty() || !build_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Default::default();
+        }
+        std::fs::read_to_string(self.derived_path(build_id))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
     pub fn build_dir(&self, build_id: &str) -> PathBuf {
         self.cfg.data_dir.join("builds").join(build_id)
     }
