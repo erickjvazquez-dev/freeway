@@ -26,7 +26,6 @@ decision or action from the owner and are not for the loop to settle.
 - [ ] PERF-1 The proxy is now the limit (about 36k requests/s against 86k direct). Profile it; candidates: a hyper client instead of reqwest, no per-request allocations for routing.
 
 
-- [ ] SEC-2 Token management: create, list and revoke tokens from the CLI and API; show the admin token only once.
 - [ ] P1 Proxy WebSocket and other upgraded connections.
 - [ ] P1 Docker end-to-end test in the gate when an engine is available (today: `.ccf/hooks/qa.sh` only).
 - [ ] P1 Process runtime: children must not outlive a server that is killed outright (Windows job object, Unix parent-death signal). A clean stop already stops them.
@@ -68,6 +67,7 @@ decision or action from the owner and are not for the loop to settle.
 - [x] QA hooks: dashboard in a headless browser; static, Node and redis deploys on real containers.
 - [x] A service deleted mid-deploy does not leave its app running (regression test).
 - [x] SEC-1 Variables are encrypted at rest (XChaCha20-Poly1305, key file beside the database, bound to their row).
+- [x] SEC-2 Tokens can be created, listed and revoked from the CLI and API; the last token cannot be revoked. The `admin-token` file is kept on purpose (owner-only), because `freeway login` on the same machine reads it; revoke the admin token after creating another to retire it.
 - [x] SEC-3 Failed logins are limited to 20 a minute per address; a locked-out address gets 429 even with a correct token.
 - [x] SEC-6 Uploads stream to disk (peak memory on a 150 MiB upload: 234 MB → 19 MB); queue limits per service and per server.
 - [x] SEC-7 Forwarded headers are believed only from proxies listed with `--trusted-proxy`.

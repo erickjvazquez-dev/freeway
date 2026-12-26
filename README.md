@@ -74,6 +74,7 @@ freeway variables [set K=V ... | unset K ...]
 freeway set --start CMD --build CMD --port N --healthcheck /path --volume /data
 freeway domain [host] [--remove]   show addresses, attach or detach a custom domain
 freeway environment [name]         list environments, or switch (creates it if new)
+freeway token list|create|revoke   manage API tokens (a new token is shown once)
 freeway status | list | down | delete [--project] --yes
 ```
 

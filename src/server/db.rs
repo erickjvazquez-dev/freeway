@@ -198,13 +198,46 @@ impl Db {
             .query_row("SELECT COUNT(*) FROM tokens", [], |r| r.get(0))
     }
 
-    pub fn insert_token(&self, name: &str, hash: &str) -> R<()> {
-        self.c()
-            .execute(
-                "INSERT INTO tokens VALUES(?,?,?,?)",
-                params![new_id(), name, hash, now()],
-            )
-            .map(|_| ())
+    pub fn insert_token(&self, name: &str, hash: &str) -> R<String> {
+        let id = new_id();
+        self.c().execute(
+            "INSERT INTO tokens VALUES(?,?,?,?)",
+            params![id, name, hash, now()],
+        )?;
+        Ok(id)
+    }
+
+    pub fn tokens(&self) -> R<Vec<TokenInfo>> {
+        self.list(
+            "SELECT id, name, created_at FROM tokens ORDER BY created_at, id",
+            [],
+            |r| {
+                Ok(TokenInfo {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    created_at: r.get(2)?,
+                })
+            },
+        )
+    }
+
+    /// Remove a token. `Ok(false)` if it is the last one: the server must
+    /// always keep a way in. `None` inside means there is no such token.
+    pub fn revoke_token(&self, id: &str) -> R<Option<bool>> {
+        let c = self.c();
+        let exists = c
+            .query_row("SELECT 1 FROM tokens WHERE id=?", [id], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !exists {
+            return Ok(None);
+        }
+        // One statement, so two revocations at once cannot remove the last two.
+        let removed = c.execute(
+            "DELETE FROM tokens WHERE id=? AND (SELECT COUNT(*) FROM tokens) > 1",
+            [id],
+        )?;
+        Ok(Some(removed == 1))
     }
 
     pub fn token_valid(&self, hash: &str) -> bool {

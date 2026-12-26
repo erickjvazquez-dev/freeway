@@ -818,3 +818,94 @@ fn the_cli_lists_links_and_adds_services() {
     assert!(!other.join(".freeway.json").exists());
     assert!(s.ok(&root, &["list"]).contains("No projects yet"));
 }
+
+#[test]
+fn tokens_can_be_created_listed_and_revoked() {
+    let s = Server::start();
+    s.login();
+    let root = s.dir.path().to_path_buf();
+    let with = |token: &str| {
+        s.http
+            .get(format!("{}/api/v1/projects", s.api))
+            .bearer_auth(token)
+            .send()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+
+    // A fresh server has the admin token only, and will not give it up.
+    let listing = s.ok(&root, &["token", "list"]);
+    assert_eq!(listing.lines().count(), 1, "{listing}");
+    assert!(listing.contains("admin"));
+    assert!(
+        !listing.contains("freeway_"),
+        "a listing must never show a token"
+    );
+    let admin_id = listing.split_whitespace().next().unwrap().to_string();
+    let out = s.cli(&root, &["token", "revoke", &admin_id]);
+    assert!(!out.status.success());
+    assert!(
+        printed(&out).contains("the only token"),
+        "{}",
+        printed(&out)
+    );
+    assert_eq!(with(&s.token), 200);
+
+    // A new token works straight away and is shown exactly once.
+    let out = s.ok(&root, &["token", "create", "ci"]);
+    let ci = out
+        .split_whitespace()
+        .find(|w| w.starts_with("freeway_"))
+        .expect("the new token was not printed")
+        .to_string();
+    assert_ne!(ci, s.token);
+    assert_eq!(with(&ci), 200);
+    let listing = s.ok(&root, &["token", "list"]);
+    assert_eq!(listing.lines().count(), 2, "{listing}");
+    assert!(!listing.contains("freeway_"));
+    let ci_id = listing
+        .lines()
+        .find(|l| l.ends_with("ci"))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap()
+        .to_string();
+
+    // Revoking cuts it off at once; the other token is untouched.
+    assert!(s
+        .ok(&root, &["token", "revoke", &ci_id])
+        .contains("Revoked"));
+    assert_eq!(with(&ci), 401);
+    assert_eq!(with(&s.token), 200);
+    assert!(!s.cli(&root, &["token", "revoke", &ci_id]).status.success());
+    assert!(!s
+        .cli(&root, &["token", "create", "bad name!"])
+        .status
+        .success());
+
+    // The admin token can be replaced: make another, then revoke the admin one.
+    let out = s.ok(&root, &["token", "create", "laptop"]);
+    let laptop = out
+        .split_whitespace()
+        .find(|w| w.starts_with("freeway_"))
+        .unwrap()
+        .to_string();
+    let revoke = s
+        .http
+        .delete(format!("{}/api/v1/tokens/{admin_id}", s.api))
+        .bearer_auth(&laptop)
+        .send()
+        .unwrap();
+    assert_eq!(revoke.status().as_u16(), 200);
+    assert_eq!(with(&s.token), 401);
+    assert_eq!(with(&laptop), 200);
+
+    // Tokens are not readable from the database file.
+    let db = std::fs::read(s.data().join("freeway.db")).unwrap();
+    let wal = std::fs::read(s.data().join("freeway.db-wal")).unwrap_or_default();
+    for secret in [&laptop, &ci] {
+        let needle = secret.as_bytes();
+        assert!(!db.windows(needle.len()).any(|w| w == needle));
+        assert!(!wal.windows(needle.len()).any(|w| w == needle));
+    }
+}

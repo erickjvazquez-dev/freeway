@@ -110,6 +110,22 @@ pub struct LogChunk {
     pub status: String,
 }
 
+/// An API token as listed: never the token itself, which is not stored.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TokenInfo {
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+}
+
+/// The answer to creating a token: the only time the token is shown.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct NewToken {
+    pub id: String,
+    pub name: String,
+    pub token: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct NameInput {
     pub name: String,

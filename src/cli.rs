@@ -663,6 +663,30 @@ pub fn down(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+pub fn token_list() -> Result<()> {
+    let tokens: Vec<TokenInfo> = Client::load()?.get("/tokens")?;
+    for t in tokens {
+        println!("{}  {}", t.id, t.name);
+    }
+    Ok(())
+}
+
+pub fn token_create(name: String) -> Result<()> {
+    let made: NewToken = Client::load()?.post("/tokens", &json!({ "name": name }))?;
+    println!(
+        "Created token {} ({}). It is shown only this once:",
+        made.name, made.id
+    );
+    println!("{}", made.token);
+    Ok(())
+}
+
+pub fn token_revoke(id: String) -> Result<()> {
+    let _: Value = Client::load()?.delete(&format!("/tokens/{id}"))?;
+    println!("Revoked. Anything still using that token is now refused.");
+    Ok(())
+}
+
 pub fn environment(name: Option<String>) -> Result<()> {
     let mut link = read_link()?;
     let client = Client::load()?;

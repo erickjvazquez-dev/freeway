@@ -296,6 +296,34 @@ async fn list_projects(State(st): St) -> Res<Vec<Project>> {
     Ok(Json(st.db.projects()?))
 }
 
+// Tokens.
+
+async fn list_tokens(State(st): St) -> Res<Vec<TokenInfo>> {
+    Ok(Json(st.db.tokens()?))
+}
+
+async fn create_token(State(st): St, Json(input): Json<NameInput>) -> Res<NewToken> {
+    validate::name(&input.name).map_err(bad)?;
+    let token = super::new_token();
+    let id = st.db.insert_token(&input.name, &hash_token(&token))?;
+    Ok(Json(NewToken {
+        id,
+        name: input.name,
+        token,
+    }))
+}
+
+async fn revoke_token(State(st): St, Path(id): Path<String>) -> Res<Value> {
+    match st.db.revoke_token(&id)? {
+        None => Err(missing("token")),
+        Some(false) => Err(ApiError(
+            StatusCode::CONFLICT,
+            "this is the only token. Create another one before revoking it.".into(),
+        )),
+        Some(true) => Ok(Json(json!({ "revoked": id }))),
+    }
+}
+
 async fn create_project(State(st): St, Json(input): Json<NameInput>) -> Res<Project> {
     validate::name(&input.name).map_err(bad)?;
     Ok(Json(st.db.create_project(&input.name)?))
@@ -737,6 +765,8 @@ async fn dashboard() -> Response {
 
 pub fn router(st: Arc<AppState>) -> Router {
     let api = Router::new()
+        .route("/tokens", get(list_tokens).post(create_token))
+        .route("/tokens/{id}", delete(revoke_token))
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{id}", get(get_project).delete(delete_project))
         .route("/projects/{id}/environments", post(create_environment))

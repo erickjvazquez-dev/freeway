@@ -112,6 +112,16 @@ enum VarCmd {
 }
 
 #[derive(Subcommand)]
+enum TokenCmd {
+    /// List the tokens that can use this server
+    List,
+    /// Create a token, for a teammate or for CI. It is shown once.
+    Create { name: String },
+    /// Revoke a token by its id
+    Revoke { id: String },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Run the freeway server.
     Server(ServerArgs),
@@ -189,6 +199,11 @@ enum Cmd {
     Down,
     /// List environments, or switch this folder to one (created if new).
     Environment { name: Option<String> },
+    /// Manage the API tokens of the server
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCmd,
+    },
     /// Delete the linked service, or the whole project.
     Delete {
         #[arg(long)]
@@ -255,6 +270,11 @@ fn main() {
         Cmd::Set { flags } => ctx().and_then(|c| cli::set(&c, flags.into())),
         Cmd::Down => ctx().and_then(|c| cli::down(&c)),
         Cmd::Environment { name } => cli::environment(name),
+        Cmd::Token { cmd } => match cmd {
+            TokenCmd::List => cli::token_list(),
+            TokenCmd::Create { name } => cli::token_create(name),
+            TokenCmd::Revoke { id } => cli::token_revoke(id),
+        },
         Cmd::Delete { project, yes } => ctx().and_then(|c| cli::delete(&c, project, yes)),
     };
     if let Err(e) = result {
