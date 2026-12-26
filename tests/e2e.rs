@@ -607,3 +607,214 @@ fn unreadable_variables_fail_the_deploy_instead_of_being_dropped() {
         "nothing may be served without its variables"
     );
 }
+
+/// Both streams of a finished CLI command as one string.
+fn printed(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn the_cli_lists_links_and_adds_services() {
+    let s = Server::start();
+    let root = s.dir.path().to_path_buf();
+
+    // Not logged in yet: commands say so instead of failing obscurely.
+    let out = s.cli(&root, &["list"]);
+    assert!(!out.status.success());
+    assert!(printed(&out).contains("freeway login"), "{}", printed(&out));
+
+    // A wrong token is refused at login, and nothing is saved.
+    let out = s.cli(
+        &root,
+        &["login", "--server", &s.api, "--token", "freeway_wrong"],
+    );
+    assert!(!out.status.success(), "{}", printed(&out));
+    assert!(!s.cli(&root, &["list"]).status.success());
+    // Half of the pair is not enough.
+    assert!(!s
+        .cli(&root, &["login", "--server", &s.api])
+        .status
+        .success());
+    // A data folder no server has used.
+    let out = s.cli(
+        &root,
+        &[
+            "login",
+            "--data-dir",
+            root.join("nowhere").to_str().unwrap(),
+        ],
+    );
+    assert!(
+        printed(&out).contains("no freeway server has run"),
+        "{}",
+        printed(&out)
+    );
+
+    s.ok(&root, &["login", "--server", &s.api, "--token", &s.token]);
+    assert!(s.ok(&root, &["list"]).contains("No projects yet"));
+
+    // A folder that is not linked explains what to do.
+    let out = s.cli(&root, &["status"]);
+    assert!(!out.status.success());
+    assert!(printed(&out).contains("freeway init"), "{}", printed(&out));
+
+    let app = s.app("site", &[("index.html", "hello")]);
+    s.ok(&app, &["init", "shop"]);
+    // Linked to a project but to no service yet.
+    let out = s.ok(&app, &["status"]);
+    assert!(out.contains("No services yet"), "{out}");
+    assert!(!s.cli(&app, &["logs"]).status.success());
+    s.ok(&app, &["up"]);
+
+    let listing = s.ok(&root, &["list"]);
+    assert!(listing.contains("shop"), "{listing}");
+    let row = listing
+        .lines()
+        .find(|l| l.trim_start().starts_with("site"))
+        .expect("no row for the service");
+    assert!(
+        row.contains("active") && row.contains("http://site.shop.localhost"),
+        "{row}"
+    );
+
+    // A second folder joins the same project and service by name.
+    let other = s.app("elsewhere", &[("index.html", "from the second folder")]);
+    let out = s.cli(&other, &["link", "shop", "nope"]);
+    assert!(
+        printed(&out).contains("has no service named nope"),
+        "{}",
+        printed(&out)
+    );
+    assert!(!s.cli(&other, &["link", "no-such-project"]).status.success());
+    assert!(s
+        .ok(&other, &["link", "shop", "site"])
+        .contains("Linked this folder to shop / site"));
+    s.ok(&other, &["up"]);
+    assert_eq!(
+        s.site("site.shop.localhost", "/"),
+        (200, "from the second folder".into())
+    );
+    assert!(s
+        .ok(&other, &["domain"])
+        .contains("http://site.shop.localhost"));
+
+    // `up --service` picks a service by name, creating it if it is new.
+    let third = s.app("third", &[("index.html", "third")]);
+    assert!(s
+        .ok(&third, &["link", "shop"])
+        .contains("Linked this folder to shop"));
+    let out = s.ok(&third, &["up", "--service", "extra"]);
+    assert!(out.contains("Created service extra."), "{out}");
+    assert_eq!(s.site("extra.shop.localhost", "/"), (200, "third".into()));
+    s.ok(&third, &["up", "--service", "site", "--detach"]);
+
+    // A plain service is created but has nothing to deploy yet.
+    let out = s.ok(&third, &["add", "api"]);
+    assert!(
+        out.contains("Added service api.") && !out.contains("Live at"),
+        "{out}"
+    );
+    let listing = s.ok(&root, &["list"]);
+    let row = listing
+        .lines()
+        .find(|l| l.trim_start().starts_with("api"))
+        .expect("no row for api");
+    assert!(row.contains("not deployed"), "{row}");
+
+    let out = s.cli(&third, &["add", "x", "--template", "mysql"]);
+    assert!(
+        printed(&out).contains("the templates are postgres and redis"),
+        "{}",
+        printed(&out)
+    );
+
+    // Templates set up the image, the port and the variables. This server
+    // runs without containers, so the deployment itself is refused.
+    let out = s.cli(&third, &["add", "db", "--template", "postgres"]);
+    let text = printed(&out);
+    assert!(text.contains("Added service db."), "{text}");
+    assert!(text.contains("${{db.DATABASE_URL}}"), "{text}");
+    assert!(text.contains("need the docker runtime"), "{text}");
+    assert!(
+        !out.status.success(),
+        "a failed deployment must fail the command"
+    );
+    let text = printed(&s.cli(&third, &["add", "cache", "--template", "redis"]));
+    assert!(text.contains("${{cache.REDIS_URL}}"), "{text}");
+
+    let (_, detail) = s.api("GET", "/projects/shop", None);
+    let find = |name: &str| {
+        detail["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["service"]["name"] == name)
+            .unwrap_or_else(|| panic!("no service {name}"))["service"]
+            .clone()
+    };
+    let (db, cache) = (find("db"), find("cache"));
+    assert_eq!(db["image"], "postgres:16");
+    assert_eq!(db["port"], 5432);
+    assert_eq!(db["volume_path"], "/var/lib/postgresql/data");
+    assert_eq!(cache["image"], "redis:7");
+    assert_eq!(cache["volume_path"], "/data");
+    let (_, vars) = s.api(
+        "GET",
+        &format!("/services/{}/variables", db["id"].as_str().unwrap()),
+        None,
+    );
+    let password = vars["POSTGRES_PASSWORD"]
+        .as_str()
+        .expect("no generated password");
+    assert_eq!(password.len(), 32);
+    assert_eq!(
+        vars["DATABASE_URL"],
+        format!("postgresql://postgres:{password}@db:5432/app")
+    );
+    let (_, vars) = s.api(
+        "GET",
+        &format!("/services/{}/variables", cache["id"].as_str().unwrap()),
+        None,
+    );
+    assert_eq!(vars["REDIS_URL"], "redis://cache:6379");
+
+    // Environments: list, create and switch.
+    assert!(s.ok(&other, &["environment"]).contains("* production"));
+    let out = s.ok(&other, &["environment", "staging"]);
+    assert!(
+        out.contains("Created environment staging.")
+            && out.contains("now uses the staging environment"),
+        "{out}"
+    );
+    let out = s.ok(&other, &["environment"]);
+    assert!(
+        out.contains("* staging") && out.contains("  production"),
+        "{out}"
+    );
+    let out = s.ok(&other, &["environment", "production"]);
+    assert!(!out.contains("Created"), "{out}");
+
+    // Deleting needs --yes, then really deletes.
+    let out = s.cli(&other, &["delete"]);
+    assert!(
+        printed(&out).contains("Run it again with --yes"),
+        "{}",
+        printed(&out)
+    );
+    assert_eq!(s.site("site.shop.localhost", "/").0, 200);
+    assert!(s.ok(&other, &["delete", "--yes"]).contains("Deleted."));
+    assert_eq!(s.site("site.shop.localhost", "/").0, 404);
+    let out = s.cli(&other, &["delete", "--project"]);
+    assert!(
+        printed(&out).contains("the whole project"),
+        "{}",
+        printed(&out)
+    );
+    s.ok(&other, &["delete", "--project", "--yes"]);
+    assert!(!other.join(".freeway.json").exists());
+    assert!(s.ok(&root, &["list"]).contains("No projects yet"));
+}

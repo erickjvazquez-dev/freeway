@@ -17,7 +17,9 @@ figure does not include.
 
 | 2026-12-25 | SEC-4/5 commit | 85.89% (3,957 of 4,607) | 650 | tests for the listener limits, the proxy against a live app, log capping, routing |
 
-The floor the gate and CI enforce is in `.ccf/coverage-floor` (85). It only moves up.
+| 2026-12-25 | CLI test commit | 88.65% (4,084 of 4,607) | 523 | end-to-end test of list, link, add with templates, environment, delete |
+
+The floor the gate and CI enforce is in `.ccf/coverage-floor` (88). It only moves up.
 
 Lowest files at the first measurement: `server/runtime.rs` 44%, `staticserve.rs` 48%,
 `cli.rs` 68%, `server/deploy.rs` 73%.
