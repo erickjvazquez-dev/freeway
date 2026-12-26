@@ -34,6 +34,17 @@ struct ServerArgs {
     /// 0.0.0.0:443), with the certificates in <data-dir>/certs.
     #[arg(long, env = "FREEWAY_TLS_ADDR")]
     tls_addr: Option<String>,
+    /// Get and renew HTTPS certificates automatically: letsencrypt,
+    /// letsencrypt-staging, or the https:// address of another ACME directory.
+    /// Needs --tls-addr, and the apps' plain-HTTP address reachable on port 80.
+    #[arg(long, env = "FREEWAY_ACME", default_value = "off")]
+    acme: String,
+    /// A contact address for the certificate authority (expiry warnings).
+    #[arg(long, env = "FREEWAY_ACME_EMAIL")]
+    acme_email: Option<String>,
+    /// Trust this root certificate when talking to the ACME directory.
+    #[arg(long, env = "FREEWAY_ACME_CA_FILE")]
+    acme_ca_file: Option<PathBuf>,
     /// Apps are served at <service>.<project>.<base-domain>.
     #[arg(long, env = "FREEWAY_BASE_DOMAIN", default_value = "localhost")]
     base_domain: String,
@@ -266,6 +277,9 @@ fn main() {
                 max_connections: a.max_connections,
                 repo_poll_secs: a.repo_poll,
                 tls_addr: a.tls_addr,
+                acme: server::acme::directory_url(&a.acme).map_err(anyhow::Error::msg)?,
+                acme_email: a.acme_email,
+                acme_ca_file: a.acme_ca_file,
                 trusted_proxies: a.trusted_proxy,
                 stop_on_stdin_close: a.stop_on_stdin_close,
             }))

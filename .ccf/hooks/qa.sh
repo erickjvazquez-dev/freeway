@@ -172,4 +172,7 @@ done
   && echo "  ok   deleting the project removes its images, volumes, networks and containers" \
   || { echo "  FAIL after the delete: $left; before the run: images $images_before volumes $volumes_before networks $networks_before containers $containers_before"; fails=$((fails + 1)); }
 
+# Certificates from an ACME authority, against a test authority in a container.
+FREEWAY_BIN="$FREEWAY" ./.ccf/hooks/acme-qa.sh || fails=$((fails + 1))
+
 if [ "$fails" -eq 0 ]; then echo "QA: GREEN"; else echo "QA: RED — $fails check(s) failed"; cat "$WORK/server.log" | tail -20; exit 1; fi

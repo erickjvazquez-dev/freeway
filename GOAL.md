@@ -63,7 +63,7 @@ From my knowledge of Railway, not checked against its current documentation. "Ye
 | Config in the repository (railway.toml) | Partly: health check only |
 | Database templates | Partly: postgres, redis |
 | Custom domains | Yes, without TLS |
-| Automatic HTTPS for app domains | Partly: HTTPS is served (`--tls-addr`) with certificates you supply, picked by host name and reloaded on change; getting them automatically (ACME) is next |
+| Automatic HTTPS for app domains | Yes: certificates from Let's Encrypt or any ACME authority, renewed automatically (`--acme`); tested against a test authority, not yet against Let's Encrypt itself. No HTTP-to-HTTPS redirect yet; no wildcard certificates (needs DNS-01) |
 | Deploy on git push (GitHub) | Partly: the server checks each repository every minute and deploys a new commit; and `freeway webhook` gives a signed endpoint for instant deploys (GitHub signature format only) |
 | Preview environments per pull request | No |
 | Watch paths (skip deploys that change nothing that runs) | Yes, from `railway.toml` |
@@ -115,7 +115,8 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [x] A service deleted mid-deploy does not leave its app running (regression test).
 - [x] SEC-1 Variables are encrypted at rest (XChaCha20-Poly1305, key file beside the database, bound to their row).
 - [x] HTTPS listener (`--tls-addr`): certificates read from `<data-dir>/certs` by host name, wildcard one level, reloaded when the files change, mismatched key refused; apps see `x-forwarded-proto: https`. Tested with generated certificates. Uses rustls with ring (no post-quantum key exchange).
-- [ ] ACME: get and renew certificates automatically (HTTP-01), tested against a local ACME test server; redirect HTTP to HTTPS for hosts that have a certificate.
+- [x] ACME (`--acme`): certificates got and renewed over HTTP-01 for every served name, account kept, failed names retried after an hour, a new pair checked before it replaces the old one. `.ccf/hooks/acme-qa.sh` gets a real certificate from Pebble in a container and verifies the served chain with openssl. Not tested: Let's Encrypt itself (needs a public server), and a renewal over time (only the date rule is unit-tested).
+- [ ] HTTPS follow-ups: redirect HTTP to HTTPS for names that have a certificate; show https addresses in `freeway domain`/`status`; DNS-01 for wildcards; a certificate for the API/dashboard.
 - [x] Webhook: `POST /hooks/<service>` with a GitHub-style HMAC-SHA256 signature makes the server check that repository at once. Secret stored encrypted, shown once, replaceable, removable. Tested with GitHub's documented example signature. Not tested: a delivery from GitHub itself (this machine is not reachable from it). Not done: GitLab's token header.
 - [x] Watch paths: `watchPatterns` in `railway.toml` / `railway.json` decide whether a new commit is deployed. Only file lists are fetched to compare commits (1.7 s and 250 KB on the context-forge repository). If the comparison fails, the commit is deployed.
 - [x] A service with a repository is deployed again when its branch has a new commit (checked every 60 s, `--repo-poll`; unit-tested against a local repository). A commit whose build failed is not retried.

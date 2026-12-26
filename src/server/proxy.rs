@@ -183,6 +183,17 @@ async fn handle(
         .or_else(|| req.uri().host())
         .unwrap_or("")
         .to_string();
+    // A certificate authority checking that this server answers for a name.
+    if let Some(token) = req
+        .uri()
+        .path()
+        .strip_prefix("/.well-known/acme-challenge/")
+    {
+        let answer = st.challenges.lock().unwrap().get(token).cloned();
+        if let Some(answer) = answer {
+            return (StatusCode::OK, answer).into_response();
+        }
+    }
     let host = host_only(&raw_host);
     let port = st.routes.read().unwrap().get(&host).copied();
     let Some(port) = port else {
@@ -400,6 +411,48 @@ mod tests {
         let port = upstream().await;
         st.routes.write().unwrap().insert("app.test".into(), port);
         (dir, st)
+    }
+
+    #[tokio::test]
+    async fn a_certificate_check_in_progress_is_answered_and_nothing_else_is() {
+        let (_dir, st) = proxy_to_echo().await;
+        st.challenges
+            .lock()
+            .unwrap()
+            .insert("tok123".into(), "tok123.thumbprint".into());
+        let ask = |host: &'static str, path: &'static str| {
+            let st = st.clone();
+            async move {
+                through(
+                    &st,
+                    Request::get(path)
+                        .header("host", host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+            }
+        };
+        // Answered for any host name: the name being checked may not be routed yet.
+        for host in ["app.test", "not-routed.example.com"] {
+            let (status, _, body) = ask(host, "/.well-known/acme-challenge/tok123").await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::OK, "tok123.thumbprint")
+            );
+        }
+        // An unknown token goes to the app as any other request would.
+        let (status, _, body) = ask("app.test", "/.well-known/acme-challenge/other").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("/.well-known/acme-challenge/other"), "{body}");
+        let (status, _, _) = ask(
+            "not-routed.example.com",
+            "/.well-known/acme-challenge/other",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = ask("not-routed.example.com", "/.well-known/acme-challenge/").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

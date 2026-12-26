@@ -1,6 +1,7 @@
 //! The freeway server: API and dashboard on one port, the reverse proxy that
 //! serves deployed apps on another.
 
+pub mod acme;
 pub mod api;
 pub mod db;
 pub mod deploy;
@@ -38,6 +39,13 @@ pub struct Config {
     pub header_timeout_secs: u64,
     /// Open connections allowed per listener.
     pub max_connections: usize,
+    /// The ACME directory certificates are got from, if any.
+    pub acme: Option<String>,
+    /// A contact address given to the certificate authority.
+    pub acme_email: Option<String>,
+    /// A root certificate to trust when talking to the certificate authority
+    /// (for a private one).
+    pub acme_ca_file: Option<PathBuf>,
     /// Address that serves the apps over HTTPS, if any.
     pub tls_addr: Option<String>,
     /// Seconds between checks of repositories for new commits; 0 for never.
@@ -62,6 +70,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// The client the proxy forwards ordinary requests with.
     pub upstream: proxy::Upstream,
+    /// Answers to the certificate authority's checks in progress, by token.
+    pub challenges: Mutex<HashMap<String, String>>,
     /// Failed logins per client address.
     pub logins: api::LoginLimiter,
     /// One lock per service and environment, so its deployments run one at a time.
@@ -92,6 +102,7 @@ impl AppState {
                 .no_proxy()
                 .build()?,
             locks: Mutex::default(),
+            challenges: Mutex::default(),
             upstream: proxy::upstream_client(),
             logins: api::LoginLimiter::default(),
             cfg,
@@ -361,6 +372,14 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         }
         None => None,
     };
+    if let Some(directory) = st.cfg.acme.clone() {
+        if secure.is_some() {
+            println!("  Certificates       from {directory}, for every name an app is served at");
+            tokio::spawn(acme::run(st.clone(), directory));
+        } else {
+            eprintln!("warning: --acme does nothing without --tls-addr; no certificates will be requested");
+        }
+    }
     let limits = listen::Limits {
         header_read: std::time::Duration::from_secs(st.cfg.header_timeout_secs.max(1)),
         max_connections: st.cfg.max_connections.max(1),
@@ -410,6 +429,9 @@ pub mod testing {
             max_connections: 64,
             repo_poll_secs: 0,
             tls_addr: None,
+            acme: None,
+            acme_email: None,
+            acme_ca_file: None,
             trusted_proxies: Vec::new(),
             stop_on_stdin_close: false,
         }

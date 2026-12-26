@@ -70,7 +70,12 @@ impl CertStore {
                 return Some(cert.clone());
             }
         }
-        let cert = Arc::new(read_pair(&crt, &key).ok()?);
+        let Ok(cert) = read_pair(&crt, &key) else {
+            // Caught halfway through being replaced, or replaced by something
+            // unusable: what was served before is still better than nothing.
+            return self.cache.lock().unwrap().get(name).map(|(_, c)| c.clone());
+        };
+        let cert = Arc::new(cert);
         let mut cache = self.cache.lock().unwrap();
         if cache.len() >= MAX_CACHED {
             cache.clear();
