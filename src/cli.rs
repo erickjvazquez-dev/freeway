@@ -54,14 +54,26 @@ pub struct Client {
     http: reqwest::blocking::Client,
 }
 
+/// How long the CLI keeps an unused connection to the server before it opens
+/// a new one. A server closes connections that have been quiet for its header
+/// timeout (15 seconds unless changed), and a request sent on a connection the
+/// server has just closed fails. Packing a large folder is such a quiet time,
+/// so this is kept well under the server's limit.
+pub const CONNECTION_IDLE: Duration = Duration::from_secs(2);
+
+fn http_client(idle: Duration) -> reqwest::Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .pool_idle_timeout(idle)
+        .build()
+}
+
 impl Client {
     fn new(server: &str, token: &str) -> Result<Self> {
         Ok(Client {
             base: format!("{}/api/v1", server.trim_end_matches('/')),
             token: token.to_string(),
-            http: reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(60))
-                .build()?,
+            http: http_client(CONNECTION_IDLE)?,
         })
     }
 
@@ -793,6 +805,49 @@ mod tests {
             names,
             [".freewayignore", ".gitignore", "index.html", "sub/a.txt"]
         );
+    }
+
+    /// A server like freeway's, which closes a connection that has been quiet
+    /// for `quiet`. Returns its address.
+    fn quiet_closing_server(quiet: Duration) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tx.send(listener.local_addr().unwrap()).unwrap();
+                let app = axum::Router::new().route(
+                    "/api/v1/echo",
+                    axum::routing::post(|body: String| async move { body }),
+                );
+                let limits = crate::server::listen::Limits {
+                    header_read: quiet,
+                    max_connections: 16,
+                };
+                let _ = crate::server::listen::serve(listener, app, limits).await;
+            });
+        });
+        format!("http://{}", rx.recv().unwrap())
+    }
+
+    #[test]
+    fn a_request_after_a_quiet_time_does_not_use_a_closed_connection() {
+        let quiet = Duration::from_millis(400);
+        let server = quiet_closing_server(quiet);
+        let mut client = Client::new(&server, "t").unwrap();
+        // Scaled down: the client lets go of a connection sooner than the server does.
+        client.http = http_client(quiet / 4).unwrap();
+        for round in 0..3 {
+            let back: Value = client.post("/echo", &json!({ "round": round })).unwrap();
+            assert_eq!(back["round"], round);
+            // Longer than the server waits, as when a large folder is packed.
+            std::thread::sleep(quiet * 2);
+        }
+        // The real setting keeps the same order against the server's default.
+        assert!(CONNECTION_IDLE * 4 <= Duration::from_secs(15));
     }
 
     #[test]

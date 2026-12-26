@@ -20,6 +20,16 @@ decision or action from the owner and are not for the loop to settle.
 
 ## TOP PRIORITY
 
+### Real test: deploy context-forge with Freeway (owner, 2026-12-26)
+
+The owner's direction: deploy his own repos with Freeway, starting with `context-forge` (on Railway today), and iterate until Freeway matches or surpasses Railway. Gaps found on the way go here first.
+
+- [x] REAL-1 `freeway up` failed on the first try: the CLI reused a connection the server had closed while the folder was packed. The CLI now lets go of quiet connections after 2 s. Probe: 1 of 60 requests timed at the server's limit failed before, 0 of 60 after.
+- [ ] REAL-2 Get context-forge built and live on a local Freeway server (docker runtime). Blocked so far by TLS errors from this machine's network inside `docker build` (pip downloads); each retry keeps the built layers.
+- [ ] REAL-3 Read `railway.toml` (health check path and timeout, restart policy, watch patterns) so a Railway project deploys without retyping its settings.
+- [ ] REAL-4 Use the port a Dockerfile `EXPOSE`s when the service has no port set (context-forge listens on a fixed 8080, not `$PORT`). Unchecked: what Freeway does today.
+- [ ] REAL-5 `.freeway.json` appears as an untracked file in the app's repository; say so on `init` or keep the link outside the folder.
+
 
 - [ ] FLAKE-1 Seen once on Windows (2026-12-26): after a failed deploy the old version answered 502. Not reproduced in 52 further runs; the test now prints status and logs when it happens. Find the cause if it recurs.
 - [ ] COV-1 Coverage campaign. Floor 92 (CI on Linux 94.74%, Windows 93.37%, tests and container QA together). Left: `cli.rs` and the rest of `server/runtime.rs`.
