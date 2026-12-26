@@ -26,6 +26,19 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
+  containers:
+    # Real deployments on the docker runtime: a static site, a redis image,
+    # a Node app with variables, and the dashboard in a headless browser.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      QA_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: ./.ccf/hooks/qa.sh
+
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 15

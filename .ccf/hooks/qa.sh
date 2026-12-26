@@ -14,6 +14,8 @@ ROOT="$(pwd)"
 
 if ! docker info >/dev/null 2>&1; then
   echo "QA: SKIPPED — no container engine is running"
+  # Where the check is required (CI), a skip must not pass for a success.
+  [ -n "${QA_REQUIRE:-}" ] && exit 1
   exit 0
 fi
 

@@ -23,7 +23,9 @@ figure does not include.
 
 | 2026-12-26 | supervisor and clone tests | 89.92% (4,916 of 5,467) | 551 | direct tests of the app supervisor and of cloning a repository |
 
-The floor the gate and CI enforce is in `.ccf/coverage-floor` (89). It only moves up.
+| 2026-12-26 | go-live fix | 90.05% (4,975 of 5,525) | 550 | test of the go-live step |
+
+The floor the gate and CI enforce is in `.ccf/coverage-floor` (90). It only moves up.
 
 Lowest files at the first measurement: `server/runtime.rs` 44%, `staticserve.rs` 48%,
 `cli.rs` 68%, `server/deploy.rs` 73%.

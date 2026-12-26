@@ -17,6 +17,7 @@ for candidate in "/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" 
 done
 if [ -z "$BROWSER" ] || ! command -v node >/dev/null; then
   echo "DASHBOARD QA: SKIPPED — needs a Chromium-based browser and Node"
+  [ -n "${QA_REQUIRE:-}" ] && exit 1
   exit 0
 fi
 
