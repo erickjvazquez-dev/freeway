@@ -22,7 +22,7 @@ decision or action from the owner and are not for the loop to settle.
 
 
 - [ ] FLAKE-1 Seen once on Windows (2026-12-26): after a failed deploy the old version answered 502. Not reproduced in 52 further runs; the test now prints status and logs when it happens. Find the cause if it recurs.
-- [ ] COV-1 Coverage campaign. Done: the container QA is measured together with the tests (93.37% locally, floor still 90). Left: raise the floor once CI has reported its Linux figure; then `cli.rs` and the rest of `server/runtime.rs`.
+- [ ] COV-1 Coverage campaign. Floor 92 (CI on Linux 94.74%, Windows 93.37%, tests and container QA together). Left: `cli.rs` and the rest of `server/runtime.rs`.
 - [ ] PERF-1 Proxy speed. Done: hyper client instead of reqwest (likely 5–10% faster, see docs/quality.md). Left: measure on a quiet machine; look at per-request allocations (URL string, header copies); the proxy does each request twice, so the ceiling is about half of direct speed.
 
 
