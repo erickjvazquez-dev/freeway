@@ -478,15 +478,31 @@ impl Runtime {
         if let Some((volume, mount)) = &l.volume {
             c.args(["-v", &format!("{volume}:{mount}")]);
         }
-        for (k, v) in &l.env {
+        // Values are kept off the command line, which other users of the
+        // machine can read while the command runs.
+        let env = ContainerEnv::plan(&l.env);
+        let env_file = l.log.with_extension("env");
+        if !env.file.is_empty() {
+            crate::fsutil::write_private(&env_file, &env.file)
+                .map_err(|e| format!("could not write the variables: {e}"))?;
+            c.arg("--env-file").arg(&env_file);
+        }
+        for (k, v) in &env.inherited {
+            c.arg("-e").arg(k).env(k, v);
+        }
+        for (k, v) in &env.visible {
             c.arg("-e").arg(format!("{k}={v}"));
         }
         c.arg(&l.artifact);
         if let Some(start) = &l.start {
             c.args(["sh", "-c", start]);
         }
-        self.run_logged(c, &l.log, "container start", Duration::from_secs(300))
-            .await?;
+        let started = self
+            .run_logged(c, &l.log, "container start", Duration::from_secs(300))
+            .await;
+        // The engine has read the file by now; the values are not left on disk.
+        let _ = std::fs::remove_file(&env_file);
+        started?;
         self.follow_container(&l.dep_id, &l.log, true);
         Ok(())
     }
@@ -607,6 +623,76 @@ impl Runtime {
     }
 }
 
+/// The longest line the engine reads from a variables file is 64 KiB;
+/// anything near that goes another way.
+const ENV_FILE_LINE_LIMIT: usize = 32 * 1024;
+
+/// How each variable reaches a container.
+#[derive(Debug, Default, PartialEq)]
+struct ContainerEnv {
+    /// One `KEY=value` per line, given to the engine as a file only the
+    /// server's user can read.
+    file: String,
+    /// Values a line cannot hold (more than one line, or very long). The
+    /// engine's command gets them as its own environment and is told only
+    /// the name.
+    inherited: Vec<(String, String)>,
+    /// Such values under a name the engine's command reads for itself, like
+    /// `PATH`. These alone still go on the command line.
+    visible: Vec<(String, String)>,
+}
+
+impl ContainerEnv {
+    fn plan(env: &[(String, String)]) -> Self {
+        let mut plan = ContainerEnv::default();
+        for (k, v) in env {
+            let one_line = !v.contains(['\n', '\r']) && v.len() < ENV_FILE_LINE_LIMIT;
+            if one_line {
+                plan.file.push_str(&format!("{k}={v}\n"));
+            } else if changes_the_engine_command(k) {
+                plan.visible.push((k.clone(), v.clone()));
+            } else {
+                plan.inherited.push((k.clone(), v.clone()));
+            }
+        }
+        plan
+    }
+}
+
+/// True for a name that would change how the engine's own command behaves
+/// if it were set in that command's environment.
+fn changes_the_engine_command(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    const EXACT: [&str; 14] = [
+        "PATH",
+        "PATHEXT",
+        "HOME",
+        "USERPROFILE",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "NO_PROXY",
+        "ALL_PROXY",
+    ];
+    EXACT.contains(&name.as_str())
+        || name.ends_with("_PROXY")
+        || [
+            "DOCKER_",
+            "PODMAN_",
+            "CONTAINER_",
+            "XDG_",
+            "BUILDKIT_",
+            "COMPOSE_",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 /// The most times in a row a container may stop soon after starting.
 pub const MAX_FLAPS: u32 = 5;
 /// A container that ran this long before stopping starts the count again.
@@ -706,6 +792,42 @@ mod tests {
             text.starts_with("1234\n==> Log limit") && !text.contains('5'),
             "{text}"
         );
+    }
+
+    #[test]
+    fn container_variables_stay_off_the_command_line() {
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let key = "-----BEGIN KEY-----\nabc\n-----END KEY-----";
+        let long = "x".repeat(ENV_FILE_LINE_LIMIT);
+        let plan = ContainerEnv::plan(&[
+            pair("TOKEN", "s3cret value # not a comment"),
+            pair("EMPTY", ""),
+            pair("QUOTED", "\"kept as typed\""),
+            pair("PRIVATE_KEY", key),
+            pair("LONG", &long),
+            pair("CARRIAGE", "a\rb"),
+            pair("PATH", "/one\n/two"),
+            pair("https_proxy", "a\nb"),
+            pair("DOCKER_HOST", "tcp://elsewhere"),
+        ]);
+        assert_eq!(
+            plan.file,
+            "TOKEN=s3cret value # not a comment\nEMPTY=\nQUOTED=\"kept as typed\"\nDOCKER_HOST=tcp://elsewhere\n"
+        );
+        assert_eq!(
+            plan.inherited,
+            [
+                pair("PRIVATE_KEY", key),
+                pair("LONG", &long),
+                pair("CARRIAGE", "a\rb")
+            ]
+        );
+        // Only a value that fits no line, under a name the command reads itself.
+        assert_eq!(
+            plan.visible,
+            [pair("PATH", "/one\n/two"), pair("https_proxy", "a\nb")]
+        );
+        assert_eq!(ContainerEnv::plan(&[]), ContainerEnv::default());
     }
 
     #[test]

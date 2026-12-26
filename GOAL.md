@@ -35,8 +35,6 @@ decision or action from the owner and are not for the loop to settle.
 - [ ] Build cache and pruning of old images.
 - [ ] Stream logs (server-sent events) instead of polling; keep runtime logs bounded (rotation).
 - [ ] Health check for non-HTTP container services that is better than "stayed up 15 seconds".
-- [ ] Pass variables to containers without putting them on the `docker run` command line.
-- [ ] Streaming upload to disk instead of holding the tarball in memory.
 - [ ] More templates: mysql, mongodb, minio.
 - [ ] Roles: read-only and deploy-only tokens, per-project scope.
 - [ ] Metrics per service (requests, status codes, CPU, memory) in the dashboard.
@@ -62,6 +60,7 @@ decision or action from the owner and are not for the loop to settle.
 - [x] QA hooks: dashboard in a headless browser; static, Node and redis deploys on real containers.
 - [x] A service deleted mid-deploy does not leave its app running (regression test).
 - [x] SEC-1 Variables are encrypted at rest (XChaCha20-Poly1305, key file beside the database, bound to their row).
+- [x] Container variables are kept off the `docker run` command line (private file removed after start; values of several lines through the command's environment). Exception: a value of several lines under a name the engine command reads itself, such as `PATH`.
 - [x] Containers: one that stops five times in a row without running for a minute is marked crashed, removed and taken out of the proxy (checked in the container QA).
 - [x] Containers: output printed after the engine restarts a crashed container is kept in the logs, with a line saying it was restarted (checked in the container QA, which runs in CI).
 - [x] An app whose supervisor is killed outright is stopped by the server (from a process-id note the supervisor keeps) and started again, so nothing runs unwatched.

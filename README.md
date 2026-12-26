@@ -121,6 +121,10 @@ because it is plain HTTP and its token gives full control.
 - Variables are encrypted in the database. The key is the file `secret.key` in the data
   folder: back it up with the database, and keep it private. Without it the variables
   cannot be read. Someone who can read the whole data folder can read the variables.
+- Variables reach a container through a file only the server's user can read, removed as
+  soon as the container has started, or through the environment of the engine command.
+  They are not on its command line. Anyone allowed to use the container engine can still
+  read them with `docker inspect`; that access is equal to root on the machine.
 
 ## What is missing
 

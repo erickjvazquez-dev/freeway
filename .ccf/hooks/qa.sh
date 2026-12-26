@@ -71,7 +71,7 @@ console.log("boot " + process.pid + " " + Date.now());
 http.createServer((req, res) => {
   if (req.url === "/health") return res.end("ok");
   if (req.url === "/crash") { console.log("crashing on request"); process.exit(1); }
-  res.end(`greeting=${process.env.GREETING} redis=${process.env.REDIS_URL}`);
+  res.end(`greeting=${process.env.GREETING} redis=${process.env.REDIS_URL} lines=${(process.env.MULTI || "").split("\n").length} spaced=[${process.env.SPACED}]`);
 }).listen(process.env.PORT, "0.0.0.0");
 JS
 
@@ -94,10 +94,14 @@ echo "QA: node app with variables and a health check"
 (cd "$WORK/site" && "$FREEWAY" add api >/dev/null)
 (cd "$WORK/api" && "$FREEWAY" link qa api >/dev/null \
   && "$FREEWAY" set --healthcheck /health >/dev/null \
-  && "$FREEWAY" variables set GREETING=hola 'REDIS_URL=${{cache.REDIS_URL}}' >/dev/null \
+  && "$FREEWAY" variables set GREETING=hola 'REDIS_URL=${{cache.REDIS_URL}}' "MULTI=$(printf 'one\ntwo\nthree')" 'SPACED= "two  spaces" # kept ' >/dev/null \
   && "$FREEWAY" up >"$WORK/up3.log" 2>&1) || { fails=$((fails + 1)); tail -30 "$WORK/up3.log"; }
 check "node app sees its variable" api.qa.localhost / "greeting=hola"
 check "reference to another service resolves" api.qa.localhost / "redis=redis://cache:6379"
+check "a value of several lines arrives whole" api.qa.localhost / "lines=3"
+check "spaces, quotes and # arrive as typed" api.qa.localhost / 'spaced=[ "two  spaces" # kept ]'
+left_env="$(find "$WORK/data/logs" -name '*.env' | wc -l | tr -d ' ')"
+[ "$left_env" = "0" ] && echo "  ok   no variables file is left on disk" || { echo "  FAIL $left_env variables file(s) left on disk"; fails=$((fails + 1)); }
 
 echo "QA: a container that crashes"
 curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/crash" >/dev/null
