@@ -25,7 +25,9 @@ figure does not include.
 
 | 2026-12-26 | go-live fix | 90.05% (4,975 of 5,525) | 550 | test of the go-live step |
 
-The floor the gate and CI enforce is in `.ccf/coverage-floor` (90). It only moves up.
+| 2026-12-26 | health check, volume and redeploy test | 90.84% (5,120 of 5,636) | 516 | end-to-end test of health-check paths, volumes on the process runtime, redeploy by id |
+
+The floor the gate and CI enforce is in `.ccf/coverage-floor` (90). The measure moves by about 0.1 between runs and machines (a few lines depend on timing), so the floor is raised only when there is clear room above it. It only moves up.
 
 Lowest files at the first measurement: `server/runtime.rs` 44%, `staticserve.rs` 48%,
 `cli.rs` 68%, `server/deploy.rs` 73%.

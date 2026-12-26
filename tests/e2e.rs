@@ -987,3 +987,74 @@ fn apps_do_not_outlive_a_server_that_was_killed() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[test]
+fn health_checks_volumes_and_going_back_to_an_old_deployment() {
+    let s = Server::start();
+    s.login();
+    let app = s.app("web", &[("index.html", "one"), ("ok.html", "healthy")]);
+    s.ok(&app, &["init", "extras"]);
+    s.ok(&app, &["up"]);
+    let link: Value =
+        serde_json::from_str(&std::fs::read_to_string(app.join(".freeway.json")).unwrap()).unwrap();
+    let service = link["service"].as_str().unwrap().to_string();
+    let first = active_id(&s, "extras", "web");
+
+    // A health check path that answers lets the deployment go live; the
+    // service also gets a folder that outlives its deployments.
+    s.ok(
+        &app,
+        &["set", "--healthcheck", "/ok.html", "--volume", "/data"],
+    );
+    std::fs::write(app.join("index.html"), "two").unwrap();
+    let out = s.ok(&app, &["up"]);
+    assert!(out.contains("Live at"), "{out}");
+    assert_eq!(s.site("web.extras.localhost", "/").1, "two");
+    let volume = s
+        .data()
+        .join("volumes")
+        .join(format!("{service}-production"));
+    assert!(volume.is_dir(), "no volume folder at {}", volume.display());
+
+    // The build of a replaced deployment is removed (on Windows a moment
+    // later, once its process has let go of the folder). After that, going
+    // back to it is refused with a reason, and the current version keeps serving.
+    let old_build = s.data().join("builds").join(&first);
+    let started = Instant::now();
+    while old_build.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the replaced build was never removed"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = s.cli(&app, &["deploy", &first]);
+    let text = printed(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("no longer stored"), "{text}");
+    assert_eq!(s.site("web.extras.localhost", "/").1, "two");
+
+    // Deploying the current build again by id works, and keeps the volume.
+    let second = active_id(&s, "extras", "web");
+    let out = s.ok(&app, &["deploy", &second]);
+    assert!(out.contains("Live at"), "{out}");
+    assert_ne!(active_id(&s, "extras", "web"), second);
+    assert_eq!(s.site("web.extras.localhost", "/").1, "two");
+    assert!(volume.is_dir());
+
+    // Unknown ids are an error, not a crash.
+    assert!(!s.cli(&app, &["deploy", "no-such-id"]).status.success());
+}
+
+/// The id of a service's active deployment.
+fn active_id(s: &Server, project: &str, service: &str) -> String {
+    let (_, detail) = s.api("GET", &format!("/projects/{project}"), None);
+    detail["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["service"]["name"] == service)
+        .and_then(|x| x["active"]["id"].as_str())
+        .unwrap_or_else(|| panic!("no active deployment for {service}: {detail}"))
+        .to_string()
+}

@@ -29,6 +29,7 @@ decision or action from the owner and are not for the loop to settle.
 
 ## Next
 
+- [ ] Rollback: keep the last few builds of a service so `freeway deploy <id>` can go back to them. Today a replaced build is deleted, so going back only works for the moment before the cleanup.
 - [ ] TLS on the proxy with automatic certificates (ACME).
 - [ ] Deploy on git push: webhook endpoint per service, with a shared secret.
 - [ ] Restart policy for the process runtime (restart a crashed app with backoff).
