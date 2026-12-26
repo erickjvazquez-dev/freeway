@@ -58,6 +58,12 @@ CREATE TABLE IF NOT EXISTS repo_heads(
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
   sha TEXT NOT NULL,
   PRIMARY KEY(service_id, environment_id));
+CREATE TABLE IF NOT EXISTS crons(
+  id TEXT PRIMARY KEY,
+  service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+  environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  schedule TEXT NOT NULL, command TEXT NOT NULL,
+  last_run INTEGER, last_ok INTEGER, last_output TEXT);
 CREATE TABLE IF NOT EXISTS webhooks(
   service_id TEXT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,
   secret TEXT NOT NULL);
@@ -119,6 +125,19 @@ fn deployment_row(r: &Row) -> R<Deployment> {
         error: r.get(7)?,
         created_at: r.get(8)?,
         finished_at: r.get(9)?,
+    })
+}
+
+fn cron_row(r: &Row) -> R<Cron> {
+    Ok(Cron {
+        id: r.get(0)?,
+        service_id: r.get(1)?,
+        environment_id: r.get(2)?,
+        schedule: r.get(3)?,
+        command: r.get(4)?,
+        last_run: r.get(5)?,
+        last_ok: r.get(6)?,
+        last_output: r.get(7)?,
     })
 }
 
@@ -661,6 +680,77 @@ impl Db {
         self.c().execute(
             "UPDATE repo_heads SET watch=? WHERE service_id=? AND environment_id=?",
             params![json, service_id, env_id],
+        )?;
+        Ok(())
+    }
+
+    // Commands run on a schedule.
+
+    pub fn crons(&self, service_id: &str, env_id: &str) -> R<Vec<Cron>> {
+        self.list(
+            "SELECT id,service_id,environment_id,schedule,command,last_run,last_ok,last_output
+             FROM crons WHERE service_id=? AND environment_id=? ORDER BY rowid",
+            [service_id, env_id],
+            cron_row,
+        )
+    }
+
+    pub fn all_crons(&self) -> R<Vec<Cron>> {
+        self.list(
+            "SELECT id,service_id,environment_id,schedule,command,last_run,last_ok,last_output
+             FROM crons ORDER BY rowid",
+            [],
+            cron_row,
+        )
+    }
+
+    pub fn add_cron(
+        &self,
+        service_id: &str,
+        env_id: &str,
+        schedule: &str,
+        command: &str,
+    ) -> R<Cron> {
+        let cron = Cron {
+            id: new_id(),
+            service_id: service_id.into(),
+            environment_id: env_id.into(),
+            schedule: schedule.into(),
+            command: command.into(),
+            last_run: None,
+            last_ok: None,
+            last_output: None,
+        };
+        self.c().execute(
+            "INSERT INTO crons(id,service_id,environment_id,schedule,command) VALUES(?,?,?,?,?)",
+            params![
+                cron.id,
+                cron.service_id,
+                cron.environment_id,
+                cron.schedule,
+                cron.command
+            ],
+        )?;
+        Ok(cron)
+    }
+
+    pub fn delete_cron(&self, id: &str) -> R<usize> {
+        self.c().execute("DELETE FROM crons WHERE id=?", [id])
+    }
+
+    /// Note that a run has started; its result is not known yet.
+    pub fn cron_started(&self, id: &str, when: i64) -> R<()> {
+        self.c().execute(
+            "UPDATE crons SET last_run=?, last_ok=NULL, last_output=NULL WHERE id=?",
+            params![when, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn cron_finished(&self, id: &str, ok: bool, output: &str) -> R<()> {
+        self.c().execute(
+            "UPDATE crons SET last_ok=?, last_output=? WHERE id=?",
+            params![ok, output, id],
         )?;
         Ok(())
     }

@@ -1364,6 +1364,32 @@ fn a_pre_deploy_command_runs_before_the_new_version_and_can_stop_it() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
 
+    // Schedules: added, listed, checked, removed.
+    assert!(s.ok(&app, &["cron"]).contains("No schedules"));
+    let out = s.ok(
+        &app,
+        &["cron", "add", "0  3 * * *", "--", "echo", "nightly job"],
+    );
+    assert!(
+        out.contains("0 3 * * * (UTC) runs echo 'nightly job'"),
+        "{out}"
+    );
+    let id = out
+        .split_whitespace()
+        .nth(2)
+        .unwrap()
+        .trim_end_matches(':')
+        .to_string();
+    let out = s.ok(&app, &["cron"]);
+    assert!(out.contains(&id) && out.contains("not run yet"), "{out}");
+    for bad in ["every day", "61 * * * *", "* * * *"] {
+        let out = s.cli(&app, &["cron", "add", bad, "--", "echo", "x"]);
+        assert!(!out.status.success(), "{bad}");
+    }
+    assert!(!s.cli(&app, &["cron", "remove", "nope"]).status.success());
+    s.ok(&app, &["cron", "remove", &id]);
+    assert!(s.ok(&app, &["cron"]).contains("No schedules"));
+
     // A service that is not running has nothing to run a command in.
     s.ok(&app, &["down"]);
     let out = s.cli(&app, &["run", "echo", "x"]);

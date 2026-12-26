@@ -960,6 +960,58 @@ async fn delete_domain(State(st): St, Path(id): Path<String>) -> Res<Value> {
     Ok(Json(json!({ "deleted": id })))
 }
 
+// Commands on a schedule.
+
+#[derive(Deserialize)]
+struct CronInput {
+    schedule: String,
+    command: String,
+}
+
+async fn list_crons(
+    State(st): St,
+    Path(id): Path<String>,
+    Query(q): Query<EnvQuery>,
+) -> Res<Vec<crate::model::Cron>> {
+    let svc = service(&st, &id)?;
+    let env = environment(&st, &svc.project_id, &q)?;
+    Ok(Json(st.db.crons(&svc.id, &env.id)?))
+}
+
+async fn add_cron(
+    State(st): St,
+    Path(id): Path<String>,
+    Query(q): Query<EnvQuery>,
+    Json(input): Json<CronInput>,
+) -> Res<crate::model::Cron> {
+    let svc = service(&st, &id)?;
+    let env = environment(&st, &svc.project_id, &q)?;
+    crate::schedule::Schedule::parse(&input.schedule).map_err(bad)?;
+    validate::command(&input.command).map_err(bad)?;
+    if st.db.crons(&svc.id, &env.id)?.len() >= 50 {
+        return Err(bad("a service can have at most 50 schedules"));
+    }
+    // Stored tidied, so two spellings of one schedule look the same.
+    let schedule = input
+        .schedule
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(Json(st.db.add_cron(
+        &svc.id,
+        &env.id,
+        &schedule,
+        &input.command,
+    )?))
+}
+
+async fn delete_cron(State(st): St, Path(id): Path<String>) -> Res<Value> {
+    if st.db.delete_cron(&id)? == 0 {
+        return Err(missing("schedule"));
+    }
+    Ok(Json(json!({ "deleted": id })))
+}
+
 // Unauthenticated pages.
 
 async fn health() -> Json<Value> {
@@ -1019,6 +1071,8 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/services/{id}/deployments", get(list_deployments))
         .route("/services/{id}/domains", get(list_domains).post(add_domain))
         .route("/domains/{id}", delete(delete_domain))
+        .route("/services/{id}/crons", get(list_crons).post(add_cron))
+        .route("/crons/{id}", delete(delete_cron))
         .route("/deployments/{id}", get(get_deployment))
         .route("/deployments/{id}/logs", get(get_logs))
         .route("/deployments/{id}/redeploy", post(redeploy))

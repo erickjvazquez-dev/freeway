@@ -28,6 +28,7 @@ and the command-line client. It stores everything in one SQLite file.
 - **Automatic HTTPS**: `freeway server --tls-addr 0.0.0.0:443 --proxy-addr 0.0.0.0:80 --acme letsencrypt` gets a certificate for every name an app is served at and renews it in the last third of its life. The name must point at the server and port 80 must reach it (the HTTP-01 check). `--acme` also takes `letsencrypt-staging` or the address of any ACME directory; `--acme-ca-file` trusts a private one. A name that fails is tried again an hour later. Once a name has a certificate, plain-HTTP requests for it are sent on to HTTPS (`--keep-http` turns that off), and `freeway status` and `freeway domain` show its `https://` address.
 - **Or your own certificates**: put `<host>.crt` (certificate chain) and `<host>.key` in `<data-dir>/certs`; `_.example.com.crt` covers every name one level under `example.com`. A replaced pair is picked up without a restart.
 - **Limits and usage**: `freeway set --memory 512 --cpus 1` caps what a service may use (containers only; swap is capped with memory, so the limit is a real one), and `freeway stats` shows what it is using against that limit.
+- **Scheduled commands**: `freeway cron add "0 3 * * *" -- npm run cleanup` runs a command in the service every night at 03:00 UTC, with its variables and volume. `freeway cron` lists them with how each last went, and the end of the output of one that failed. A command still running when its next turn comes is not started twice.
 - **Coming from Railway**: the health check path and timeout in `railway.toml` or `railway.json`, and the port a `Dockerfile` exposes, are used unless the service sets its own. So are its `startCommand`, its `watchPatterns`, and its `preDeployCommand`, which is run in the new build before it takes over (a database migration, say): if it fails, the deployment fails and the old version keeps serving.
 - **Restarts**: on the process runtime, an app that exits on its own is started again (after 1, 2, 4, 8, 16 seconds); after five exits in a row it is marked crashed.
 - **Templates**: `freeway add db --template postgres` (also `redis`).
@@ -82,6 +83,7 @@ freeway variables [set K=V ... | unset K ...]
 freeway set --start CMD --build CMD --port N --healthcheck /path --volume /data --memory MiB --cpus N
 freeway stats                      processor and memory in use right now
 freeway run -- CMD                 run one command in the live build, with its variables and volume
+freeway cron [add "0 3 * * *" -- CMD | remove ID]   commands on a schedule (UTC)
 freeway domain [host] [--remove]   show addresses, attach or detach a custom domain
 freeway environment [name]         list environments, or switch (creates it if new)
 freeway token list|create|revoke   manage API tokens (a new token is shown once)

@@ -149,6 +149,19 @@ enum VarCmd {
 }
 
 #[derive(Subcommand)]
+enum CronCmd {
+    /// Run a command in the service on a schedule (five cron fields, UTC):
+    /// freeway cron add "0 3 * * *" -- npm run cleanup
+    Add {
+        schedule: String,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Remove a schedule by its id
+    Remove { id: String },
+}
+
+#[derive(Subcommand)]
 enum TokenCmd {
     /// List the tokens that can use this server
     List,
@@ -253,6 +266,11 @@ enum Cmd {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// List the linked service's scheduled commands, or change them.
+    Cron {
+        #[command(subcommand)]
+        cmd: Option<CronCmd>,
+    },
     /// Show what the linked service is using right now.
     Stats,
     /// Stop the linked service.
@@ -351,6 +369,11 @@ fn main() {
         Cmd::Set { flags } => ctx().and_then(|c| cli::set(&c, flags.into())),
         Cmd::Webhook { remove } => ctx().and_then(|c| cli::webhook(&c, remove)),
         Cmd::Run { command } => ctx().and_then(|c| cli::run(&c, command)),
+        Cmd::Cron { cmd } => ctx().and_then(|c| match cmd {
+            None => cli::cron_list(&c),
+            Some(CronCmd::Add { schedule, command }) => cli::cron_add(&c, schedule, command),
+            Some(CronCmd::Remove { id }) => cli::cron_remove(&c, id),
+        }),
         Cmd::Stats => ctx().and_then(|c| cli::stats(&c)),
         Cmd::Down => ctx().and_then(|c| cli::down(&c)),
         Cmd::Environment { name } => cli::environment(name),

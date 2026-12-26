@@ -43,6 +43,24 @@ pub struct Service {
     pub cpu_milli: Option<u32>,
 }
 
+/// A command run in a service on a schedule.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Cron {
+    pub id: String,
+    pub service_id: String,
+    pub environment_id: String,
+    /// Five cron fields, in UTC.
+    pub schedule: String,
+    pub command: String,
+    /// When it last started, in seconds since 1970.
+    pub last_run: Option<i64>,
+    /// How that run ended; empty while it is still going.
+    pub last_ok: Option<bool>,
+    /// The end of what that run printed.
+    #[serde(default)]
+    pub last_output: Option<String>,
+}
+
 /// What a running service is using right now.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Usage {

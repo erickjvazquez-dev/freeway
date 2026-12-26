@@ -773,6 +773,75 @@ pub fn run(ctx: &Ctx, command: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+/// List the linked service's scheduled commands with how each last went.
+pub fn cron_list(ctx: &Ctx) -> Result<()> {
+    let crons: Vec<crate::model::Cron> =
+        ctx.client
+            .get(&format!("/services/{}/crons{}", ctx.service()?, ctx.q()))?;
+    if crons.is_empty() {
+        println!("No schedules. Add one with: freeway cron add \"0 3 * * *\" -- <command>");
+        return Ok(());
+    }
+    for cron in crons {
+        let last = match (cron.last_run, cron.last_ok) {
+            (None, _) => "not run yet".to_string(),
+            (Some(_), None) => "running".to_string(),
+            (Some(at), Some(ok)) => format!(
+                "{} {} ago",
+                if ok { "ok" } else { "FAILED" },
+                ago(crate::server::db::now() - at)
+            ),
+        };
+        println!(
+            "{}  {:<15} {}  ({last})",
+            cron.id, cron.schedule, cron.command
+        );
+        if cron.last_ok == Some(false) {
+            for line in cron
+                .last_output
+                .as_deref()
+                .unwrap_or_default()
+                .lines()
+                .rev()
+                .take(5)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                println!("    {line}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ago(seconds: i64) -> String {
+    match seconds.max(0) {
+        s if s < 120 => format!("{s} s"),
+        s if s < 7200 => format!("{} min", s / 60),
+        s if s < 172_800 => format!("{} h", s / 3600),
+        s => format!("{} days", s / 86_400),
+    }
+}
+
+pub fn cron_add(ctx: &Ctx, schedule: String, command: Vec<String>) -> Result<()> {
+    let made: crate::model::Cron = ctx.client.post(
+        &format!("/services/{}/crons{}", ctx.service()?, ctx.q()),
+        &json!({ "schedule": schedule, "command": shell_line(&command) }),
+    )?;
+    println!(
+        "Added schedule {}: {} (UTC) runs {}",
+        made.id, made.schedule, made.command
+    );
+    Ok(())
+}
+
+pub fn cron_remove(ctx: &Ctx, id: String) -> Result<()> {
+    let _: Value = ctx.client.delete(&format!("/crons/{id}"))?;
+    println!("Removed.");
+    Ok(())
+}
+
 fn mib(bytes: u64) -> String {
     let mib = bytes as f64 / (1024.0 * 1024.0);
     if mib >= 1024.0 {

@@ -114,6 +114,9 @@ limits="$(docker inspect "$api_container" --format '{{.HostConfig.Memory}} {{.Ho
 stats="$(cd "$WORK/api" && "$FREEWAY" stats 2>&1)"
 echo "$stats" | grep -q "of 96 MiB" && echo "$stats" | grep -q "% of one core" \
   && echo "  ok   usage is reported against the limit" || { echo "  FAIL usage: $stats"; fails=$((fails + 1)); }
+# A command on a schedule: added now, checked at the end of the run.
+(cd "$WORK/api" && "$FREEWAY" cron add "* * * * *" -- node -e 'console.log("cron sees " + process.env.GREETING)' >/dev/null) || { echo "  FAIL the schedule could not be added"; fails=$((fails + 1)); }
+cron_added=$(date +%s)
 ran="$(cd "$WORK/api" && "$FREEWAY" run -- node -e 'console.log("run sees " + process.env.GREETING)' 2>&1)"
 echo "$ran" | grep -q "run sees hola" && echo "  ok   a one-off command runs in the service's image with its variables" || { echo "  FAIL one-off command: $ran"; fails=$((fails + 1)); }
 (cd "$WORK/api" && "$FREEWAY" run -- exit 7 >/dev/null 2>&1) && { echo "  FAIL a failing one-off command was reported as a success"; fails=$((fails + 1)); } || echo "  ok   a failing one-off command is reported as failed"
@@ -157,6 +160,16 @@ done
 (cd "$WORK/site" && "$FREEWAY" status)
 left="$(docker ps --filter label=freeway=1 -q | wc -l | tr -d ' ')"
 [ "$left" = "$((containers_before + 3))" ] && echo "  ok   exactly one container per service" || { echo "  FAIL expected $((containers_before + 3)) containers, found $left"; fails=$((fails + 1)); }
+
+echo "QA: a command on a schedule"
+# It fires at the next minute and is noticed within 30 s of that.
+while [ $(( $(date +%s) - cron_added )) -lt 100 ]; do
+  (cd "$WORK/api" && "$FREEWAY" cron) | grep -q "(ok " && break
+  sleep 3
+done
+crons="$(cd "$WORK/api" && "$FREEWAY" cron 2>&1)"
+echo "$crons" | grep -q "(ok " && echo "  ok   the scheduled command ran in the service and succeeded" || { echo "  FAIL schedule: $crons"; fails=$((fails + 1)); }
+(cd "$WORK/api" && "$FREEWAY" cron remove "$(echo "$crons" | head -1 | cut -d' ' -f1)" >/dev/null) || fails=$((fails + 1))
 
 echo "QA: nothing piles up in the engine"
 site_id="$(sed -n 's/.*"service": *"\([^"]*\)".*/\1/p' "$WORK/site/.freeway.json")"
