@@ -63,8 +63,10 @@ cat >"$WORK/api/package.json" <<'JSON'
 JSON
 cat >"$WORK/api/server.js" <<'JS'
 const http = require("http");
+console.log("boot " + process.pid + " " + Date.now());
 http.createServer((req, res) => {
   if (req.url === "/health") return res.end("ok");
+  if (req.url === "/crash") { console.log("crashing on request"); process.exit(1); }
   res.end(`greeting=${process.env.GREETING} redis=${process.env.REDIS_URL}`);
 }).listen(process.env.PORT, "0.0.0.0");
 JS
@@ -92,6 +94,18 @@ echo "QA: node app with variables and a health check"
   && "$FREEWAY" up >"$WORK/up3.log" 2>&1) || { fails=$((fails + 1)); tail -30 "$WORK/up3.log"; }
 check "node app sees its variable" api.qa.localhost / "greeting=hola"
 check "reference to another service resolves" api.qa.localhost / "redis=redis://cache:6379"
+
+echo "QA: a container that crashes"
+curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/crash" >/dev/null
+back=0
+for _ in $(seq 1 60); do
+  sleep 0.5
+  curl -s --max-time 5 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/health" | grep -q "^ok$" && { back=1; break; }
+done
+[ "$back" = "1" ] && echo "  ok   the engine started it again" || { echo "  FAIL the crashed container did not come back"; fails=$((fails + 1)); }
+sleep 3
+boots="$(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null | grep -c "^boot ")"
+[ "$boots" = "2" ] && echo "  ok   output after the restart is in the logs" || { echo "  FAIL wanted 2 boot lines in the logs, found $boots"; (cd "$WORK/api" && "$FREEWAY" logs | tail -8); fails=$((fails + 1)); }
 
 (cd "$WORK/site" && "$FREEWAY" status)
 left="$(docker ps --filter label=freeway=1 -q | wc -l | tr -d ' ')"

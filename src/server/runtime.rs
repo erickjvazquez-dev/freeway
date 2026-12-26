@@ -335,20 +335,44 @@ impl Runtime {
 
     /// Docker only: copy a running container's output into its log from now on.
     pub fn follow_container(&self, dep_id: &str, log: &Path, from_start: bool) {
-        let mut follow = Command::new(&self.cli);
-        follow.args(["logs", "-f"]);
-        if !from_start {
-            follow.args(["--tail", "0"]);
-        }
-        follow.arg(container_name(dep_id));
-        piped(&mut follow);
-        // Ends by itself when the container is removed.
-        if let Ok(mut child) = follow.spawn() {
-            capture(&mut child, log, self.max_log_bytes);
-            tokio::spawn(async move {
+        let (cli, name, log, limit) = (
+            self.cli.clone(),
+            container_name(dep_id),
+            log.to_path_buf(),
+            self.max_log_bytes,
+        );
+        tokio::spawn(async move {
+            // The copy ends whenever the container stops. The engine starts a
+            // crashed container again, so the copy is picked up from where it
+            // ended, until the container is removed.
+            let mut since: Option<String> = (!from_start).then(now_stamp);
+            loop {
+                let mut follow = Command::new(&cli);
+                follow.args(["logs", "-f"]);
+                if let Some(since) = &since {
+                    follow.args(["--since", since]);
+                }
+                follow.arg(&name);
+                piped(&mut follow);
+                let Ok(mut child) = follow.spawn() else {
+                    return;
+                };
+                capture(&mut child, &log, limit);
                 let _ = child.wait().await;
-            });
-        }
+                since = Some(now_stamp());
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                match restart_count(&cli, &name).await {
+                    Some(n) => logline(
+                        &log,
+                        &format!(
+                            "==> The container stopped. The engine starts it again (restart {n})."
+                        ),
+                    ),
+                    // Removed: there is nothing more to copy.
+                    None => return,
+                }
+            }
+        });
     }
 
     pub fn is_docker(&self) -> bool {
@@ -573,6 +597,32 @@ impl Runtime {
     }
 }
 
+/// The time now, in the form the engine's `logs --since` takes.
+fn now_stamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}.{:09}", now.as_secs(), now.subsec_nanos())
+}
+
+/// How often the engine has restarted a container, or `None` if it is gone.
+async fn restart_count(cli: &str, name: &str) -> Option<u64> {
+    let out = Command::new(cli)
+        .args(["inspect", "-f", "{{.RestartCount}}", name])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(30), out)
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 /// Stop one app and wait until it is gone.
 async fn end(mut proc: Proc) {
     // Closing its input tells the supervisor to stop the app.
@@ -628,6 +678,16 @@ mod tests {
             text.starts_with("1234\n==> Log limit") && !text.contains('5'),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_restart_count_of_a_missing_container_is_none() {
+        // No engine, or no such container: either way there is nothing to follow.
+        assert_eq!(restart_count("no-such-container-cli", "x").await, None);
+        let stamp = now_stamp();
+        let (secs, nanos) = stamp.split_once('.').unwrap();
+        assert!(secs.parse::<u64>().unwrap() > 1_700_000_000);
+        assert_eq!(nanos.len(), 9);
     }
 
     #[tokio::test]
