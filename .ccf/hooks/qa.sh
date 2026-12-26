@@ -178,6 +178,9 @@ copies_of_api() {
 }
 hosts_seen() { for _ in $(seq 1 "$1"); do curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" | sed 's/ .*//'; echo; done | grep host= | sort -u | wc -l | tr -d ' '; }
 (cd "$WORK/api" && "$FREEWAY" set --replicas 2 >/dev/null && "$FREEWAY" deploy >"$WORK/up5.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up5.log"; }
+# The deploy command returns when the new version is live; the one it
+# replaced is stopped just after, so give that a moment.
+for _ in $(seq 1 20); do [ "$(copies_of_api "" | wc -l | tr -d ' ')" = "2" ] && break; sleep 0.5; done
 [ "$(copies_of_api "" | wc -l | tr -d ' ')" = "2" ] && echo "  ok   two containers run, and the old one is gone" || { echo "  FAIL copies running: $(copies_of_api "" | tr '\n' ' ')"; fails=$((fails + 1)); }
 seen="$(hosts_seen 6)"
 [ "$seen" = "2" ] && echo "  ok   requests are shared between the copies" || { echo "  FAIL requests reached $seen copies, wanted 2"; fails=$((fails + 1)); }
@@ -187,6 +190,7 @@ docker stop "$(copies_of_api "" | tail -1)" >/dev/null 2>&1
 bad=0; for _ in $(seq 1 6); do curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" | grep -q "greeting=hola" || bad=$((bad + 1)); done
 [ "$bad" = "0" ] && echo "  ok   with one copy stopped every request is still answered" || { echo "  FAIL $bad of 6 requests failed with one copy stopped"; fails=$((fails + 1)); }
 (cd "$WORK/api" && "$FREEWAY" set --replicas 1 >/dev/null && "$FREEWAY" deploy >"$WORK/up6.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up6.log"; }
+for _ in $(seq 1 20); do [ "$(copies_of_api -a | wc -l | tr -d ' ')" = "1" ] && break; sleep 0.5; done
 left_copies="$(copies_of_api -a | wc -l | tr -d ' ')"
 [ "$left_copies" = "1" ] && echo "  ok   back to one copy, and the stopped one was removed too" || { echo "  FAIL $left_copies api containers left, wanted 1"; fails=$((fails + 1)); }
 
