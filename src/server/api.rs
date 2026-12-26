@@ -1,6 +1,6 @@
 //! The HTTP API. Everything under `/api/v1` needs a bearer token.
 
-use super::{db, deploy, hash_token, AppState};
+use super::{db, deploy, hash_token, runtime, AppState};
 use crate::{model::*, validate};
 use axum::{
     body::Body,
@@ -356,6 +356,17 @@ async fn delete_project(State(st): St, Path(key): Path<String>) -> Res<Value> {
         deploy::stop_service(&st, &svc.id, None).await;
         remove_service_files(&st, &svc.id)?;
     }
+    let networks = st
+        .db
+        .environments(&proj.id)?
+        .iter()
+        .map(|e| runtime::network_name(&proj.id, &e.name))
+        .collect();
+    {
+        let st = st.clone();
+        // After the containers are gone; a network in use is left by the engine.
+        tokio::spawn(async move { st.runtime.remove("network", networks).await });
+    }
     st.db.delete_project(&proj.id)?;
     st.rebuild_routes();
     Ok(Json(json!({ "deleted": proj.name })))
@@ -481,9 +492,48 @@ async fn update_service(
 
 /// Delete the stored builds and logs of a service that is being deleted.
 /// Logs can hold whatever the app printed, so they must not outlive it.
+/// Remove everything a service leaves on the machine: logs, builds, images
+/// and its volumes, so deleting a service deletes its data. Called once its
+/// apps have been stopped.
 fn remove_service_files(st: &Arc<AppState>, service_id: &str) -> Result<(), ApiError> {
     let mut stuck = Vec::new();
-    for dep_id in st.db.deployment_ids(service_id)? {
+    let ids = st.db.deployment_ids(service_id)?;
+    let envs: Vec<String> = match st.db.service(service_id)? {
+        Some(svc) => st
+            .db
+            .environments(&svc.project_id)?
+            .into_iter()
+            .map(|e| e.name)
+            .collect(),
+        None => Vec::new(),
+    };
+    for env in &envs {
+        // The process runtime keeps a volume as a folder.
+        let dir = st
+            .cfg
+            .data_dir
+            .join("volumes")
+            .join(format!("{service_id}-{env}"));
+        if dir.exists() && std::fs::remove_dir_all(&dir).is_err() {
+            stuck.push(dir);
+        }
+    }
+    {
+        let (st, service_id) = (st.clone(), service_id.to_string());
+        let images = ids
+            .iter()
+            .map(|id| runtime::image_tag(&service_id, id))
+            .collect();
+        let volumes = envs
+            .iter()
+            .map(|env| runtime::volume_name(&service_id, env))
+            .collect();
+        tokio::spawn(async move {
+            st.runtime.remove("image", images).await;
+            st.runtime.remove("volume", volumes).await;
+        });
+    }
+    for dep_id in ids {
         let _ = std::fs::remove_file(st.log_path(&dep_id));
         let _ = std::fs::remove_file(st.derived_path(&dep_id));
         let dir = st.build_dir(&dep_id);

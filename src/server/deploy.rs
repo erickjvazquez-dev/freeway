@@ -165,7 +165,7 @@ async fn launch(
         let volume = svc
             .volume_path
             .clone()
-            .map(|mount| (format!("freeway-{}-{}", svc.id, env.name), mount));
+            .map(|mount| (super::runtime::volume_name(&svc.id, &env.name), mount));
         (
             artifact.to_string(),
             svc.start_command.clone(),
@@ -210,7 +210,7 @@ async fn launch(
             env: envs,
             host_port,
             internal_port,
-            network: format!("freeway-{}-{}", proj.id, env.name),
+            network: super::runtime::network_name(&proj.id, &env.name),
             alias: svc.name.clone(),
             volume,
             log: st.log_path(&dep.id),
@@ -307,11 +307,26 @@ pub async fn stop_in_flight(st: &AppState, service_id: &str) {
 /// Replaced builds kept per service, so a deployment can be rolled back.
 pub const BUILDS_KEPT: usize = 3;
 
-fn prune_builds(st: &AppState, service_id: &str) {
+fn prune_builds(st: &Arc<AppState>, service_id: &str) {
     // If the list cannot be read, remove nothing rather than everything.
     let Ok(keep) = st.db.artifacts_to_keep(service_id, BUILDS_KEPT) else {
         return;
     };
+    if st.runtime.is_docker() {
+        // An image is what a container build leaves behind. Without this
+        // every deploy would add one, and images are large.
+        let old: Vec<String> = st
+            .db
+            .deployment_ids(service_id)
+            .unwrap_or_default()
+            .iter()
+            .map(|id| super::runtime::image_tag(service_id, id))
+            .filter(|tag| !keep.contains(tag))
+            .collect();
+        let st = st.clone();
+        tokio::spawn(async move { st.runtime.remove("image", old).await });
+        return;
+    }
     let mut stuck = Vec::new();
     for id in st.db.deployment_ids(service_id).unwrap_or_default() {
         let dir = st.build_dir(&id);
@@ -416,7 +431,7 @@ async fn pipeline(
                     }
                     None => src.join("Dockerfile"),
                 };
-                let tag = format!("freeway/{}:{}", svc.id, dep.id);
+                let tag = super::runtime::image_tag(&svc.id, &dep.id);
                 logline(&log, "==> Building the image");
                 let built = st.runtime.build_image(&src, &dockerfile, &tag, &log).await;
                 let _ = std::fs::remove_dir_all(&src);

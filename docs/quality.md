@@ -127,6 +127,21 @@ overlapping on every measure. No gain, so the first two were not kept. The
 third (never use a proxy from the environment to reach an app) was kept as a
 correctness fix, not a speed one.
 
+### 2026-12-26, a real app: context-forge on the docker runtime
+
+The owner's Railway project (Python, FastAPI, PyTorch; 1,836 files; a 12 GB image), deployed on a local server.
+
+| Measure | Result |
+|---|---|
+| First build, once the downloads went through | 494 s |
+| Redeploy with cached layers | 11 s |
+| Requests during a redeploy | 422 sent, 422 answered 200 |
+| Server killed outright and started again | the app kept answering; `/v1/health` 200 after the restart |
+| Memory of the running app | 788 MiB |
+| CLI connection probe (requests timed at the server's quiet limit) | old setting 1 of 60 failed, new setting 0 of 60 |
+
+Not measured: the same deploy on Railway, so there is no side-by-side time.
+
 ### 2026-12-26, a lower-level client for the proxy (PERF-1)
 
 Ordinary requests are now forwarded with hyper's own client instead of

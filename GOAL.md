@@ -25,7 +25,10 @@ decision or action from the owner and are not for the loop to settle.
 The owner's direction: deploy his own repos with Freeway, starting with `context-forge` (on Railway today), and iterate until Freeway matches or surpasses Railway. Gaps found on the way go here first.
 
 - [x] REAL-1 `freeway up` failed on the first try: the CLI reused a connection the server had closed while the folder was packed. The CLI now lets go of quiet connections after 2 s. Probe: 1 of 60 requests timed at the server's limit failed before, 0 of 60 after.
-- [ ] REAL-2 Get context-forge built and live on a local Freeway server (docker runtime). Blocked so far by TLS errors from this machine's network inside `docker build` (pip downloads); each retry keeps the built layers.
+- [x] REAL-2 context-forge is live on a local Freeway server (docker runtime), 2026-12-26: `/v1/health` 200 through the proxy; it kept serving through a hard kill and restart of the server; a redeploy took 11 s with cached layers and 422 of 422 requests sent during it returned 200. Four builds before that failed on TLS errors from this machine's network during pip downloads.
+- [x] REAL-6 Images, volumes and networks piled up for ever (46 images and 15 volumes on this machine after the test runs; every context-forge deploy added a tag on a 12 GB image). Old images are removed on deploy (the live one and three to go back to stay), and deleting a service or project removes its images, volumes and networks. Checked in the container QA.
+- [ ] REAL-7 context-forge keeps its data in `/data`, which Railway holds in a volume set in its dashboard. On Freeway it needs `freeway set --volume /data`; nothing tells the user. Say so when a Dockerfile sets a data folder or declares `VOLUME`.
+- [ ] REAL-8 A build that fails on a network error is not tried again. Offer `freeway up --retries N`, or retry once when the build log shows a download error.
 - [x] REAL-3 The health check path and timeout of `railway.toml` / `railway.json` are used when the service has none of its own (tested end to end). Not read yet: start and build commands, `dockerfilePath`, watch patterns, restart policy.
 - [x] REAL-4 The port a Dockerfile `EXPOSE`s is used when the service has no port set (unit-tested; not yet seen on a real container, since context-forge uses 8080, which was already the default).
 - [ ] REAL-5 `.freeway.json` appears as an untracked file in the app's repository; say so on `init` or keep the link outside the folder.
@@ -78,7 +81,7 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [ ] TLS on the proxy with automatic certificates (ACME).
 - [ ] Deploy on git push: webhook endpoint per service, with a shared secret.
 - [ ] Resource limits per service (memory, CPU) on the docker runtime.
-- [ ] Build cache and pruning of old images.
+- [ ] Build cache limits (the engine's build cache is never pruned).
 - [ ] Stream logs (server-sent events) instead of polling; keep runtime logs bounded (rotation).
 - [ ] Health check for non-HTTP container services that is better than "stayed up 15 seconds".
 - [ ] More templates: mysql, mongodb, minio.

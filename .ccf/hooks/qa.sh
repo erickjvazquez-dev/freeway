@@ -59,6 +59,13 @@ check() { # name, host, path, expected substring
   fi
 }
 
+# What the engine holds before this run, to check that nothing is left behind.
+count() { docker "$1" ls -q $2 | wc -l | tr -d ' '; }
+images_before="$(docker images -q 'freeway/*' | wc -l | tr -d ' ')"
+volumes_before="$(count volume '--filter name=freeway-')"
+networks_before="$(count network '--filter name=freeway-')"
+containers_before="$(docker ps -aq --filter label=freeway=1 | wc -l | tr -d ' ')"
+
 mkdir -p "$WORK/site" "$WORK/api"
 echo "static one" >"$WORK/site/index.html"
 echo "SECRET=do-not-serve" >"$WORK/site/.env"
@@ -137,6 +144,32 @@ done
 
 (cd "$WORK/site" && "$FREEWAY" status)
 left="$(docker ps --filter label=freeway=1 -q | wc -l | tr -d ' ')"
-[ "$left" = "3" ] && echo "  ok   exactly one container per service" || { echo "  FAIL expected 3 containers, found $left"; fails=$((fails + 1)); }
+[ "$left" = "$((containers_before + 3))" ] && echo "  ok   exactly one container per service" || { echo "  FAIL expected $((containers_before + 3)) containers, found $left"; fails=$((fails + 1)); }
+
+echo "QA: nothing piles up in the engine"
+site_id="$(sed -n 's/.*"service": *"\([^"]*\)".*/\1/p' "$WORK/site/.freeway.json")"
+for n in three four five six; do
+  echo "static $n" >"$WORK/site/index.html"
+  (cd "$WORK/site" && "$FREEWAY" up >"$WORK/up-$n.log" 2>&1) || { fails=$((fails + 1)); tail -5 "$WORK/up-$n.log"; }
+done
+check "the sixth version is served" site.qa.localhost / "static six"
+kept=0
+for _ in $(seq 1 40); do
+  kept="$(docker images -q "freeway/$site_id" | wc -l | tr -d ' ')"
+  [ "$kept" = "4" ] && break
+  sleep 0.5
+done
+[ "$kept" = "4" ] && echo "  ok   six deploys leave four images (the live one and three to go back to)" || { echo "  FAIL wanted 4 images of the site, found $kept"; fails=$((fails + 1)); }
+
+(cd "$WORK/site" && "$FREEWAY" delete --project --yes >/dev/null 2>&1) || { echo "  FAIL the project could not be deleted"; fails=$((fails + 1)); }
+left=""
+for _ in $(seq 1 60); do
+  left="images $(docker images -q 'freeway/*' | wc -l | tr -d ' ') volumes $(count volume '--filter name=freeway-') networks $(count network '--filter name=freeway-') containers $(docker ps -aq --filter label=freeway=1 | wc -l | tr -d ' ')"
+  [ "$left" = "images $images_before volumes $volumes_before networks $networks_before containers $containers_before" ] && break
+  sleep 0.5
+done
+[ "$left" = "images $images_before volumes $volumes_before networks $networks_before containers $containers_before" ] \
+  && echo "  ok   deleting the project removes its images, volumes, networks and containers" \
+  || { echo "  FAIL after the delete: $left; before the run: images $images_before volumes $volumes_before networks $networks_before containers $containers_before"; fails=$((fails + 1)); }
 
 if [ "$fails" -eq 0 ]; then echo "QA: GREEN"; else echo "QA: RED — $fails check(s) failed"; cat "$WORK/server.log" | tail -20; exit 1; fi

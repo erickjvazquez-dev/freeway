@@ -580,6 +580,28 @@ impl Runtime {
         }
     }
 
+    /// Remove what freeway made in the container engine: images it built,
+    /// volumes and networks. `kind` is `image`, `volume` or `network`.
+    /// Only names freeway gives are accepted, so an image a service merely
+    /// uses (such as `redis:7`) or anything of the user's is never touched.
+    /// Something still in use is left by the engine; that is not an error.
+    pub async fn remove(&self, kind: &str, names: Vec<String>) {
+        if !self.docker {
+            return;
+        }
+        let names: Vec<String> = names.into_iter().filter(|n| is_ours(kind, n)).collect();
+        // In batches, so a long history does not make one endless command.
+        for batch in names.chunks(50) {
+            let mut c = Command::new(&self.cli);
+            c.args([kind, "rm"]).args(batch);
+            c.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let _ = tokio::time::timeout(Duration::from_secs(120), c.status()).await;
+        }
+    }
+
     pub async fn is_running(&self, dep_id: &str) -> bool {
         if self.docker {
             let out = Command::new(&self.cli)
@@ -620,6 +642,38 @@ impl Runtime {
             .map(|(_, proc)| proc)
             .collect();
         futures_util::future::join_all(procs.into_iter().map(end)).await;
+    }
+}
+
+/// The tag of the image built for a deployment of a service.
+pub fn image_tag(service_id: &str, dep_id: &str) -> String {
+    format!("freeway/{service_id}:{dep_id}")
+}
+
+/// The name of a service's volume in one environment.
+pub fn volume_name(service_id: &str, env: &str) -> String {
+    format!("freeway-{service_id}-{env}")
+}
+
+/// The name of a project's network in one environment.
+pub fn network_name(project_id: &str, env: &str) -> String {
+    format!("freeway-{project_id}-{env}")
+}
+
+/// True for a name freeway itself gives to an image, volume or network.
+fn is_ours(kind: &str, name: &str) -> bool {
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    match kind {
+        "image" => name
+            .strip_prefix("freeway/")
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(service, dep)| plain(service) && plain(dep)),
+        "volume" | "network" => name.strip_prefix("freeway-").is_some_and(plain),
+        _ => false,
     }
 }
 
@@ -792,6 +846,38 @@ mod tests {
             text.starts_with("1234\n==> Log limit") && !text.contains('5'),
             "{text}"
         );
+    }
+
+    #[test]
+    fn only_names_freeway_gives_are_removed() {
+        assert!(is_ours("image", &image_tag("23fc4ed589e2", "ec880c240d9e")));
+        assert!(is_ours(
+            "volume",
+            &volume_name("23fc4ed589e2", "production")
+        ));
+        assert!(is_ours("network", &network_name("882b75db79eb", "pr-12")));
+        for (kind, name) in [
+            ("image", "redis:7"),
+            ("image", "postgres"),
+            ("image", "freeway/x"),
+            ("image", "freeway/:y"),
+            ("image", "freeway/a:b --force"),
+            ("image", "-f"),
+            ("volume", "pgdata"),
+            ("volume", "freeway-"),
+            ("volume", "freeway-a b"),
+            ("network", "bridge"),
+            ("container", "freeway-abc"),
+        ] {
+            assert!(!is_ours(kind, name), "{kind} {name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_is_a_no_op_on_the_process_runtime() {
+        let (exits, _) = tokio::sync::mpsc::unbounded_channel();
+        let rt = Runtime::new(false, "no-such-cli".into(), exits, 1024);
+        rt.remove("image", vec![image_tag("a", "b")]).await;
     }
 
     #[test]
