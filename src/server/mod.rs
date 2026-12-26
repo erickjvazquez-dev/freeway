@@ -55,6 +55,8 @@ pub struct AppState {
     /// Hostname to the local port of the deployment that serves it.
     pub routes: RwLock<HashMap<String, u16>>,
     pub http: reqwest::Client,
+    /// Failed logins per client address.
+    pub logins: api::LoginLimiter,
     /// One lock per service and environment, so its deployments run one at a time.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -80,6 +82,7 @@ impl AppState {
                 .read_timeout(UPSTREAM_IDLE)
                 .build()?,
             locks: Mutex::default(),
+            logins: api::LoginLimiter::default(),
             cfg,
         })
     }

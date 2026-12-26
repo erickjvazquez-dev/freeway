@@ -4,7 +4,7 @@ use super::{db, deploy, hash_token, AppState};
 use crate::{model::*, validate};
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
     http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -14,10 +14,12 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::{Read, Seek, SeekFrom},
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 type St = State<Arc<AppState>>;
@@ -62,7 +64,64 @@ struct LogQuery {
     offset: Option<u64>,
 }
 
+/// Failed logins allowed from one address within `LOCKOUT` before it is
+/// refused outright for the rest of that time.
+pub const MAX_FAILED_LOGINS: u32 = 20;
+pub const LOCKOUT: Duration = Duration::from_secs(60);
+const MAX_TRACKED_ADDRESSES: usize = 10_000;
+
+/// Counts failed logins per client address, so tokens cannot be guessed at
+/// full speed and a flood of bad requests costs almost nothing to turn away.
+#[derive(Default)]
+pub struct LoginLimiter(Mutex<HashMap<IpAddr, (u32, Instant)>>);
+
+impl LoginLimiter {
+    /// True if this address has used up its failures and must wait.
+    pub fn blocked(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut seen = self.0.lock().unwrap();
+        match seen.get(&ip) {
+            Some((_, since)) if now.duration_since(*since) >= LOCKOUT => {
+                seen.remove(&ip);
+                false
+            }
+            Some((n, _)) => *n >= MAX_FAILED_LOGINS,
+            None => false,
+        }
+    }
+
+    pub fn failed(&self, ip: IpAddr, now: Instant) {
+        let mut seen = self.0.lock().unwrap();
+        if seen.len() >= MAX_TRACKED_ADDRESSES {
+            // Forget the ones whose time is up; if that is not enough, start over
+            // rather than grow without limit.
+            seen.retain(|_, (_, since)| now.duration_since(*since) < LOCKOUT);
+            if seen.len() >= MAX_TRACKED_ADDRESSES {
+                seen.clear();
+            }
+        }
+        let entry = seen.entry(ip).or_insert((0, now));
+        if now.duration_since(entry.1) >= LOCKOUT {
+            *entry = (0, now);
+        }
+        entry.0 += 1;
+    }
+}
+
 async fn auth(State(st): St, req: Request, next: Next) -> Response {
+    let ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    let now = Instant::now();
+    // Checked before the token is looked at: while an address is locked out,
+    // even a correct guess gets no answer.
+    if ip.is_some_and(|ip| st.logins.blocked(ip, now)) {
+        return ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed logins from this address. Wait a minute and try again.".into(),
+        )
+        .into_response();
+    }
     let token = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -71,7 +130,12 @@ async fn auth(State(st): St, req: Request, next: Next) -> Response {
     match token {
         // Tokens are looked up by hash, so the comparison leaks nothing about a near miss.
         Some(t) if st.db.token_valid(&hash_token(t)) => next.run(req).await,
-        _ => ApiError(StatusCode::UNAUTHORIZED, "missing or invalid token".into()).into_response(),
+        _ => {
+            if let Some(ip) = ip {
+                st.logins.failed(ip, now);
+            }
+            ApiError(StatusCode::UNAUTHORIZED, "missing or invalid token".into()).into_response()
+        }
     }
 }
 
@@ -719,6 +783,100 @@ mod tests {
             .map(|p| Ok(Bytes::copy_from_slice(p)))
             .collect();
         Body::from_stream(futures_util::stream::iter(parts))
+    }
+
+    #[test]
+    fn an_address_is_locked_out_after_too_many_failures_and_let_back_in_later() {
+        let limiter = LoginLimiter::default();
+        let (a, b): (IpAddr, IpAddr) = (
+            "203.0.113.1".parse().unwrap(),
+            "203.0.113.2".parse().unwrap(),
+        );
+        let t0 = Instant::now();
+        for _ in 0..MAX_FAILED_LOGINS {
+            assert!(!limiter.blocked(a, t0));
+            limiter.failed(a, t0);
+        }
+        assert!(limiter.blocked(a, t0));
+        assert!(!limiter.blocked(b, t0), "another address is not affected");
+        assert!(limiter.blocked(a, t0 + LOCKOUT - Duration::from_secs(1)));
+        // When the time is up the count starts again from nothing.
+        let later = t0 + LOCKOUT;
+        assert!(!limiter.blocked(a, later));
+        limiter.failed(a, later);
+        assert!(!limiter.blocked(a, later));
+        // Failures spread over more than the window never add up to a lockout.
+        let slow = LoginLimiter::default();
+        for i in 0..(MAX_FAILED_LOGINS * 3) {
+            slow.failed(b, t0 + Duration::from_secs(u64::from(i) * 10));
+        }
+        assert!(!slow.blocked(
+            b,
+            t0 + Duration::from_secs(u64::from(MAX_FAILED_LOGINS * 3) * 10)
+        ));
+    }
+
+    #[test]
+    fn the_limiter_does_not_grow_without_limit() {
+        let limiter = LoginLimiter::default();
+        let t0 = Instant::now();
+        let ip = |i: u32| IpAddr::from(std::net::Ipv4Addr::from(i));
+        for i in 0..MAX_TRACKED_ADDRESSES as u32 {
+            limiter.failed(ip(i), t0);
+        }
+        // Old entries are dropped once their time is up...
+        limiter.failed(ip(u32::MAX), t0 + LOCKOUT);
+        assert_eq!(limiter.0.lock().unwrap().len(), 1);
+        // ...and a flood of fresh addresses still cannot pass the ceiling.
+        for i in 0..(MAX_TRACKED_ADDRESSES as u32 + 5) {
+            limiter.failed(ip(i), t0 + LOCKOUT);
+        }
+        assert!(limiter.0.lock().unwrap().len() <= MAX_TRACKED_ADDRESSES);
+    }
+
+    #[tokio::test]
+    async fn failed_logins_are_counted_per_address_over_http() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let st = testing::state(dir.path());
+        st.db
+            .insert_token("t", &hash_token("freeway_good"))
+            .unwrap();
+        let call = |ip: [u8; 4], token: &'static str| {
+            let st = st.clone();
+            async move {
+                let mut req = Request::get("/api/v1/projects")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap();
+                req.extensions_mut()
+                    .insert(ConnectInfo(SocketAddr::from((ip, 4000))));
+                router(st).oneshot(req).await.unwrap().status()
+            }
+        };
+        let (attacker, other) = ([198, 51, 100, 1], [198, 51, 100, 2]);
+        assert_eq!(call(attacker, "freeway_good").await, StatusCode::OK);
+        for _ in 0..MAX_FAILED_LOGINS {
+            assert_eq!(
+                call(attacker, "freeway_guess").await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        // Locked out: even the right token is refused from that address...
+        assert_eq!(
+            call(attacker, "freeway_guess").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            call(attacker, "freeway_good").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // ...while everyone else carries on.
+        assert_eq!(call(other, "freeway_good").await, StatusCode::OK);
+        // Successful requests never count against an address.
+        for _ in 0..(MAX_FAILED_LOGINS * 2) {
+            assert_eq!(call(other, "freeway_good").await, StatusCode::OK);
+        }
     }
 
     #[tokio::test]

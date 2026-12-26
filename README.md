@@ -111,6 +111,8 @@ because it is plain HTTP and its token gives full control.
 - Both ports drop clients that stall while sending a request and cap open
   connections (`--header-timeout`, `--max-connections`). Each deployment's stored
   output is capped (`--max-log-mb`).
+- After 20 failed logins in a minute, an address is refused for the rest of
+  that minute.
 - Apps get the client's address in `X-Forwarded-For`. What a client claims in
   that header is ignored unless the connection comes from a proxy you list
   with `--trusted-proxy` (for example a TLS terminator in front of freeway).
