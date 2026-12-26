@@ -233,16 +233,9 @@ fn deploy_update_configure_and_stop() {
         .collect();
     assert_eq!(statuses, ["active", "removed"]);
     let first = deps[1]["id"].as_str().unwrap().to_string();
-    // Its process was only just stopped, so the folder may take a moment to go.
-    let old_build = s.data().join("builds").join(&first);
-    let started = Instant::now();
-    while old_build.exists() {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "the replaced build should be pruned"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    // The replaced build is kept, so that it can be rolled back to.
+    // (Removal of older ones is covered by the rollback test.)
+    assert!(s.data().join("builds").join(&first).is_dir());
 
     // Variables.
     let out = s.ok(&app, &["variables", "set", "GREETING=hello world", "A=1"]);
@@ -989,7 +982,7 @@ fn apps_do_not_outlive_a_server_that_was_killed() {
 }
 
 #[test]
-fn health_checks_volumes_and_going_back_to_an_old_deployment() {
+fn health_checks_volumes_and_rollback() {
     let s = Server::start();
     s.login();
     let app = s.app("web", &[("index.html", "one"), ("ok.html", "healthy")]);
@@ -1016,31 +1009,40 @@ fn health_checks_volumes_and_going_back_to_an_old_deployment() {
         .join(format!("{service}-production"));
     assert!(volume.is_dir(), "no volume folder at {}", volume.display());
 
-    // The build of a replaced deployment is removed (on Windows a moment
-    // later, once its process has let go of the folder). After that, going
-    // back to it is refused with a reason, and the current version keeps serving.
+    // Going back: the replaced build is still stored, so the first
+    // deployment can be brought back by its id.
+    let out = s.ok(&app, &["deploy", &first]);
+    assert!(out.contains("Live at"), "{out}");
+    assert_eq!(s.site("web.extras.localhost", "/").1, "one");
+    assert!(volume.is_dir(), "a rollback must not lose the volume");
+
+    // Only the last few replaced builds are kept. After four more versions
+    // the first one is gone, and going back to it is refused with a reason
+    // while the current version keeps serving.
+    for version in ["three", "four", "five", "six"] {
+        std::fs::write(app.join("index.html"), version).unwrap();
+        s.ok(&app, &["up"]);
+    }
+    assert_eq!(s.site("web.extras.localhost", "/").1, "six");
     let old_build = s.data().join("builds").join(&first);
     let started = Instant::now();
     while old_build.exists() {
         assert!(
             started.elapsed() < Duration::from_secs(20),
-            "the replaced build was never removed"
+            "a build older than the kept ones was never removed"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+    let builds = std::fs::read_dir(s.data().join("builds")).unwrap().count();
+    assert_eq!(
+        builds, 4,
+        "the active build and the three before it are kept"
+    );
     let out = s.cli(&app, &["deploy", &first]);
     let text = printed(&out);
     assert!(!out.status.success(), "{text}");
     assert!(text.contains("no longer stored"), "{text}");
-    assert_eq!(s.site("web.extras.localhost", "/").1, "two");
-
-    // Deploying the current build again by id works, and keeps the volume.
-    let second = active_id(&s, "extras", "web");
-    let out = s.ok(&app, &["deploy", &second]);
-    assert!(out.contains("Live at"), "{out}");
-    assert_ne!(active_id(&s, "extras", "web"), second);
-    assert_eq!(s.site("web.extras.localhost", "/").1, "two");
-    assert!(volume.is_dir());
+    assert_eq!(s.site("web.extras.localhost", "/").1, "six");
 
     // Unknown ids are an error, not a crash.
     assert!(!s.cli(&app, &["deploy", "no-such-id"]).status.success());

@@ -304,8 +304,14 @@ pub async fn stop_in_flight(st: &AppState, service_id: &str) {
 }
 
 /// Delete stored builds of a service that no live deployment runs from.
+/// Replaced builds kept per service, so a deployment can be rolled back.
+pub const BUILDS_KEPT: usize = 3;
+
 fn prune_builds(st: &AppState, service_id: &str) {
-    let keep = st.db.artifacts_in_use(service_id).unwrap_or_default();
+    // If the list cannot be read, remove nothing rather than everything.
+    let Ok(keep) = st.db.artifacts_to_keep(service_id, BUILDS_KEPT) else {
+        return;
+    };
     let mut stuck = Vec::new();
     for id in st.db.deployment_ids(service_id).unwrap_or_default() {
         let dir = st.build_dir(&id);
