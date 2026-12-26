@@ -16,7 +16,7 @@ const failures = [];
 const expect = (ok, what) => { console.log(`  ${ok ? "ok  " : "FAIL"} ${what}`); if (!ok) failures.push(what); };
 try {
   let target;
-  for (let i = 0; i < 75 && !target; i++) {
+  for (let i = 0; i < 300 && !target; i++) { // up to a minute: the first start on a CI runner is slow
     await sleep(200);
     try { target = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t) => t.type === "page"); } catch {}
   }
