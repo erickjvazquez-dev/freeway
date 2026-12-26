@@ -77,6 +77,37 @@ with this much spread between runs the benchmark cannot show a difference
 smaller than about 30%. The binary grew 9% (the new connection handling).
 Making the benchmark steadier is tracked as PERF-0 in GOAL.md.
 
+### 2026-12-25, a steadier benchmark, and the cost of the security work
+
+Two runs per build could not show a difference under about 30%. The comparison
+is now a script, `.ccf/hooks/bench-compare.mjs`: it alternates the two builds
+five times (swapping which goes first), uses 50,000 requests per load test, and
+reports the median and the range. A difference counts only when the ranges do
+not overlap. With this the spread between runs is about 5% either way.
+
+Old is the build from before the listener limits; new is commit d729ac4, with
+the log cap, listener limits, streamed bodies and uploads, trusted proxies,
+login limit, tokens, WebSocket support and the app supervisor.
+
+| Measure | Old: median (range) | New: median (range) | Change in median | Ranges overlap |
+|---|---|---|---|---|
+| proxy 64 conn, req/s | 40,417 (39,072–42,764) | 40,389 (38,802–42,373) | -0.1% | yes |
+| proxy 64 conn, p50 ms | 1.5 (1.43–1.56) | 1.52 (1.45–1.56) | +1.3% | yes |
+| proxy 64 conn, p99 ms | 2.96 (2.81–3.16) | 2.96 (2.77–3.34) | +0.0% | yes |
+| proxy 1 conn, req/s | 5,059 (4,795–5,161) | 5,034 (4,841–5,282) | -0.5% | yes |
+| app direct 64 conn, req/s | 91,197 (84,819–95,685) | 92,874 (85,501–96,146) | +1.8% | yes |
+| API list, req/s | 18,864 (18,709–19,099) | 18,880 (18,424–18,977) | +0.1% | yes |
+| first deploy, ms | 575 (572–583) | 575 (573–577) | +0.0% | yes |
+| redeploy median, ms | 637 (635–699) | 693 (635–695) | +8.8% | yes |
+| errors | 0 | 0 | | |
+| binary, bytes | 9,347,072 | 10,512,896 | +12.5% | no |
+
+Reading: none of the security work cost measurable speed. The one real change
+is the binary, 12.5% larger. Redeploy time falls into two groups (about 635 ms
+and about 695 ms) in both builds, so its median moving is not a finding.
+What the table also shows: the proxy carries about 44% of what the app does
+when asked directly. That gap is the target of PERF-1.
+
 ### 2026-12-25, upload memory (SEC-6)
 
 Peak memory of the server process while receiving one 150 MiB upload, previous

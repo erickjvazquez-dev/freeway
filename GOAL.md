@@ -21,7 +21,6 @@ decision or action from the owner and are not for the loop to settle.
 ## TOP PRIORITY
 
 
-- [ ] PERF-0 Make the benchmark steady enough to show a 10% change: longer runs, five alternations, report the median and the spread.
 - [ ] COV-1 Coverage campaign: `server/runtime.rs`, `cli.rs`, `server/deploy.rs` are the lowest. Run the docker runtime under coverage in CI on Linux.
 - [ ] PERF-1 The proxy is now the limit (about 36k requests/s against 86k direct). Profile it; candidates: a hyper client instead of reqwest, no per-request allocations for routing.
 
@@ -65,6 +64,7 @@ decision or action from the owner and are not for the loop to settle.
 - [x] QA hooks: dashboard in a headless browser; static, Node and redis deploys on real containers.
 - [x] A service deleted mid-deploy does not leave its app running (regression test).
 - [x] SEC-1 Variables are encrypted at rest (XChaCha20-Poly1305, key file beside the database, bound to their row).
+- [x] PERF-0 Benchmark comparison script (5 alternated rounds, median and range); spread is now about 5%. The security work cost no measurable speed.
 - [x] Apps on the process runtime stop when the server dies, even if it is killed outright (each runs under `freeway supervise`). Test fails on the old code, passes on the new.
 - [x] WebSocket and other protocol upgrades pass through the proxy (checked with a real WebSocket app on the process runtime).
 - [x] SEC-2 Tokens can be created, listed and revoked from the CLI and API; the last token cannot be revoked. The `admin-token` file is kept on purpose (owner-only), because `freeway login` on the same machine reads it; revoke the admin token after creating another to retire it.
