@@ -323,9 +323,12 @@ fn a_failed_deploy_leaves_the_old_version_serving() {
     );
     let text = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(text.contains("failed"), "{text}");
-    assert_eq!(
-        s.site("web.keep.localhost", "/"),
-        (200, "still here".into())
+    let answer = s.site("web.keep.localhost", "/");
+    assert!(
+        answer == (200, "still here".into()),
+        "the old version stopped serving: {answer:?}\nfailed deploy said:\n{text}\nstatus:\n{}\nlog:\n{}",
+        printed(&s.cli(&app, &["status"])),
+        printed(&s.cli(&app, &["logs"])),
     );
     let out = s.ok(&app, &["status"]);
     assert!(out.contains("exited while starting"), "{out}");

@@ -446,14 +446,10 @@ async fn pipeline(
             st.public_url(&st.default_host(&svc, &proj, &env))
         ),
     );
-    st.db.set_status(&dep.id, "active", None).map_err(es)?;
+    st.go_live(&dep.id, &previous).map_err(es)?;
     // If the service was deleted in the instant before that write, nothing
     // would ever stop this app. Failing here stops it.
     still_wanted(st, &dep.id)?;
-    for old in &previous {
-        st.db.set_status(&old.id, "removed", None).map_err(es)?;
-    }
-    st.rebuild_routes();
     for old in &previous {
         st.runtime.stop(&old.id).await;
     }
@@ -473,6 +469,8 @@ pub async fn run(st: Arc<AppState>, dep: Deployment, tarball: Option<PathBuf>) {
         );
         st.runtime.stop(&dep.id).await;
         let _ = st.db.set_status(&dep.id, "failed", Some(&error));
+        // It may have gone live an instant before failing.
+        st.rebuild_routes();
         if let Some(t) = tarball {
             let _ = std::fs::remove_file(t);
         }

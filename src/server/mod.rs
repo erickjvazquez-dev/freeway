@@ -129,7 +129,33 @@ impl AppState {
     }
 
     /// Recompute the proxy's routing table from the active deployments.
+    /// Work out the routing table again from the database.
     pub fn rebuild_routes(&self) {
+        // Held while reading the database, so two rebuilds at once cannot
+        // leave the older answer in place.
+        let mut routes = self.routes.write().unwrap();
+        *routes = self.route_table();
+    }
+
+    /// Make a deployment the active one and retire the ones it replaces, as a
+    /// single step for anyone asking the proxy: no request can see the new
+    /// status and still be sent to the old version.
+    pub fn go_live(
+        &self,
+        dep_id: &str,
+        replaced: &[crate::model::Deployment],
+    ) -> rusqlite::Result<()> {
+        let mut routes = self.routes.write().unwrap();
+        let changed = self.db.set_status(dep_id, "active", None).and_then(|_| {
+            replaced
+                .iter()
+                .try_for_each(|old| self.db.set_status(&old.id, "removed", None))
+        });
+        *routes = self.route_table();
+        changed
+    }
+
+    fn route_table(&self) -> HashMap<String, u16> {
         let mut table = HashMap::new();
         for dep in self
             .db
@@ -151,7 +177,7 @@ impl AppState {
                 table.insert(d.host, port);
             }
         }
-        *self.routes.write().unwrap() = table;
+        table
     }
 }
 
@@ -401,6 +427,55 @@ pub mod testing {
         assert_eq!(hash_token("a").len(), 64);
         assert_ne!(hash_token("a"), hash_token("b"));
         assert!(new_token().starts_with("freeway_") && new_token() != new_token());
+    }
+
+    #[test]
+    fn going_live_switches_the_route_and_retires_the_old_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let proj = st.db.create_project("shop").unwrap();
+        let env = st.db.environment(&proj.id, "production").unwrap().unwrap();
+        let svc = crate::model::Service {
+            id: db::new_id(),
+            project_id: proj.id.clone(),
+            name: "web".into(),
+            image: None,
+            repo: None,
+            branch: None,
+            start_command: None,
+            build_command: None,
+            port: None,
+            healthcheck_path: None,
+            volume_path: None,
+            created_at: db::now(),
+        };
+        st.db.insert_service(&svc).unwrap();
+        let old = st
+            .db
+            .create_deployment(&svc.id, &env.id, "upload", None)
+            .unwrap();
+        st.db.set_port(&old.id, 1111).unwrap();
+        st.go_live(&old.id, &[]).unwrap();
+        assert_eq!(
+            st.routes.read().unwrap().get("web.shop.localhost"),
+            Some(&1111)
+        );
+
+        let new = st
+            .db
+            .create_deployment(&svc.id, &env.id, "upload", None)
+            .unwrap();
+        st.db.set_port(&new.id, 2222).unwrap();
+        st.go_live(&new.id, std::slice::from_ref(&old)).unwrap();
+        assert_eq!(
+            st.routes.read().unwrap().get("web.shop.localhost"),
+            Some(&2222)
+        );
+        assert_eq!(
+            st.db.deployment(&old.id).unwrap().unwrap().status,
+            "removed"
+        );
+        assert_eq!(st.db.deployment(&new.id).unwrap().unwrap().status, "active");
     }
 
     #[test]
