@@ -107,6 +107,26 @@ sleep 3
 boots="$(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null | grep -c "^boot ")"
 [ "$boots" = "2" ] && echo "  ok   output after the restart is in the logs" || { echo "  FAIL wanted 2 boot lines in the logs, found $boots"; (cd "$WORK/api" && "$FREEWAY" logs | tail -8); fails=$((fails + 1)); }
 
+echo "QA: a container that keeps crashing"
+mkdir -p "$WORK/flappy"
+cat >"$WORK/flappy/package.json" <<'JSON'
+{ "name": "flappy", "version": "1.0.0", "scripts": { "start": "node server.js" } }
+JSON
+cat >"$WORK/flappy/server.js" <<'JS'
+require("http").createServer((req, res) => res.end("ok")).listen(process.env.PORT, "0.0.0.0");
+setTimeout(() => { console.log("giving up the ghost"); process.exit(1); }, 4000);
+JS
+(cd "$WORK/site" && "$FREEWAY" add flappy >/dev/null)
+(cd "$WORK/flappy" && "$FREEWAY" link qa flappy >/dev/null && "$FREEWAY" up --detach >"$WORK/up4.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up4.log"; }
+state=""
+for _ in $(seq 1 120); do
+  sleep 1
+  (cd "$WORK/flappy" && "$FREEWAY" status 2>/dev/null | grep -qE "flappy +crashed") && state=crashed
+  [ "$state" = "crashed" ] && break
+done
+[ "$state" = "crashed" ] && echo "  ok   it is marked crashed" || { echo "  FAIL wanted flappy crashed, got '$state'"; (cd "$WORK/flappy" && "$FREEWAY" logs | tail -12); fails=$((fails + 1)); }
+(cd "$WORK/flappy" && "$FREEWAY" logs 2>/dev/null | grep -q "keeps stopping") && echo "  ok   the logs say why" || { echo "  FAIL no reason in the logs"; fails=$((fails + 1)); }
+
 (cd "$WORK/site" && "$FREEWAY" status)
 left="$(docker ps --filter label=freeway=1 -q | wc -l | tr -d ' ')"
 [ "$left" = "3" ] && echo "  ok   exactly one container per service" || { echo "  FAIL expected 3 containers, found $left"; fails=$((fails + 1)); }

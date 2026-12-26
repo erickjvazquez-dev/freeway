@@ -341,7 +341,9 @@ impl Runtime {
             log.to_path_buf(),
             self.max_log_bytes,
         );
+        let (exits, dep_id) = (self.exits.clone(), dep_id.to_string());
         tokio::spawn(async move {
+            let mut flaps = Flaps::default();
             // The copy ends whenever the container stops. The engine starts a
             // crashed container again, so the copy is picked up from where it
             // ended, until the container is removed.
@@ -358,7 +360,9 @@ impl Runtime {
                     return;
                 };
                 capture(&mut child, &log, limit);
+                let started = std::time::Instant::now();
                 let _ = child.wait().await;
+                let short_lived = flaps.stopped(started.elapsed());
                 since = Some(now_stamp());
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 match restart_count(&cli, &name).await {
@@ -370,6 +374,12 @@ impl Runtime {
                     ),
                     // Removed: there is nothing more to copy.
                     None => return,
+                }
+                if short_lived {
+                    // It keeps stopping soon after it starts. The server
+                    // takes it out of service; restarting for ever helps nobody.
+                    let _ = exits.send(dep_id);
+                    return;
                 }
             }
         });
@@ -597,6 +607,24 @@ impl Runtime {
     }
 }
 
+/// The most times in a row a container may stop soon after starting.
+pub const MAX_FLAPS: u32 = 5;
+/// A container that ran this long before stopping starts the count again.
+pub const FLAP_RESET: Duration = Duration::from_secs(60);
+
+/// Counts how often in a row a container stopped soon after it started.
+#[derive(Default)]
+struct Flaps(u32);
+
+impl Flaps {
+    /// Note a stop after the container ran for `ran`. True once it has
+    /// stopped `MAX_FLAPS` times in a row without a long run in between.
+    fn stopped(&mut self, ran: Duration) -> bool {
+        self.0 = if ran >= FLAP_RESET { 1 } else { self.0 + 1 };
+        self.0 >= MAX_FLAPS
+    }
+}
+
 /// The time now, in the form the engine's `logs --since` takes.
 fn now_stamp() -> String {
     let now = std::time::SystemTime::now()
@@ -678,6 +706,26 @@ mod tests {
             text.starts_with("1234\n==> Log limit") && !text.contains('5'),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_container_that_keeps_stopping_is_noticed() {
+        let short = Duration::from_secs(3);
+        let mut f = Flaps::default();
+        for _ in 1..MAX_FLAPS {
+            assert!(!f.stopped(short));
+        }
+        assert!(
+            f.stopped(short),
+            "the fifth short run in a row is one too many"
+        );
+        // A long run in between starts the count again.
+        let mut f = Flaps::default();
+        for _ in 1..MAX_FLAPS {
+            assert!(!f.stopped(short));
+        }
+        assert!(!f.stopped(FLAP_RESET));
+        assert!(!f.stopped(short));
     }
 
     #[tokio::test]

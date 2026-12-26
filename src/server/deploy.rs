@@ -588,6 +588,22 @@ pub fn app_exited(st: &Arc<AppState>, restarts: &mut Restarts, dep_id: String) {
         return;
     }
     let log = st.log_path(&dep_id);
+    if st.runtime.is_docker() {
+        // The engine restarts containers itself; this one keeps stopping.
+        logline(
+            &log,
+            "==> The container keeps stopping. It is taken out of service.",
+        );
+        let _ = st.db.set_status(
+            &dep_id,
+            "crashed",
+            Some("the container stopped again and again; see its logs"),
+        );
+        st.rebuild_routes();
+        let st = st.clone();
+        tokio::spawn(async move { st.runtime.stop(&dep_id).await });
+        return;
+    }
     let Some((wait, attempt)) = restarts.next(&dep_id, std::time::Instant::now()) else {
         logline(
             &log,
