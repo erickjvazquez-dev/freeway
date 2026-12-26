@@ -909,3 +909,78 @@ fn tokens_can_be_created_listed_and_revoked() {
         assert!(!wal.windows(needle.len()).any(|w| w == needle));
     }
 }
+
+/// The port of a service's active deployment.
+fn active_port(s: &Server, project: &str, service: &str) -> u16 {
+    let (_, detail) = s.api("GET", &format!("/projects/{project}"), None);
+    detail["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["service"]["name"] == service)
+        .and_then(|x| x["active"]["host_port"].as_u64())
+        .unwrap_or_else(|| panic!("no active deployment with a port for {service}: {detail}"))
+        as u16
+}
+
+fn listening(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(500),
+    )
+    .is_ok()
+}
+
+#[test]
+fn apps_do_not_outlive_a_server_that_was_killed() {
+    let mut s = Server::start();
+    s.login();
+    // One app the server runs itself, and one started through a shell
+    // command, which puts a shell between the server and the app.
+    let site = s.app("site", &[("index.html", "plain site")]);
+    s.ok(&site, &["init", "orphans"]);
+    s.ok(&site, &["up"]);
+    let custom = s.app("custom", &[("index.html", "through a shell")]);
+    s.ok(&custom, &["link", "orphans"]);
+    std::fs::write(
+        custom.join("Procfile"),
+        format!("web: \"{BIN}\" static-serve .\n"),
+    )
+    .unwrap();
+    s.ok(&custom, &["up", "--service", "custom"]);
+    assert_eq!(s.site("custom.orphans.localhost", "/").1, "through a shell");
+    let ports = [
+        active_port(&s, "orphans", "site"),
+        active_port(&s, "orphans", "custom"),
+    ];
+    assert!(ports.iter().all(|p| listening(*p)));
+
+    // Kill the server with no chance to clean up.
+    s.child.kill().unwrap();
+    s.child.wait().unwrap();
+    let started = Instant::now();
+    while ports.iter().any(|p| listening(*p)) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "apps were still running after the server was killed: ports {ports:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // A new server on the same data brings both back.
+    let (child, api, proxy) = spawn_server(&s.data());
+    (s.child, s.api, s.proxy) = (child, api, proxy);
+    let started = Instant::now();
+    loop {
+        if s.site("site.orphans.localhost", "/") == (200, "plain site".into())
+            && s.site("custom.orphans.localhost", "/") == (200, "through a shell".into())
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the apps did not come back"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

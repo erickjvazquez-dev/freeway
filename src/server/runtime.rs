@@ -27,11 +27,65 @@ pub struct Runtime {
     docker: bool,
     cli: String,
     /// Process runtime only: deployment id to process id.
-    procs: Arc<Mutex<HashMap<String, u32>>>,
+    procs: Arc<Mutex<HashMap<String, Proc>>>,
     /// Receives the id of a deployment whose process exited on its own.
     exits: UnboundedSender<String>,
     /// The most output stored for one deployment.
     max_log_bytes: u64,
+}
+
+/// A running app of the process runtime. The server does not run the app
+/// directly: it runs `freeway supervise`, which runs the app and stops it the
+/// moment `stdin` closes. Closing it is how the server stops an app, and it
+/// also closes by itself if the server dies, so no app is left running alone.
+struct Proc {
+    pid: u32,
+    stdin: Option<tokio::process::ChildStdin>,
+    /// Becomes true when the supervisor has exited.
+    gone: tokio::sync::watch::Receiver<bool>,
+}
+
+/// How long a stopped app gets before it is killed outright.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// The body of `freeway supervise`: run one app, pass its exit code on, and
+/// stop it and everything it started when standard input closes.
+pub async fn supervise(static_dir: Option<PathBuf>, line: Option<String>) -> Result<i32, String> {
+    let mut c = match (static_dir, line) {
+        (Some(dir), _) => {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("cannot find the freeway binary: {e}"))?;
+            let mut c = Command::new(exe);
+            c.arg("static-serve").arg(dir);
+            c
+        }
+        (None, Some(line)) => shell(&line),
+        (None, None) => return Err("nothing to run".into()),
+    };
+    c.stdin(Stdio::null());
+    #[cfg(unix)]
+    c.process_group(0);
+    let mut child = c
+        .spawn()
+        .map_err(|e| format!("could not start the app: {e}"))?;
+    let pid = child.id();
+    let parent_gone = async {
+        let mut stdin = tokio::io::stdin();
+        let mut buf = [0u8; 64];
+        while matches!(stdin.read(&mut buf).await, Ok(n) if n > 0) {}
+    };
+    tokio::select! {
+        status = child.wait() => Ok(status.ok().and_then(|s| s.code()).unwrap_or(1)),
+        _ = parent_gone => {
+            if let Some(pid) = pid {
+                kill_tree(pid).await;
+            }
+            if tokio::time::timeout(STOP_GRACE + Duration::from_secs(1), child.wait()).await.is_err() {
+                let _ = child.kill().await;
+            }
+            Ok(1)
+        }
+    }
 }
 
 pub struct Launch {
@@ -367,21 +421,23 @@ impl Runtime {
     }
 
     fn launch_process(&self, l: Launch) -> Result<(), String> {
-        let mut c = if l.static_site {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("cannot find the freeway binary: {e}"))?;
-            let mut c = Command::new(exe);
-            c.arg("static-serve").arg(&l.artifact);
-            c
+        let exe =
+            std::env::current_exe().map_err(|e| format!("cannot find the freeway binary: {e}"))?;
+        let mut c = Command::new(exe);
+        c.arg("supervise");
+        if l.static_site {
+            c.arg("--static").arg(&l.artifact);
         } else {
-            shell(
+            c.arg("--shell").arg(
                 l.start
                     .as_deref()
                     .ok_or("this deployment has no start command")?,
-            )
-        };
+            );
+        }
         c.current_dir(&l.artifact).envs(l.env.iter().cloned());
-        piped(&mut c);
+        c.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(unix)]
         c.process_group(0);
         let mut child = c
@@ -389,14 +445,24 @@ impl Runtime {
             .map_err(|e| format!("could not start the app: {e}"))?;
         capture(&mut child, &l.log, self.max_log_bytes);
         let pid = child.id().ok_or("the app exited immediately")?;
-        self.procs.lock().unwrap().insert(l.dep_id.clone(), pid);
+        let (gone_tx, gone) = tokio::sync::watch::channel(false);
+        self.procs.lock().unwrap().insert(
+            l.dep_id.clone(),
+            Proc {
+                pid,
+                // Taken out of the child so that waiting on it does not close it.
+                stdin: child.stdin.take(),
+                gone,
+            },
+        );
 
         let (procs, exits, dep_id) = (self.procs.clone(), self.exits.clone(), l.dep_id);
         tokio::spawn(async move {
             let _ = child.wait().await;
+            let _ = gone_tx.send(true);
             // Still registered means nobody asked it to stop: it died on its own.
             let mut map = procs.lock().unwrap();
-            if map.get(&dep_id) == Some(&pid) {
+            if map.get(&dep_id).map(|p| p.pid) == Some(pid) {
                 map.remove(&dep_id);
                 drop(map);
                 let _ = exits.send(dep_id);
@@ -415,9 +481,9 @@ impl Runtime {
                 .status()
                 .await;
         } else {
-            let pid = self.procs.lock().unwrap().remove(dep_id);
-            if let Some(pid) = pid {
-                kill_tree(pid).await;
+            let proc = self.procs.lock().unwrap().remove(dep_id);
+            if let Some(proc) = proc {
+                end(proc).await;
             }
         }
     }
@@ -454,16 +520,29 @@ impl Runtime {
 
     /// On shutdown. Containers keep running without the server; processes do not.
     pub async fn stop_all_processes(&self) {
-        let pids: Vec<u32> = self
+        let procs: Vec<Proc> = self
             .procs
             .lock()
             .unwrap()
             .drain()
-            .map(|(_, pid)| pid)
+            .map(|(_, proc)| proc)
             .collect();
-        for pid in pids {
-            kill_tree(pid).await;
-        }
+        futures_util::future::join_all(procs.into_iter().map(end)).await;
+    }
+}
+
+/// Stop one app and wait until it is gone.
+async fn end(mut proc: Proc) {
+    // Closing its input tells the supervisor to stop the app.
+    drop(proc.stdin.take());
+    let exited = tokio::time::timeout(
+        STOP_GRACE + Duration::from_secs(5),
+        proc.gone.wait_for(|gone| *gone),
+    )
+    .await
+    .is_ok();
+    if !exited {
+        kill_tree(proc.pid).await;
     }
 }
 

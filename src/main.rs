@@ -127,6 +127,14 @@ enum Cmd {
     Server(ServerArgs),
     #[command(hide = true)]
     StaticServe { dir: PathBuf },
+    /// Run one app for the server and stop it when the server goes away
+    #[command(hide = true)]
+    Supervise {
+        #[arg(long = "static")]
+        static_dir: Option<PathBuf>,
+        #[arg(long)]
+        shell: Option<String>,
+    },
     /// Save the server address and token. With no flags, logs in to a server on this machine.
     Login {
         #[arg(long)]
@@ -242,6 +250,14 @@ fn main() {
             }))
         }),
         Cmd::StaticServe { dir } => runtime().and_then(|rt| rt.block_on(staticserve::serve(dir))),
+        Cmd::Supervise { static_dir, shell } => runtime().and_then(|rt| {
+            let code = rt
+                .block_on(freeway::server::runtime::supervise(static_dir, shell))
+                .map_err(anyhow::Error::msg)?;
+            // Exit here, before the runtime is dropped: dropping it would wait
+            // for the thread that is still blocked reading standard input.
+            std::process::exit(code)
+        }),
         Cmd::Login {
             server,
             token,
