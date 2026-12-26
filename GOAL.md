@@ -69,7 +69,7 @@ From my knowledge of Railway, not checked against its current documentation. "Ye
 | Watch paths (skip deploys that change nothing that runs) | Yes, from `railway.toml` |
 | Pre-deploy command (migrations) | No |
 | Cron jobs, one-off commands with the service variables | No |
-| Metrics (CPU, memory, requests) | No |
+| Metrics (CPU, memory, requests) | Partly: memory and processor limits per service, and live usage (`freeway stats`); no history or graphs |
 | Resource limits | No |
 | Replicas, more than one machine, regions | No |
 | TCP proxy for non-HTTP services from outside | No |
@@ -115,6 +115,7 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [x] A service deleted mid-deploy does not leave its app running (regression test).
 - [x] SEC-1 Variables are encrypted at rest (XChaCha20-Poly1305, key file beside the database, bound to their row).
 - [x] HTTPS listener (`--tls-addr`): certificates read from `<data-dir>/certs` by host name, wildcard one level, reloaded when the files change, mismatched key refused; apps see `x-forwarded-proto: https`. Tested with generated certificates. Uses rustls with ring (no post-quantum key exchange).
+- [x] Resource limits (`--memory`, `--cpus`) on containers and live usage (`freeway stats`, `GET /services/<id>/usage`). Container QA checks the limits on the real container and usage reported against the limit. Not done: limits for the process runtime, usage history, usage in the dashboard.
 - [x] Plain HTTP is redirected (308) to HTTPS for a name with a certificate, unless `--keep-http` or a trusted proxy says it already was HTTPS; addresses shown are `https://` for such names. Checked in the ACME QA.
 - [x] ACME (`--acme`): certificates got and renewed over HTTP-01 for every served name, account kept, failed names retried after an hour, a new pair checked before it replaces the old one. `.ccf/hooks/acme-qa.sh` gets a real certificate from Pebble in a container and verifies the served chain with openssl. Not tested: Let's Encrypt itself (needs a public server), and a renewal over time (only the date rule is unit-tested).
 - [ ] HTTPS follow-ups: DNS-01 for wildcards; a certificate for the API/dashboard.

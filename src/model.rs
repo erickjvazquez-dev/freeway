@@ -35,6 +35,22 @@ pub struct Service {
     /// Where the service's persistent volume is mounted.
     pub volume_path: Option<String>,
     pub created_at: i64,
+    /// The most memory the service may use, in MiB.
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
+    /// The most processor time it may use, in thousandths of a core.
+    #[serde(default)]
+    pub cpu_milli: Option<u32>,
+}
+
+/// What a running service is using right now.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Usage {
+    /// Percent of one core (200 is two cores flat out).
+    pub cpu_percent: f64,
+    pub memory_bytes: u64,
+    /// The service's limit, or the machine's memory if it has none.
+    pub memory_limit_bytes: u64,
 }
 
 /// Fields a client may set on a service. An empty string (or port 0) clears a field.
@@ -49,6 +65,11 @@ pub struct ServiceInput {
     pub port: Option<u16>,
     pub healthcheck_path: Option<String>,
     pub volume_path: Option<String>,
+    /// 0 clears the limit.
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
+    #[serde(default)]
+    pub cpu_milli: Option<u32>,
 }
 
 /// Deployment statuses, in the order a healthy deployment passes through them:

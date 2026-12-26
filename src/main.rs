@@ -111,6 +111,13 @@ struct ServiceFlags {
     /// Mount a persistent volume at this path.
     #[arg(long)]
     volume: Option<String>,
+    /// The most memory the service may use, in MiB (0 for no limit).
+    #[arg(long)]
+    memory: Option<u32>,
+    /// The most processor time it may use, in cores, such as 0.5 or 2
+    /// (0 for no limit).
+    #[arg(long)]
+    cpus: Option<f64>,
 }
 
 impl From<ServiceFlags> for ServiceInput {
@@ -125,6 +132,10 @@ impl From<ServiceFlags> for ServiceInput {
             port: f.port,
             healthcheck_path: f.healthcheck,
             volume_path: f.volume,
+            memory_mb: f.memory,
+            cpu_milli: f
+                .cpus
+                .map(|c| (c.clamp(0.0, 4096.0) * 1000.0).round() as u32),
         }
     }
 }
@@ -236,6 +247,8 @@ enum Cmd {
         #[arg(long)]
         remove: bool,
     },
+    /// Show what the linked service is using right now.
+    Stats,
     /// Stop the linked service.
     Down,
     /// List environments, or switch this folder to one (created if new).
@@ -331,6 +344,7 @@ fn main() {
         Cmd::Status => ctx().and_then(|c| cli::status(&c)),
         Cmd::Set { flags } => ctx().and_then(|c| cli::set(&c, flags.into())),
         Cmd::Webhook { remove } => ctx().and_then(|c| cli::webhook(&c, remove)),
+        Cmd::Stats => ctx().and_then(|c| cli::stats(&c)),
         Cmd::Down => ctx().and_then(|c| cli::down(&c)),
         Cmd::Environment { name } => cli::environment(name),
         Cmd::Token { cmd } => match cmd {

@@ -139,7 +139,46 @@ pub struct Launch {
     pub alias: String,
     /// Volume name and mount path.
     pub volume: Option<(String, String)>,
+    /// The most memory, in MiB, and processor time, in thousandths of a core.
+    pub memory_mb: Option<u32>,
+    pub cpu_milli: Option<u32>,
     pub log: PathBuf,
+}
+
+/// The size the container engine prints, such as `788MiB` or `1.5GiB`, in bytes.
+fn size_in_bytes(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let split = text.find(|c: char| c.is_ascii_alphabetic())?;
+    let number: f64 = text[..split].trim().parse().ok()?;
+    let factor: f64 = match &text[split..] {
+        "B" => 1.0,
+        "kB" | "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "TiB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    (number >= 0.0).then_some((number * factor) as u64)
+}
+
+/// One line of `stats --format '{{json .}}'` as figures.
+fn parse_usage(line: &str) -> Option<crate::model::Usage> {
+    let row: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let cpu_percent = row["CPUPerc"]
+        .as_str()?
+        .trim_end_matches('%')
+        .parse()
+        .ok()?;
+    let (used, limit) = row["MemUsage"].as_str()?.split_once('/')?;
+    Some(crate::model::Usage {
+        cpu_percent,
+        memory_bytes: size_in_bytes(used)?,
+        memory_limit_bytes: size_in_bytes(limit)?,
+    })
 }
 
 fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
@@ -389,6 +428,25 @@ impl Runtime {
         self.docker
     }
 
+    /// What a deployment's container is using right now. `None` for the
+    /// process runtime, and for a container that is not running.
+    pub async fn usage(&self, dep_id: &str) -> Option<crate::model::Usage> {
+        if !self.docker {
+            return None;
+        }
+        let mut c = Command::new(&self.cli);
+        c.args(["stats", "--no-stream", "--format", "{{json .}}"])
+            .arg(format!("freeway-{dep_id}"))
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(15), c.output())
+            .await
+            .ok()?
+            .ok()?;
+        parse_usage(String::from_utf8_lossy(&out.stdout).lines().next()?)
+    }
+
     pub fn name(&self) -> &'static str {
         if self.docker {
             "docker"
@@ -477,6 +535,18 @@ impl Runtime {
         ]);
         if let Some((volume, mount)) = &l.volume {
             c.args(["-v", &format!("{volume}:{mount}")]);
+        }
+        if let Some(mb) = l.memory_mb {
+            // Swap is capped at the same figure, so the limit is a real one.
+            c.args([
+                "--memory",
+                &format!("{mb}m"),
+                "--memory-swap",
+                &format!("{mb}m"),
+            ]);
+        }
+        if let Some(milli) = l.cpu_milli {
+            c.args(["--cpus", &format!("{:.3}", f64::from(milli) / 1000.0)]);
         }
         // Values are kept off the command line, which other users of the
         // machine can read while the command runs.
@@ -809,6 +879,42 @@ async fn end(mut proc: Proc) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_engine_s_usage_line_is_read_as_figures() {
+        let line = r#"{"BlockIO":"0B / 0B","CPUPerc":"12.50%","Container":"abc","ID":"abc","MemPerc":"5.05%","MemUsage":"788MiB / 15.6GiB","Name":"freeway-x","NetIO":"1kB / 2kB","PIDs":"7"}"#;
+        let usage = parse_usage(line).unwrap();
+        assert_eq!(usage.cpu_percent, 12.5);
+        assert_eq!(usage.memory_bytes, 788 * 1024 * 1024);
+        assert_eq!(
+            usage.memory_limit_bytes,
+            (15.6 * 1024.0 * 1024.0 * 1024.0) as u64
+        );
+        for (text, bytes) in [
+            ("0B", 0),
+            ("512B", 512),
+            ("1.5kB", 1500),
+            ("2KiB", 2048),
+            ("96MiB", 96 << 20),
+            (" 1GiB ", 1 << 30),
+            ("3MB", 3_000_000),
+        ] {
+            assert_eq!(size_in_bytes(text), Some(bytes), "{text}");
+        }
+        for bad in ["", "MiB", "12", "12 parsecs", "-1MiB", "x1MiB"] {
+            assert_eq!(size_in_bytes(bad), None, "{bad}");
+        }
+        for bad in [
+            "",
+            "not json",
+            "{}",
+            r#"{"CPUPerc":"fast","MemUsage":"1MiB / 2MiB"}"#,
+            r#"{"CPUPerc":"1%","MemUsage":"1MiB"}"#,
+            r#"{"CPUPerc":"--","MemUsage":"-- / --"}"#,
+        ] {
+            assert!(parse_usage(bad).is_none(), "{bad}");
+        }
+    }
 
     fn log_file(dir: &tempfile::TempDir) -> (PathBuf, std::fs::File) {
         let path = dir.path().join("d.log");

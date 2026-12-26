@@ -237,6 +237,40 @@ fn deploy_update_configure_and_stop() {
     // (Removal of older ones is covered by the rollback test.)
     assert!(s.data().join("builds").join(&first).is_dir());
 
+    // Limits: set, shown by the API, cleared with 0, and checked.
+    let link: Value =
+        serde_json::from_str(&std::fs::read_to_string(app.join(".freeway.json")).unwrap()).unwrap();
+    let service_path = format!("/services/{}", link["service"].as_str().unwrap());
+    s.ok(&app, &["set", "--memory", "128", "--cpus", "1.5"]);
+    let seen = s.api("GET", &service_path, None).1;
+    assert_eq!(seen["service"]["memory_mb"], 128, "{seen}");
+    assert_eq!(seen["service"]["cpu_milli"], 1500, "{seen}");
+    s.ok(&app, &["set", "--memory", "0"]);
+    let seen = s.api("GET", &service_path, None).1;
+    assert!(seen["service"]["memory_mb"].is_null(), "{seen}");
+    assert_eq!(
+        seen["service"]["cpu_milli"], 1500,
+        "one limit is cleared, not both"
+    );
+    for bad in [["--memory", "3"], ["--cpus", "0.001"], ["--cpus", "5000"]] {
+        let out = s.cli(&app, &["set", bad[0], bad[1]]);
+        assert!(!out.status.success(), "{bad:?}");
+        assert!(
+            printed(&out).contains("limit is between"),
+            "{}",
+            printed(&out)
+        );
+    }
+    s.ok(&app, &["set", "--cpus", "0"]);
+    // Usage is known for containers only; this server runs plain processes.
+    let out = s.cli(&app, &["stats"]);
+    assert!(!out.status.success());
+    assert!(
+        printed(&out).contains("only known for services run in containers"),
+        "{}",
+        printed(&out)
+    );
+
     // Variables.
     let out = s.ok(&app, &["variables", "set", "GREETING=hello world", "A=1"]);
     assert!(out.contains("GREETING=hello world"), "{out}");

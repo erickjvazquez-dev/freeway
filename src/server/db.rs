@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS domains(
   host TEXT NOT NULL UNIQUE);
 ";
 
-const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at";
+const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli";
 const DEP: &str =
     "id,service_id,environment_id,status,source,artifact,host_port,error,created_at,finished_at";
 
@@ -101,6 +101,8 @@ fn service_row(r: &Row) -> R<Service> {
         port: r.get(8)?,
         healthcheck_path: r.get(9)?,
         volume_path: r.get(10)?,
+        memory_mb: r.get(12)?,
+        cpu_milli: r.get(13)?,
         created_at: r.get(11)?,
     })
 }
@@ -145,6 +147,15 @@ impl Db {
             .exists([])?;
         if !has_marker {
             conn.execute_batch("ALTER TABLE variables ADD COLUMN enc INTEGER NOT NULL DEFAULT 0")?;
+        }
+        // Databases made before resource limits lack their columns.
+        for column in ["memory_mb", "cpu_milli"] {
+            let has = conn
+                .prepare("SELECT 1 FROM pragma_table_info('services') WHERE name=?")?
+                .exists([column])?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE services ADD COLUMN {column} INTEGER"))?;
+            }
         }
         // Databases made before watch paths lack their column.
         let has_watch = conn
@@ -352,7 +363,7 @@ impl Db {
     pub fn insert_service(&self, s: &Service) -> R<()> {
         self.c()
             .execute(
-                &format!("INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"),
+                &format!("INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
                 params![
                     s.id,
                     s.project_id,
@@ -365,7 +376,9 @@ impl Db {
                     s.port,
                     s.healthcheck_path,
                     s.volume_path,
-                    s.created_at
+                    s.created_at,
+                    s.memory_mb,
+                    s.cpu_milli
                 ],
             )
             .map(|_| ())
@@ -375,10 +388,20 @@ impl Db {
         self.c()
             .execute(
                 "UPDATE services SET name=?,image=?,repo=?,branch=?,start_command=?,build_command=?,
-                 port=?,healthcheck_path=?,volume_path=? WHERE id=?",
+                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=? WHERE id=?",
                 params![
-                    s.name, s.image, s.repo, s.branch, s.start_command, s.build_command, s.port,
-                    s.healthcheck_path, s.volume_path, s.id
+                    s.name,
+                    s.image,
+                    s.repo,
+                    s.branch,
+                    s.start_command,
+                    s.build_command,
+                    s.port,
+                    s.healthcheck_path,
+                    s.volume_path,
+                    s.memory_mb,
+                    s.cpu_milli,
+                    s.id
                 ],
             )
             .map(|_| ())
@@ -739,6 +762,8 @@ mod tests {
             port: None,
             healthcheck_path: None,
             volume_path: None,
+            memory_mb: None,
+            cpu_milli: None,
             created_at: now(),
         };
         db.insert_service(&svc).unwrap();

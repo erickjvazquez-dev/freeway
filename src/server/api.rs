@@ -440,6 +440,23 @@ fn apply(svc: &mut Service, input: ServiceInput) -> Result<(), ApiError> {
     if let Some(port) = input.port {
         svc.port = (port != 0).then_some(port);
     }
+    if let Some(mb) = input.memory_mb {
+        // The container engine refuses less than 6 MiB.
+        if mb != 0 && !(6..=4_194_304).contains(&mb) {
+            return Err(bad(
+                "a memory limit is between 6 and 4194304 MiB, or 0 for none",
+            ));
+        }
+        svc.memory_mb = (mb != 0).then_some(mb);
+    }
+    if let Some(milli) = input.cpu_milli {
+        if milli != 0 && !(10..=1_024_000).contains(&milli) {
+            return Err(bad(
+                "a processor limit is between 0.01 and 1024 cores, or 0 for none",
+            ));
+        }
+        svc.cpu_milli = (milli != 0).then_some(milli);
+    }
     if svc.image.is_some() && svc.repo.is_some() {
         return Err(bad(
             "a service runs either an image or a repository, not both",
@@ -469,6 +486,8 @@ async fn create_service(
         port: None,
         healthcheck_path: None,
         volume_path: None,
+        memory_mb: None,
+        cpu_milli: None,
         created_at: db::now(),
     };
     apply(&mut svc, input)?;
@@ -485,6 +504,30 @@ async fn get_service(
     let proj = project(&st, &svc.project_id)?;
     let env = environment(&st, &proj.id, &q)?;
     Ok(Json(status_of(&st, svc, &proj, &env)?))
+}
+
+/// What the service's live deployment is using right now.
+async fn get_usage(
+    State(st): St,
+    Path(id): Path<String>,
+    Query(q): Query<EnvQuery>,
+) -> Res<crate::model::Usage> {
+    let svc = service(&st, &id)?;
+    let env = environment(&st, &svc.project_id, &q)?;
+    let recent = st.db.deployments(&svc.id, &env.id, 20)?;
+    let Some(active) = recent.iter().find(|d| d.status == "active") else {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "the service is not running".into(),
+        ));
+    };
+    match st.runtime.usage(&active.id).await {
+        Some(usage) => Ok(Json(usage)),
+        None => Err(ApiError(
+            StatusCode::CONFLICT,
+            "usage is only known for services run in containers".into(),
+        )),
+    }
 }
 
 async fn update_service(
@@ -946,6 +989,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/services/{id}/deploy", post(deploy_service))
         .route("/services/{id}/upload", post(upload_service))
         .route("/services/{id}/stop", post(stop_service))
+        .route("/services/{id}/usage", get(get_usage))
         .route(
             "/services/{id}/webhook",
             post(create_webhook).delete(delete_webhook),
@@ -1316,6 +1360,8 @@ mod tests {
                 port: None,
                 healthcheck_path: None,
                 volume_path: None,
+                memory_mb: None,
+                cpu_milli: None,
                 created_at: db::now(),
             };
             st.db.insert_service(&svc).unwrap();

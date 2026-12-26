@@ -100,13 +100,20 @@ echo "QA: redis template"
 echo "QA: node app with variables and a health check"
 (cd "$WORK/site" && "$FREEWAY" add api >/dev/null)
 (cd "$WORK/api" && "$FREEWAY" link qa api >/dev/null \
-  && "$FREEWAY" set --healthcheck /health >/dev/null \
+  && "$FREEWAY" set --healthcheck /health --memory 96 --cpus 0.5 >/dev/null \
   && "$FREEWAY" variables set GREETING=hola 'REDIS_URL=${{cache.REDIS_URL}}' "MULTI=$(printf 'one\ntwo\nthree')" 'SPACED= "two  spaces" # kept ' >/dev/null \
   && "$FREEWAY" up >"$WORK/up3.log" 2>&1) || { fails=$((fails + 1)); tail -30 "$WORK/up3.log"; }
 check "node app sees its variable" api.qa.localhost / "greeting=hola"
 check "reference to another service resolves" api.qa.localhost / "redis=redis://cache:6379"
 check "a value of several lines arrives whole" api.qa.localhost / "lines=3"
 check "spaces, quotes and # arrive as typed" api.qa.localhost / 'spaced=[ "two  spaces" # kept ]'
+api_container="$(docker ps --filter label=freeway=1 --filter network-alias=api --format '{{.Names}}' | head -1)"
+[ -z "$api_container" ] && api_container="$(docker ps --filter label=freeway=1 --format '{{.Names}} {{.Image}}' | while read -r n i; do docker inspect "$n" --format '{{.HostConfig.Memory}}' | grep -qx 100663296 && echo "$n"; done | head -1)"
+limits="$(docker inspect "$api_container" --format '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}' 2>/dev/null)"
+[ "$limits" = "100663296 500000000" ] && echo "  ok   the memory and processor limits are on the container" || { echo "  FAIL limits on the container: '$limits', wanted '100663296 500000000'"; fails=$((fails + 1)); }
+stats="$(cd "$WORK/api" && "$FREEWAY" stats 2>&1)"
+echo "$stats" | grep -q "of 96 MiB" && echo "$stats" | grep -q "% of one core" \
+  && echo "  ok   usage is reported against the limit" || { echo "  FAIL usage: $stats"; fails=$((fails + 1)); }
 left_env="$(find "$WORK/data/logs" -name '*.env' | wc -l | tr -d ' ')"
 [ "$left_env" = "0" ] && echo "  ok   no variables file is left on disk" || { echo "  FAIL $left_env variables file(s) left on disk"; fails=$((fails + 1)); }
 

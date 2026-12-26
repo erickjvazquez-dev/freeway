@@ -366,6 +366,8 @@ async fn launch(
             network: super::runtime::network_name(&proj.id, &env.name),
             alias: svc.name.clone(),
             volume,
+            memory_mb: svc.memory_mb,
+            cpu_milli: svc.cpu_milli,
             log: st.log_path(&dep.id),
         })
         .await?;
@@ -982,6 +984,8 @@ mod tests {
             port: None,
             healthcheck_path: None,
             volume_path: None,
+            memory_mb: None,
+            cpu_milli: None,
             created_at: 0,
         }
     }

@@ -232,3 +232,14 @@ Every finding of the review is now either fixed or recorded as not a defect.
 
 One finding was not a defect: the base domain is already lower-cased when the
 server starts.
+
+## Binary size after HTTPS (2026-12-26)
+
+Release build for Windows, same machine and settings (`lto = "fat"`, one codegen unit, stripped).
+
+| Build | Size |
+|---|---|
+| `dca1a4f` (HTTPS listener, certificates from a folder) | 11,901,440 bytes |
+| `30c59fa` (plus ACME client, certificate parsing, redirect) | 13,126,656 bytes |
+
+Automatic certificates cost 1,225,216 bytes, 10.3% more. One build each; the size of a build does not vary between runs.

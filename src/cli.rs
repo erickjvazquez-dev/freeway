@@ -720,6 +720,29 @@ pub fn webhook(ctx: &Ctx, remove: bool) -> Result<()> {
     Ok(())
 }
 
+fn mib(bytes: u64) -> String {
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    if mib >= 1024.0 {
+        format!("{:.1} GiB", mib / 1024.0)
+    } else {
+        format!("{mib:.0} MiB")
+    }
+}
+
+/// Show what the linked service is using right now.
+pub fn stats(ctx: &Ctx) -> Result<()> {
+    let usage: crate::model::Usage =
+        ctx.client
+            .get(&format!("/services/{}/usage{}", ctx.service()?, ctx.q()))?;
+    println!("Processor  {:.1}% of one core", usage.cpu_percent);
+    println!(
+        "Memory     {} of {}",
+        mib(usage.memory_bytes),
+        mib(usage.memory_limit_bytes)
+    );
+    Ok(())
+}
+
 pub fn down(ctx: &Ctx) -> Result<()> {
     let _: Value = ctx.client.post(
         &format!("/services/{}/stop{}", ctx.service()?, ctx.q()),

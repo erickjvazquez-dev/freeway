@@ -489,6 +489,8 @@ pub mod testing {
             port: None,
             healthcheck_path: None,
             volume_path: None,
+            memory_mb: None,
+            cpu_milli: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();
@@ -558,6 +560,8 @@ pub mod testing {
             port: None,
             healthcheck_path: None,
             volume_path: None,
+            memory_mb: None,
+            cpu_milli: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();
