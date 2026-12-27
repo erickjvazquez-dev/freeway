@@ -605,6 +605,20 @@ pub async fn stop_in_flight(st: &AppState, service_id: &str) {
     }
 }
 
+/// The same, for one environment only.
+pub async fn stop_in_flight_in(st: &AppState, service_id: &str, env_id: &str) {
+    let in_flight = st
+        .db
+        .deployments_with_status(&["queued", "building", "deploying"])
+        .unwrap_or_default();
+    for dep in in_flight
+        .iter()
+        .filter(|d| d.service_id == service_id && d.environment_id == env_id)
+    {
+        stop_copies(st, &dep.id).await;
+    }
+}
+
 /// Delete stored builds of a service that no live deployment runs from.
 /// Replaced builds kept per service, so a deployment can be rolled back.
 pub const BUILDS_KEPT: usize = 3;
@@ -656,7 +670,7 @@ async fn pipeline(
     dep: &Deployment,
     tarball: Option<PathBuf>,
 ) -> Result<(), String> {
-    let svc = st
+    let mut svc = st
         .db
         .service(&dep.service_id)
         .map_err(es)?
@@ -671,6 +685,11 @@ async fn pipeline(
         .environment_by_id(&dep.environment_id)
         .map_err(es)?
         .ok_or("the environment was deleted")?;
+    // A preview of a pull request is built from that request's branch.
+    if let Some(branch) = st.db.preview_branch(&svc.id, &env.id).map_err(es)? {
+        svc.branch = Some(branch);
+    }
+    let svc = svc;
     let log = st.log_path(&dep.id);
     let docker = st.runtime.is_docker();
     st.db.set_status(&dep.id, "building", None).map_err(es)?;
@@ -1320,6 +1339,179 @@ mod tests {
         ] {
             assert_eq!(commit_id(not), None, "{not}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_gets_a_preview_built_from_its_branch_and_loses_it_when_closed() {
+        use crate::server::api::preview_event;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        // Nothing freeway knows how to run: each deploy fails after the
+        // clone, which is all this test needs.
+        std::fs::write(repo.join("notes.txt"), "one").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "one"]);
+        git(&repo, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(repo.join("notes.txt"), "two").unwrap();
+        git(&repo, &["commit", "-q", "-am", "two"]);
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        let feature = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        git(&repo, &["checkout", "-q", "-"]);
+
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let st = crate::server::testing::state(&data);
+        let project = st.db.create_project("auto").unwrap();
+        let prod = st
+            .db
+            .environment(&project.id, "production")
+            .unwrap()
+            .unwrap();
+        let mut svc = repo_service(repo.to_str().unwrap(), None);
+        svc.project_id = project.id.clone();
+        st.db.insert_service(&svc).unwrap();
+        let secret = crate::model::VariablesUpdate {
+            set: [("API_KEY".to_string(), "k-123".to_string())].into(),
+            ..Default::default()
+        };
+        st.db.update_variables(&svc.id, &prod.id, &secret).unwrap();
+        st.db.set_webhook_secret(&svc.id, "whsec_x").unwrap();
+
+        let notice = |action: &str, number: u64, branch: &str, from: &str| {
+            serde_json::to_vec(&json!({
+                "action": action,
+                "number": number,
+                "pull_request": {
+                    "head": { "ref": branch, "repo": { "full_name": from } },
+                    "base": { "repo": { "full_name": "me/app" } }
+                }
+            }))
+            .unwrap()
+        };
+        let tell = |body: Vec<u8>| {
+            let (st, id) = (st.clone(), svc.id.clone());
+            async move { preview_event(&st, &id, &body).await.map_err(|e| (e.0, e.1)) }
+        };
+        let envs = || {
+            let mut names: Vec<String> = st
+                .db
+                .environments(&project.id)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
+            names.sort();
+            names
+        };
+
+        // Off unless asked for.
+        let said = tell(notice("opened", 7, "feature", "me/app"))
+            .await
+            .unwrap();
+        assert!(said["ignored"].as_str().unwrap().contains("off"), "{said}");
+        st.db.set_webhook_previews(&svc.id, true).unwrap();
+
+        // Somebody else's code, a branch name that is not one, and a notice
+        // that says too little are all turned away.
+        let said = tell(notice("opened", 7, "feature", "stranger/app"))
+            .await
+            .unwrap();
+        assert!(
+            said["ignored"].as_str().unwrap().contains("forks"),
+            "{said}"
+        );
+        assert!(tell(notice("opened", 7, "--upload-pack=x", "me/app"))
+            .await
+            .is_err());
+        assert!(tell(b"{}".to_vec()).await.is_err());
+        assert!(tell(b"not json".to_vec()).await.is_err());
+        let said = tell(notice("labeled", 7, "feature", "me/app"))
+            .await
+            .unwrap();
+        assert!(said["ignored"].is_string(), "{said}");
+        assert_eq!(envs(), ["production"]);
+
+        // Opened: an environment of its own, production's variables, and a
+        // build of the request's branch, not the default one.
+        let said = tell(notice("opened", 7, "feature", "me/app"))
+            .await
+            .unwrap();
+        assert_eq!(said["preview"], "pr-7", "{said}");
+        assert!(
+            said["url"].as_str().unwrap().contains("web.pr-7.auto."),
+            "{said}"
+        );
+        assert_eq!(envs(), ["pr-7", "production"]);
+        let preview = st.db.environment(&project.id, "pr-7").unwrap().unwrap();
+        assert_eq!(
+            st.db.variables(&svc.id, &preview.id).unwrap()["API_KEY"],
+            "k-123"
+        );
+        let built = settled(&st, &svc.id, &preview.id).await;
+        assert_eq!(built.len(), 1);
+        let log_path = st.log_path(&built[0].id);
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log.contains(&format!("==> Commit {}", &feature[..12])),
+            "{log}"
+        );
+        assert!(st.db.deployments(&svc.id, &prod.id, 5).unwrap().is_empty());
+
+        // Pushed to: built again in the same place.
+        tell(notice("synchronize", 7, "feature", "me/app"))
+            .await
+            .unwrap();
+        assert_eq!(settled(&st, &svc.id, &preview.id).await.len(), 2);
+        assert_eq!(envs(), ["pr-7", "production"]);
+
+        // An environment somebody made by hand is not a preview to remove.
+        st.db.create_environment(&project.id, "pr-9").unwrap();
+        let said = tell(notice("closed", 9, "feature", "me/app"))
+            .await
+            .unwrap();
+        assert!(said["ignored"].is_string(), "{said}");
+        let said = tell(notice("closed", 8, "feature", "me/app"))
+            .await
+            .unwrap();
+        assert!(said["ignored"].is_string(), "{said}");
+        assert_eq!(envs(), ["pr-7", "pr-9", "production"]);
+
+        // Closed: the preview, its logs and its variables are gone;
+        // production is untouched.
+        let said = tell(notice("closed", 7, "feature", "me/app"))
+            .await
+            .unwrap();
+        assert_eq!(said["removed"], "pr-7", "{said}");
+        assert_eq!(envs(), ["pr-9", "production"]);
+        assert!(!log_path.exists());
+        assert!(st
+            .db
+            .deployment_ids_in(&svc.id, &preview.id)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            st.db.variables(&svc.id, &prod.id).unwrap()["API_KEY"],
+            "k-123"
+        );
+
+        // A project holds only so many previews.
+        for n in 100..119 {
+            st.db
+                .create_environment(&project.id, &format!("pr-{n}"))
+                .unwrap();
+        }
+        let (status, why) = tell(notice("opened", 7, "feature", "me/app"))
+            .await
+            .unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert!(why.contains("20 previews"), "{why}");
     }
 
     #[tokio::test]

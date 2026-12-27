@@ -697,14 +697,14 @@ pub fn set(ctx: &Ctx, input: ServiceInput) -> Result<()> {
 
 /// Create (or replace, or remove) the address and secret a git host uses to
 /// say that the service's repository was pushed to.
-pub fn webhook(ctx: &Ctx, remove: bool) -> Result<()> {
+pub fn webhook(ctx: &Ctx, remove: bool, previews: bool) -> Result<()> {
     let path = format!("/services/{}/webhook", ctx.service()?);
     if remove {
         let _: Value = ctx.client.delete(&path)?;
         println!("Removed. Push notices for this service are refused from now on.");
         return Ok(());
     }
-    let made: Value = ctx.client.post(&path, &json!({}))?;
+    let made: Value = ctx.client.post(&path, &json!({ "previews": previews }))?;
     println!(
         "Payload URL   <this server's public address>{}",
         made["path"].as_str().unwrap_or_default()
@@ -716,7 +716,15 @@ pub fn webhook(ctx: &Ctx, remove: bool) -> Result<()> {
     );
     println!();
     println!("The secret is shown once; running this again replaces it.");
-    println!("Add these as a webhook for push events on the repository.");
+    if previews {
+        println!("Add these as a webhook for push and pull request events on the repository.");
+        println!("Each pull request from a branch of the repository is deployed to an environment");
+        println!(
+            "of its own, pr-<number>, with production's variables, and removed when it closes."
+        );
+    } else {
+        println!("Add these as a webhook for push events on the repository.");
+    }
     Ok(())
 }
 

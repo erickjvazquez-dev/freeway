@@ -264,6 +264,9 @@ enum Cmd {
         /// Stop accepting push notices for this service.
         #[arg(long)]
         remove: bool,
+        /// Also deploy each pull request to an environment of its own.
+        #[arg(long, conflicts_with = "remove")]
+        previews: bool,
     },
     /// Run one command in the linked service's live build, with its
     /// variables and volume: freeway run -- npm run migrate
@@ -372,7 +375,7 @@ fn main() {
         Cmd::Domain { host, remove } => ctx().and_then(|c| cli::domain(&c, host, remove)),
         Cmd::Status => ctx().and_then(|c| cli::status(&c)),
         Cmd::Set { flags } => ctx().and_then(|c| cli::set(&c, flags.into())),
-        Cmd::Webhook { remove } => ctx().and_then(|c| cli::webhook(&c, remove)),
+        Cmd::Webhook { remove, previews } => ctx().and_then(|c| cli::webhook(&c, remove, previews)),
         Cmd::Run { command } => ctx().and_then(|c| cli::run(&c, command)),
         Cmd::Cron { cmd } => ctx().and_then(|c| match cmd {
             None => cli::cron_list(&c),

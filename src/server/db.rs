@@ -76,6 +76,11 @@ CREATE TABLE IF NOT EXISTS crons(
 CREATE TABLE IF NOT EXISTS webhooks(
   service_id TEXT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,
   secret TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS previews(
+  service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+  environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  branch TEXT NOT NULL, number INTEGER NOT NULL,
+  PRIMARY KEY(service_id, environment_id));
 CREATE TABLE IF NOT EXISTS domains(
   id TEXT PRIMARY KEY,
   service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
@@ -176,6 +181,15 @@ impl Db {
             .exists([])?;
         if !has_marker {
             conn.execute_batch("ALTER TABLE variables ADD COLUMN enc INTEGER NOT NULL DEFAULT 0")?;
+        }
+        // Databases made before previews lack the switch for them.
+        let has_previews = conn
+            .prepare("SELECT 1 FROM pragma_table_info('webhooks') WHERE name='previews'")?
+            .exists([])?;
+        if !has_previews {
+            conn.execute_batch(
+                "ALTER TABLE webhooks ADD COLUMN previews INTEGER NOT NULL DEFAULT 0",
+            )?;
         }
         // Databases made before resource limits lack their columns.
         for column in ["memory_mb", "cpu_milli", "replicas"] {
@@ -841,7 +855,7 @@ impl Db {
 
     pub fn set_webhook_secret(&self, service_id: &str, secret: &str) -> R<()> {
         self.c().execute(
-            "INSERT INTO webhooks VALUES(?,?)
+            "INSERT INTO webhooks(service_id,secret) VALUES(?,?)
              ON CONFLICT(service_id) DO UPDATE SET secret=excluded.secret",
             params![
                 service_id,
@@ -849,6 +863,94 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    /// Whether pull requests on the service's repository get a preview.
+    pub fn webhook_previews(&self, service_id: &str) -> bool {
+        self.c()
+            .query_row(
+                "SELECT previews FROM webhooks WHERE service_id=?",
+                [service_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    }
+
+    pub fn set_webhook_previews(&self, service_id: &str, on: bool) -> R<()> {
+        self.c().execute(
+            "UPDATE webhooks SET previews=? WHERE service_id=?",
+            params![on, service_id],
+        )?;
+        Ok(())
+    }
+
+    // Previews: an environment made for a pull request, and the branch a
+    // service is built from there.
+
+    pub fn set_preview(&self, service_id: &str, env_id: &str, branch: &str, number: u64) -> R<()> {
+        self.c().execute(
+            "INSERT INTO previews VALUES(?,?,?,?)
+             ON CONFLICT(service_id,environment_id) DO UPDATE SET branch=excluded.branch",
+            params![service_id, env_id, branch, number as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn preview_branch(&self, service_id: &str, env_id: &str) -> R<Option<String>> {
+        self.c()
+            .query_row(
+                "SELECT branch FROM previews WHERE service_id=? AND environment_id=?",
+                [service_id, env_id],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// Forget a service's preview in an environment. Returns how many
+    /// previews of other services the environment still holds.
+    pub fn remove_preview(&self, service_id: &str, env_id: &str) -> R<i64> {
+        let c = self.c();
+        c.execute(
+            "DELETE FROM previews WHERE service_id=? AND environment_id=?",
+            [service_id, env_id],
+        )?;
+        c.query_row(
+            "SELECT COUNT(*) FROM previews WHERE environment_id=?",
+            [env_id],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn deployment_ids_in(&self, service_id: &str, env_id: &str) -> R<Vec<String>> {
+        self.list(
+            "SELECT id FROM deployments WHERE service_id=? AND environment_id=?",
+            [service_id, env_id],
+            |r| r.get(0),
+        )
+    }
+
+    /// Delete a service's deployments in one environment, and its variables there.
+    pub fn forget_service_in(&self, service_id: &str, env_id: &str) -> R<()> {
+        let c = self.c();
+        for table in [
+            "deployments",
+            "variables",
+            "repo_heads",
+            "usage",
+            "crons",
+            "domains",
+        ] {
+            c.execute(
+                &format!("DELETE FROM {table} WHERE service_id=? AND environment_id=?"),
+                [service_id, env_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_environment(&self, id: &str) -> R<usize> {
+        self.c()
+            .execute("DELETE FROM environments WHERE id=?", [id])
     }
 
     pub fn remove_webhook(&self, service_id: &str) -> R<bool> {

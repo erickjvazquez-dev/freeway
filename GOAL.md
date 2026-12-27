@@ -68,7 +68,7 @@ From my knowledge of Railway, not checked against its current documentation. "Ye
 | Custom domains | Yes, without TLS |
 | Automatic HTTPS for app domains | Yes: certificates from Let's Encrypt or any ACME authority, renewed automatically (`--acme`); tested against a test authority, not yet against Let's Encrypt itself. HTTP is redirected to HTTPS once a name has a certificate. No wildcard certificates (needs DNS-01) |
 | Deploy on git push (GitHub) | Partly: the server checks each repository every minute and deploys a new commit; and `freeway webhook` gives a signed endpoint for instant deploys (GitHub signature format only) |
-| Preview environments per pull request | No |
+| Preview environments per pull request | Partly: `freeway webhook --previews` deploys each same-repository pull request to `pr-<number>` and removes it on close; one service per preview, GitHub only |
 | Watch paths (skip deploys that change nothing that runs) | Yes, from `railway.toml` |
 | Pre-deploy command (migrations) | Yes, from `railway.toml` |
 | Cron jobs, one-off commands with the service variables | Yes: `freeway run` and `freeway cron` (Railway runs a cron as its own service; here it is a command in an existing one) |
@@ -96,6 +96,7 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [ ] Roles: read-only and deploy-only tokens, per-project scope.
 - [ ] Metrics per service (requests, status codes, CPU, memory) in the dashboard.
 - [ ] Cron services and one-off commands (`freeway run`).
+- [x] Previews of pull requests: signed `pull_request` webhook events create `pr-<number>` (production's variables copied), build the request's branch, redeploy on push, and remove everything on close; forks, bad branch names and more than 20 previews per project are refused. Tested with a real local git repository and the HTTP route. Not done: delivery from GitHub itself not seen; other services of the project are not deployed into the preview; no comment back on the pull request; GitLab.
 - [x] Usage history: sampled once a minute for services in containers, kept a day in SQLite, `GET /services/{id}/usage/history?minutes=`, two charts on the dashboard's service page (checked in a headless browser, including keyboard reading and the table), a summary line in `freeway stats`. Not done: network and disk, longer than a day, the process runtime.
 - [x] Multiple replicas of a service behind the proxy: `freeway set --replicas N` (up to 16, docker runtime, not with a volume). Each copy is health-checked before the deployment goes live; requests take turns; a copy that is not accepting connections is passed over; `stats` adds the copies up. Container QA runs two copies, sees both answer, stops one and sees no failed request. Not done: copies on the process runtime; a copy that keeps crashing is restarted by the engine but not reported; a copy whose app hangs while its port stays open still gets its turn.
 - [ ] More than one machine.

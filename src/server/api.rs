@@ -25,7 +25,7 @@ use std::{
 type St = State<Arc<AppState>>;
 
 #[derive(Debug)]
-pub struct ApiError(StatusCode, String);
+pub struct ApiError(pub(super) StatusCode, pub(super) String);
 type Res<T> = Result<Json<T>, ApiError>;
 
 impl IntoResponse for ApiError {
@@ -722,7 +722,26 @@ fn signed_by(secret: &str, body: &[u8], header: &str) -> bool {
 }
 
 /// Create the service's push-notice secret, or replace it. Shown once.
-async fn create_webhook(State(st): St, Path(id): Path<String>) -> Res<Value> {
+#[derive(Deserialize, Default)]
+struct WebhookInput {
+    /// Deploy each pull request to an environment of its own.
+    #[serde(default)]
+    previews: bool,
+}
+
+async fn create_webhook(
+    State(st): St,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Res<Value> {
+    // No body at all is fine: that is how the webhook was made before previews.
+    let previews = if body.is_empty() {
+        false
+    } else {
+        serde_json::from_slice::<WebhookInput>(&body)
+            .map_err(|_| bad("the request body is not valid JSON"))?
+            .previews
+    };
     let svc = service(&st, &id)?;
     if svc.repo.is_none() {
         return Err(bad(
@@ -731,9 +750,12 @@ async fn create_webhook(State(st): St, Path(id): Path<String>) -> Res<Value> {
     }
     let secret = super::new_token().replacen("freeway_", "whsec_", 1);
     st.db.set_webhook_secret(&svc.id, &secret)?;
-    Ok(Json(
-        json!({ "path": format!("/hooks/{}", svc.id), "secret": secret }),
-    ))
+    st.db.set_webhook_previews(&svc.id, previews)?;
+    Ok(Json(json!({
+        "path": format!("/hooks/{}", svc.id),
+        "secret": secret,
+        "previews": previews
+    })))
 }
 
 async fn delete_webhook(State(st): St, Path(id): Path<String>) -> Res<Value> {
@@ -760,6 +782,12 @@ async fn receive_hook(
             "too many refused requests from this address. Wait a minute and try again.".into(),
         ));
     }
+    let event = req
+        .headers()
+        .get("x-github-event")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
     let signature = req
         .headers()
         .get("x-hub-signature-256")
@@ -786,11 +814,127 @@ async fn receive_hook(
             "missing or invalid signature".into(),
         ));
     }
+    if event == "pull_request" {
+        return preview_event(&st, &id, &body)
+            .await
+            .map(|said| (StatusCode::ACCEPTED, Json(said)));
+    }
     let checker = st.clone();
     tokio::spawn(async move {
         deploy::check_service(&checker, &id).await;
     });
     Ok((StatusCode::ACCEPTED, Json(json!({ "checking": true }))))
+}
+
+/// The most preview environments a project holds at once.
+const MAX_PREVIEWS: usize = 20;
+
+/// A signed notice about a pull request: deploy it to an environment of its
+/// own (`pr-<number>`) when it is opened or pushed to, and remove that
+/// when it is closed. Only what is needed is read from the notice: the
+/// action, the number, the branch, and whether it comes from a fork.
+pub(super) async fn preview_event(
+    st: &Arc<AppState>,
+    service_id: &str,
+    body: &[u8],
+) -> Result<Value, ApiError> {
+    let ignored = |why: &str| Ok(json!({ "ignored": why }));
+    if !st.db.webhook_previews(service_id) {
+        return ignored("previews are off for this service");
+    }
+    let notice: Value = serde_json::from_slice(body).map_err(|_| bad("the notice is not JSON"))?;
+    let (Some(action), Some(number)) = (notice["action"].as_str(), notice["number"].as_u64())
+    else {
+        return Err(bad("the notice names no action or pull request"));
+    };
+    let svc = service(st, service_id)?;
+    let name = format!("pr-{number}");
+    let existing = st.db.environment(&svc.project_id, &name)?;
+    match action {
+        "opened" | "reopened" | "synchronize" => {
+            let pr = &notice["pull_request"];
+            // Code from a fork is somebody else's code: it would run here
+            // with this service's variables.
+            let (head, base) = (
+                &pr["head"]["repo"]["full_name"],
+                &pr["base"]["repo"]["full_name"],
+            );
+            if !head.is_string() || head != base {
+                return ignored("pull requests from forks are not deployed");
+            }
+            let branch = pr["head"]["ref"].as_str().unwrap_or_default();
+            validate::branch(branch).map_err(bad)?;
+            let env = match existing {
+                Some(env) => env,
+                None => {
+                    let envs = st.db.environments(&svc.project_id)?;
+                    if envs.iter().filter(|e| e.name.starts_with("pr-")).count() >= MAX_PREVIEWS {
+                        return Err(ApiError(
+                            StatusCode::CONFLICT,
+                            format!("this project already has {MAX_PREVIEWS} previews; close some pull requests"),
+                        ));
+                    }
+                    let env = st.db.create_environment(&svc.project_id, &name)?;
+                    // It starts with the variables production has.
+                    if let Some(from) = envs
+                        .iter()
+                        .find(|e| e.name == "production")
+                        .or(envs.first())
+                    {
+                        let copy = VariablesUpdate {
+                            set: st.db.variables(&svc.id, &from.id)?,
+                            ..Default::default()
+                        };
+                        st.db.update_variables(&svc.id, &env.id, &copy)?;
+                    }
+                    env
+                }
+            };
+            st.db.set_preview(&svc.id, &env.id, branch, number)?;
+            let dep = start_deployment(st, &svc, &env, "repo", None, None)?;
+            let proj = project(st, &svc.project_id)?;
+            Ok(json!({
+                "preview": name,
+                "deployment": dep.id,
+                "url": st.public_url(&st.default_host(&svc, &proj, &env))
+            }))
+        }
+        "closed" => {
+            let Some(env) = existing else {
+                return ignored("there is no preview of this pull request");
+            };
+            // An environment of that name somebody made by hand is left alone.
+            if st.db.preview_branch(&svc.id, &env.id)?.is_none() {
+                return ignored("there is no preview of this pull request");
+            }
+            deploy::stop_in_flight_in(st, &svc.id, &env.id).await;
+            deploy::stop_service(st, &svc.id, Some(&env.id)).await;
+            let ids = st.db.deployment_ids_in(&svc.id, &env.id)?;
+            remove_deployment_files(st, &svc.id, ids);
+            st.db.forget_service_in(&svc.id, &env.id)?;
+            if st.db.remove_preview(&svc.id, &env.id)? == 0 {
+                st.db.delete_environment(&env.id)?;
+            }
+            st.rebuild_routes();
+            Ok(json!({ "removed": name }))
+        }
+        _ => ignored("nothing to do for this action"),
+    }
+}
+
+/// Remove the logs, builds and images of some of a service's deployments.
+fn remove_deployment_files(st: &Arc<AppState>, service_id: &str, ids: Vec<String>) {
+    let images = ids
+        .iter()
+        .map(|id| runtime::image_tag(service_id, id))
+        .collect();
+    for dep_id in &ids {
+        let _ = std::fs::remove_file(st.log_path(dep_id));
+        let _ = std::fs::remove_file(st.derived_path(dep_id));
+        let _ = std::fs::remove_dir_all(st.build_dir(dep_id));
+    }
+    let st = st.clone();
+    tokio::spawn(async move { st.runtime.remove("image", images).await });
 }
 
 // Variables.
@@ -1311,6 +1455,39 @@ mod tests {
             (status, answer),
             (StatusCode::ACCEPTED, json!({ "checking": true }))
         );
+
+        // A notice about a pull request needs the same signature, and does
+        // nothing unless previews were asked for with the webhook.
+        let about_pr = |headers: Vec<(&'static str, String)>| {
+            let mut headers = headers;
+            headers.push(("x-github-event", "pull_request".into()));
+            headers
+        };
+        assert_eq!(
+            call("POST", &hook, about_pr(vec![]), body).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, answer) = call("POST", &hook, about_pr(sign(&secret, body)), body).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(
+            answer["ignored"].as_str().unwrap().contains("off"),
+            "{answer}"
+        );
+        assert!(!st.db.webhook_previews(repo));
+        let (_, with) = call(
+            "POST",
+            &path,
+            {
+                let mut h = auth();
+                h.push(("content-type", "application/json".into()));
+                h
+            },
+            r#"{"previews":true}"#,
+        )
+        .await;
+        assert_eq!(with["previews"], true, "{with}");
+        assert!(st.db.webhook_previews(repo));
+        let secret = with["secret"].as_str().unwrap().to_string();
 
         // A new secret replaces the old one; removing it closes the door.
         let (_, again) = call("POST", &path, auth(), "").await;
