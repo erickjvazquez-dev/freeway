@@ -200,7 +200,37 @@ fn read_link() -> Result<Link> {
 
 fn write_link(link: &Link) -> Result<()> {
     std::fs::write(LINK_FILE, serde_json::to_string_pretty(link)? + "\n")?;
+    if keep_out_of_git(Path::new(".")) {
+        println!("Noted {LINK_FILE} in .git/info/exclude, so git leaves it alone.");
+    }
     Ok(())
+}
+
+/// If the folder is the top of a git repository, list the link file in the
+/// repository's own exclude file. That file is local and not part of any
+/// commit, so nothing the repository tracks is changed. Returns true if a
+/// line was added. Never an error: the link works without it.
+fn keep_out_of_git(dir: &Path) -> bool {
+    let info = dir.join(".git").join("info");
+    // A worktree or submodule has a .git file, not a folder; left alone.
+    if !dir.join(".git").is_dir() {
+        return false;
+    }
+    let exclude = info.join("exclude");
+    let had = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if had
+        .lines()
+        .any(|l| l.trim() == LINK_FILE || l.trim() == format!("/{LINK_FILE}"))
+    {
+        return false;
+    }
+    let mut text = had;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(LINK_FILE);
+    text.push('\n');
+    std::fs::create_dir_all(&info).is_ok() && std::fs::write(&exclude, text).is_ok()
 }
 
 /// Turn a folder name into a valid project or service name.
@@ -996,6 +1026,38 @@ mod tests {
             last_hour(&[point(1.0, 700), point(9.0, 1536), point(2.0, 800)]).unwrap(),
             "Last hour  memory peaked at 1.5 GiB; processor averaged 4.0%, peaked at 9.0% (3 samples)"
         );
+    }
+
+    #[test]
+    fn the_link_file_is_kept_out_of_git_without_touching_tracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // Not a repository: nothing to do.
+        assert!(!keep_out_of_git(d));
+        assert!(!d.join(".git").exists());
+        // A worktree's .git is a file: left alone.
+        std::fs::write(d.join(".git"), "gitdir: elsewhere").unwrap();
+        assert!(!keep_out_of_git(d));
+        std::fs::remove_file(d.join(".git")).unwrap();
+
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        assert!(keep_out_of_git(d), "the info folder is made if missing");
+        let exclude = d.join(".git").join("info").join("exclude");
+        assert_eq!(
+            std::fs::read_to_string(&exclude).unwrap(),
+            ".freeway.json\n"
+        );
+        assert!(!keep_out_of_git(d), "once is enough");
+
+        // What was there stays, with or without a final newline.
+        std::fs::write(&exclude, "# mine\n*.log").unwrap();
+        assert!(keep_out_of_git(d));
+        assert_eq!(
+            std::fs::read_to_string(&exclude).unwrap(),
+            "# mine\n*.log\n.freeway.json\n"
+        );
+        std::fs::write(&exclude, "/.freeway.json\n").unwrap();
+        assert!(!keep_out_of_git(d));
     }
 
     #[test]

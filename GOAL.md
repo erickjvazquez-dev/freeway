@@ -40,7 +40,7 @@ The owner's direction: deploy his own repos with Freeway, starting with `context
 - [x] REAL-8 A build that fails on a network error is not tried again. Offer `freeway up --retries N`, or retry once when the build log shows a download error. Done for image builds: two more tries when the output shows a network error (5 s, then 20 s). Not done: the process runtime's install steps.
 - [x] REAL-3 The health check path and timeout of `railway.toml` / `railway.json` are used when the service has none of its own (tested end to end). Not read yet: start and build commands, `dockerfilePath`, watch patterns, restart policy.
 - [x] REAL-4 The port a Dockerfile `EXPOSE`s is used when the service has no port set (unit-tested; not yet seen on a real container, since context-forge uses 8080, which was already the default).
-- [ ] REAL-5 `.freeway.json` appears as an untracked file in the app's repository; say so on `init` or keep the link outside the folder.
+- [x] REAL-5 `.freeway.json` appeared as an untracked file in the app's repository. `init`, `link` and `up` now list it in the repository's own `.git/info/exclude` (local, never committed) and say so once.
 
 
 - [x] FLAKE-2 CI failed once (3ec9eee, Ubuntu): an app found its port taken ("Address already in use") between freeway picking it and the app binding it, with 15 test servers starting apps at once. A start that fails with that message is now tried once more on another port (first copy only, not extra copies). The window itself remains: the port is still picked by binding and releasing it.
