@@ -248,9 +248,16 @@ impl AppState {
                 continue;
             };
             let copies = self.db.copies(&dep.id).unwrap_or_default();
-            if !copies.is_empty() {
-                let ports = std::iter::once(port).chain(copies.into_iter().map(|(_, p)| p));
-                pools.insert(port, Arc::new(Pool::new(ports.collect())));
+            // The first port may also be a copy's, once that copy has taken
+            // over from a first one that kept stopping; counted once.
+            let mut ports = vec![port];
+            for (_, p) in copies {
+                if !ports.contains(&p) {
+                    ports.push(p);
+                }
+            }
+            if ports.len() > 1 {
+                pools.insert(port, Arc::new(Pool::new(ports)));
             }
             table.insert(self.default_host(&svc, &proj, &env), port);
             for d in self.db.domains(&svc.id, &env.id).unwrap_or_default() {

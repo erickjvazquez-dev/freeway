@@ -398,6 +398,12 @@ fn copy_of(id: &str) -> Option<(&str, u32)> {
 }
 
 /// A deployment and its extra copies, as the runtime knows them.
+/// True once a deployment's first copy has been taken out of service and
+/// one of the others answers on the deployment's own port in its place.
+fn first_is_out(dep: &Deployment, copies: &[(u32, u16)]) -> bool {
+    copies.iter().any(|(_, port)| Some(*port) == dep.host_port)
+}
+
 pub fn copy_ids(st: &AppState, dep_id: &str) -> Vec<String> {
     let extra = st.db.copies(dep_id).unwrap_or_default();
     std::iter::once(dep_id.to_string())
@@ -408,15 +414,22 @@ pub fn copy_ids(st: &AppState, dep_id: &str) -> Vec<String> {
 /// What a deployment is using now: its copies together, against their
 /// limits together. `None` where the runtime cannot tell.
 pub async fn usage_of(st: &AppState, dep_id: &str) -> Option<crate::model::Usage> {
-    let mut total = st.runtime.usage(dep_id).await?;
-    for id in copy_ids(st, dep_id).iter().skip(1) {
-        if let Some(one) = st.runtime.usage(id).await {
-            total.cpu_percent += one.cpu_percent;
-            total.memory_bytes += one.memory_bytes;
-            total.memory_limit_bytes += one.memory_limit_bytes;
+    let mut total: Option<crate::model::Usage> = None;
+    // Any copy may be gone, the first included; the rest still count.
+    for id in copy_ids(st, dep_id) {
+        let Some(one) = st.runtime.usage(&id).await else {
+            continue;
+        };
+        match total.as_mut() {
+            Some(sum) => {
+                sum.cpu_percent += one.cpu_percent;
+                sum.memory_bytes += one.memory_bytes;
+                sum.memory_limit_bytes += one.memory_limit_bytes;
+            }
+            None => total = Some(one),
         }
     }
-    Some(total)
+    total
 }
 
 /// Stop a deployment's app, every copy of it.
@@ -987,18 +1000,17 @@ pub async fn reconcile(st: &Arc<AppState>) {
         .unwrap_or_default()
     {
         let revived = if st.runtime.is_docker() {
-            let up =
-                st.runtime.is_running(&dep.id).await || st.runtime.restart_existing(&dep.id).await;
-            if up {
-                // The copy of its output into the log ended with the old server.
-                st.runtime
-                    .follow_container(&dep.id, &st.log_path(&dep.id), false);
-                // Extra copies come back on a best effort: the first one serves meanwhile.
-                for id in copy_ids(st, &dep.id).iter().skip(1) {
-                    if st.runtime.is_running(id).await || st.runtime.restart_existing(id).await {
-                        st.runtime
-                            .follow_container(id, &st.log_path(&dep.id), false);
-                    }
+            // A first copy that was taken out of service stays out; the
+            // deployment is up if the copy answering on its port is.
+            let copies = st.db.copies(&dep.id).unwrap_or_default();
+            let skip = usize::from(first_is_out(&dep, &copies));
+            let mut up = false;
+            for (i, id) in copy_ids(st, &dep.id).iter().enumerate().skip(skip) {
+                if st.runtime.is_running(id).await || st.runtime.restart_existing(id).await {
+                    // The copy of its output into the log ended with the old server.
+                    st.runtime
+                        .follow_container(id, &st.log_path(&dep.id), false);
+                    up |= i == skip;
                 }
             }
             up
@@ -1056,14 +1068,43 @@ pub fn app_exited(st: &Arc<AppState>, restarts: &mut Restarts, dep_id: String) {
     // One of several copies keeps stopping: it alone is taken out of
     // service, and the others go on answering.
     if let Some((parent, n)) = copy_of(&dep_id) {
-        if !matches!(st.db.deployment(parent), Ok(Some(d)) if d.status == "active") {
+        let Ok(Some(dep)) = st.db.deployment(parent) else {
+            return;
+        };
+        if dep.status != "active" {
             return;
         }
+        let before = st.db.copies(parent).unwrap_or_default();
+        let first_out = first_is_out(&dep, &before);
         if !matches!(st.db.remove_copy(parent, n), Ok(1)) {
             return;
         }
+        let rest = st.db.copies(parent).unwrap_or_default();
+        let was_first_port = before
+            .iter()
+            .any(|(m, port)| *m == n && Some(*port) == dep.host_port);
+        if was_first_port {
+            // This copy had taken the first one's place. The next takes it
+            // over; with none left, nothing is running any more.
+            let Some((_, next)) = rest.first().copied() else {
+                logline(
+                    &st.log_path(parent),
+                    "==> The last copy keeps stopping too. The deployment is taken out of service.",
+                );
+                let _ = st.db.set_status(
+                    parent,
+                    "crashed",
+                    Some("every copy stopped again and again; see its logs"),
+                );
+                st.rebuild_routes();
+                let st = st.clone();
+                tokio::spawn(async move { st.runtime.stop(&dep_id).await });
+                return;
+            };
+            let _ = st.db.set_port(parent, next);
+        }
         st.rebuild_routes();
-        let left = st.db.copies(parent).map_or(0, |c| c.len()) + 1;
+        let left = rest.len() + usize::from(!first_out);
         logline(
             &st.log_path(parent),
             &format!(
@@ -1078,6 +1119,27 @@ pub fn app_exited(st: &Arc<AppState>, restarts: &mut Restarts, dep_id: String) {
         return;
     }
     let log = st.log_path(&dep_id);
+    // With other copies running, only the first goes: requests are sent to
+    // the next copy's port from now on, and the deployment stays live.
+    let copies = st.db.copies(&dep_id).unwrap_or_default();
+    if let (Ok(Some(dep)), Some((_, next))) = (st.db.deployment(&dep_id), copies.first().copied()) {
+        if first_is_out(&dep, &copies) {
+            return;
+        }
+        if st.db.set_port(&dep_id, next).is_ok() {
+            st.rebuild_routes();
+            logline(
+                &log,
+                &format!(
+                    "==> The first copy keeps stopping. It is taken out of service; {} still running. Deploy again to bring it back.",
+                    copies.len()
+                ),
+            );
+            let st = st.clone();
+            tokio::spawn(async move { st.runtime.stop(&dep_id).await });
+            return;
+        }
+    }
     if st.runtime.is_docker() {
         // The engine restarts containers itself; this one keeps stopping.
         logline(
@@ -1496,6 +1558,47 @@ mod tests {
             log.contains("Copy 2 keeps stopping") && log.contains("2 still running"),
             "{log}"
         );
+
+        // The first copy keeps stopping as well: copy 3 takes its place and
+        // the deployment stays live. Said again, nothing more happens.
+        for _ in 0..2 {
+            app_exited(&st, &mut Restarts::default(), dep.id.clone());
+        }
+        let now = st.db.deployment(&dep.id).unwrap().unwrap();
+        assert_eq!((now.status.as_str(), now.host_port), ("active", Some(4003)));
+        let routed = || {
+            st.routes
+                .read()
+                .unwrap()
+                .values()
+                .copied()
+                .collect::<Vec<u16>>()
+        };
+        assert_eq!(routed(), [4003]);
+        assert!(
+            st.pools.read().unwrap().is_empty(),
+            "one port needs no turns"
+        );
+        let log = std::fs::read_to_string(st.log_path(&dep.id)).unwrap();
+        assert_eq!(
+            log.matches("The first copy keeps stopping").count(),
+            1,
+            "{log}"
+        );
+        assert!(
+            log.contains("taken out of service; 1 still running"),
+            "{log}"
+        );
+        // And when the last one goes too, the deployment is marked crashed.
+        app_exited(&st, &mut Restarts::default(), copy_id(&dep.id, 3));
+        let now = st.db.deployment(&dep.id).unwrap().unwrap();
+        assert_eq!(now.status, "crashed");
+        assert!(routed().is_empty());
+        st.db.set_status(&dep.id, "active", None).unwrap();
+        st.db.set_port(&dep.id, 4000).unwrap();
+        st.db.add_copy(&dep.id, 3, 4003).unwrap();
+        st.rebuild_routes();
+        let log = std::fs::read_to_string(st.log_path(&dep.id)).unwrap();
 
         // Said twice, or about a copy that never was: nothing more happens.
         app_exited(&st, &mut restarts, copy(2));
