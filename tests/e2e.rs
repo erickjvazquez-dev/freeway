@@ -1001,6 +1001,47 @@ fn listening(port: u16) -> bool {
 }
 
 #[test]
+fn a_start_that_finds_its_port_taken_is_tried_once_more() {
+    let s = Server::start();
+    s.login();
+    // The first start says what an app says when another program holds its
+    // port, and exits. The second serves.
+    let start = if cfg!(windows) {
+        format!("if exist tried (\"{BIN}\" static-serve .) else (echo x> tried & echo error: Address already in use & exit 1)")
+    } else {
+        format!("if [ -f tried ]; then exec \"{BIN}\" static-serve .; else touch tried; echo 'error: Address already in use'; exit 1; fi")
+    };
+    let app = s.app("unlucky", &[("index.html", "second time lucky")]);
+    std::fs::write(app.join("Procfile"), format!("web: {start}\n")).unwrap();
+    s.ok(&app, &["init", "ports"]);
+    let out = s.ok(&app, &["up"]);
+    assert!(out.contains("was taken by another program"), "{out}");
+    assert_eq!(
+        s.site("unlucky.ports.localhost", "/").1,
+        "second time lucky"
+    );
+
+    // An app that fails for any other reason is not started twice, and one
+    // that keeps saying its port is taken is given up on after the second go.
+    let broken = s.app("broken", &[("index.html", "never")]);
+    s.ok(&broken, &["link", "ports"]);
+    let up_says = |line: &str| {
+        std::fs::write(broken.join("Procfile"), format!("web: {line}\n")).unwrap();
+        let out = s.cli(&broken, &["up", "--service", "broken"]);
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
+    };
+    let said = up_says("echo something else went wrong && exit 1");
+    assert!(!said.contains("was taken by another program"), "{said}");
+    let said = up_says("echo Address already in use && exit 1");
+    assert_eq!(
+        said.matches("was taken by another program").count(),
+        1,
+        "{said}"
+    );
+}
+
+#[test]
 fn apps_do_not_outlive_a_server_that_was_killed() {
     let mut s = Server::start();
     s.login();

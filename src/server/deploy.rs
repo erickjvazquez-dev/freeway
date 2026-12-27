@@ -426,6 +426,33 @@ pub async fn stop_copies(st: &AppState, dep_id: &str) {
     }
 }
 
+/// True if what was written to a log from `from` on says the app could not
+/// listen because its address was in use.
+fn port_was_taken(log: &Path, from: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut said = String::new();
+    let read = std::fs::File::open(log).and_then(|mut f| {
+        f.seek(SeekFrom::Start(from))?;
+        f.take(256 * 1024).read_to_string(&mut said)
+    });
+    read.is_ok() && says_address_in_use(&said)
+}
+
+fn says_address_in_use(said: &str) -> bool {
+    let said = said.to_ascii_lowercase();
+    [
+        "address already in use",
+        "eaddrinuse",
+        "address in use",
+        "os error 98",
+        "os error 48",
+        "os error 10048",
+        "only one usage of each socket address",
+    ]
+    .iter()
+    .any(|sign| said.contains(sign))
+}
+
 /// How long a command run on its own may take.
 pub const RUN_LIMIT: Duration = Duration::from_secs(900);
 
@@ -824,8 +851,6 @@ async fn pipeline(
         still_wanted(st, &dep.id)?;
     }
     logline(&log, "==> Starting");
-    let port = launch(st, dep, &svc, &proj, &env, &artifact).await?;
-    st.db.set_port(&dep.id, port).map_err(es)?;
     // The service's own settings win over what the app's files say.
     let derived = st.derived(&artifact);
     let path = svc.healthcheck_path.clone().or(derived.healthcheck_path);
@@ -834,7 +859,30 @@ async fn pipeline(
             .healthcheck_timeout
             .unwrap_or(st.cfg.health_timeout_secs),
     );
-    wait_healthy(st, &dep.id, port, path.as_deref(), limit).await?;
+    let mut tries = 0;
+    loop {
+        let said_before = std::fs::metadata(&log).map_or(0, |m| m.len());
+        let port = launch(st, dep, &svc, &proj, &env, &artifact).await?;
+        st.db.set_port(&dep.id, port).map_err(es)?;
+        match wait_healthy(st, &dep.id, port, path.as_deref(), limit).await {
+            Ok(()) => break,
+            // The port was free when it was picked, and another program took
+            // it before the app did. That is nobody's fault: once more, on
+            // another port.
+            Err(_) if tries == 0 && port_was_taken(&log, said_before) => {
+                tries += 1;
+                st.runtime.stop(&dep.id).await;
+                still_wanted(st, &dep.id)?;
+                logline(
+                    &log,
+                    &format!(
+                        "==> Port {port} was taken by another program. Starting again on another."
+                    ),
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
     still_wanted(st, &dep.id)?;
 
     // The other copies, each checked like the first. None takes requests
@@ -1366,6 +1414,37 @@ mod tests {
         ] {
             assert_eq!(commit_id(not), None, "{not}");
         }
+    }
+
+    #[test]
+    fn a_taken_port_is_told_from_other_failures() {
+        for said in [
+            "error: Address already in use (os error 98)",
+            "Error: listen EADDRINUSE: address already in use 0.0.0.0:3000",
+            "OSError: [Errno 98] Address already in use",
+            "bind: Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)",
+            "[Errno 48] error while attempting to bind on address ('0.0.0.0', 8000): address in use",
+        ] {
+            assert!(says_address_in_use(said), "{said}");
+        }
+        for said in [
+            "",
+            "panicked at main.rs",
+            "connection refused (os error 111)",
+            "error 980",
+        ] {
+            assert!(!says_address_in_use(said), "{said}");
+        }
+        // Only what this start wrote counts, not an older failure above it.
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("d.log");
+        std::fs::write(&log, "old: Address already in use\n").unwrap();
+        let from = std::fs::metadata(&log).unwrap().len();
+        assert!(port_was_taken(&log, 0));
+        assert!(!port_was_taken(&log, from));
+        std::fs::write(&log, "old: Address already in use\nnew: EADDRINUSE\n").unwrap();
+        assert!(port_was_taken(&log, from));
+        assert!(!port_was_taken(&dir.path().join("missing.log"), 0));
     }
 
     #[tokio::test]

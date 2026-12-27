@@ -43,6 +43,7 @@ The owner's direction: deploy his own repos with Freeway, starting with `context
 - [ ] REAL-5 `.freeway.json` appears as an untracked file in the app's repository; say so on `init` or keep the link outside the folder.
 
 
+- [x] FLAKE-2 CI failed once (3ec9eee, Ubuntu): an app found its port taken ("Address already in use") between freeway picking it and the app binding it, with 15 test servers starting apps at once. A start that fails with that message is now tried once more on another port (first copy only, not extra copies). The window itself remains: the port is still picked by binding and releasing it.
 - [ ] FLAKE-1 Seen once on Windows (2026-12-26): after a failed deploy the old version answered 502. Not reproduced in 52 further runs; the test now prints status and logs when it happens. Find the cause if it recurs.
 - [ ] COV-1 Coverage campaign. Floor 92 (CI on Linux 94.74%, Windows 93.37%, tests and container QA together). Left: `cli.rs` and the rest of `server/runtime.rs`.
 - [ ] PERF-1 Proxy speed. Done: hyper client instead of reqwest (likely 5–10% faster, see docs/quality.md). Left: measure on a quiet machine; look at per-request allocations (URL string, header copies); the proxy does each request twice, so the ceiling is about half of direct speed.
