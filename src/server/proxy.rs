@@ -55,6 +55,11 @@ pub fn upstream_client() -> Upstream {
 }
 
 /// Send an ordinary request to the app and pass its answer back.
+/// Marks an answer made up here because no connection to the app could be
+/// opened: nothing was sent, so the request can safely go elsewhere.
+#[derive(Clone)]
+struct NotReached;
+
 async fn forward(
     st: &AppState,
     method: axum::http::Method,
@@ -87,6 +92,11 @@ async fn forward(
                 parts.headers.remove(name);
             }
             Response::from_parts(parts, Body::new(IdleLimit::new(body, idle)))
+        }
+        Ok(Err(e)) if e.is_connect() => {
+            let mut answer = bad_gateway();
+            answer.extensions_mut().insert(NotReached);
+            answer
         }
         _ => bad_gateway(),
     }
@@ -231,8 +241,8 @@ async fn handle(
     // A service running as several copies: each takes a turn, and a copy
     // that is not accepting connections is passed over.
     let pool = st.pools.read().unwrap().get(&port).cloned();
-    let port = match pool {
-        Some(pool) => first_open(&pool.in_turn()).await,
+    let port = match &pool {
+        Some(pool) => first_open(pool).await,
         None => port,
     };
 
@@ -240,7 +250,8 @@ async fn handle(
         .uri()
         .path_and_query()
         .map(|p| p.as_str())
-        .unwrap_or("/");
+        .unwrap_or("/")
+        .to_string();
     let url = format!("http://127.0.0.1:{port}{path}");
     let (mut parts, body) = req.into_parts();
     // A request to switch protocols (WebSocket is the usual one). The header
@@ -297,7 +308,11 @@ async fn handle(
         None => parts.headers.contains_key(header::TRANSFER_ENCODING),
     };
     if upgrade.is_none() {
-        return forward(
+        // A request without a body can be sent again to another copy if the
+        // one chosen turns out to be gone.
+        let again = (pool.is_some() && !has_body)
+            .then(|| (parts.method.clone(), headers.clone(), length.clone()));
+        let answer = forward(
             &st,
             parts.method,
             &url,
@@ -306,6 +321,22 @@ async fn handle(
             if has_body { body } else { Body::empty() },
         )
         .await;
+        let Some(pool) = &pool else {
+            return answer;
+        };
+        if answer.extensions().get::<NotReached>().is_none() {
+            return answer;
+        }
+        pool.note(port, false);
+        let Some((method, headers, length)) = again else {
+            return answer;
+        };
+        let other = first_open(pool).await;
+        if other == port {
+            return answer;
+        }
+        let url = format!("http://127.0.0.1:{other}{path}");
+        return forward(&st, method, &url, headers, length, Body::empty()).await;
     }
     let mut out = st.http.request(parts.method, url).headers(headers);
     if let Some(protocol) = &upgrade {
@@ -378,16 +409,24 @@ pub fn router(st: Arc<AppState>) -> Router {
     Router::new().fallback(handle).with_state(st)
 }
 
-/// The first of these local ports that accepts a connection, or the first
-/// of all when none does (the request then fails as it would have).
-async fn first_open(ports: &[u16]) -> u16 {
-    for &port in ports {
+/// The copy whose turn it is, or the next one that accepts a connection if
+/// that one does not; the first of all when none does (the request then
+/// fails as it would have). A copy that accepted one within the last
+/// second is not asked again.
+async fn first_open(pool: &crate::server::Pool) -> u16 {
+    let ports = pool.in_turn();
+    for &port in &ports {
+        if pool.trusted(port) {
+            return port;
+        }
         let open = tokio::time::timeout(
             std::time::Duration::from_millis(300),
             tokio::net::TcpStream::connect(("127.0.0.1", port)),
         )
         .await;
-        if matches!(open, Ok(Ok(_))) {
+        let up = matches!(open, Ok(Ok(_)));
+        pool.note(port, up);
+        if up {
             return port;
         }
     }
@@ -472,6 +511,46 @@ mod tests {
         (port, task)
     }
 
+    /// A measurement, not a check: what sharing requests between copies
+    /// costs each request. Run with
+    /// `cargo test --release --lib what_taking_turns_costs -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn what_taking_turns_costs() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::server::testing::state(dir.path());
+        let (a, _a) = named("a").await;
+        let (b, _b) = named("b").await;
+        st.routes.write().unwrap().insert("one.test".into(), a);
+        st.routes.write().unwrap().insert("many.test".into(), b);
+        st.pools
+            .write()
+            .unwrap()
+            .insert(b, Arc::new(crate::server::Pool::new(vec![b, a])));
+        let run = |host: &'static str, n: usize| {
+            let st = st.clone();
+            async move {
+                let started = std::time::Instant::now();
+                for _ in 0..n {
+                    let req = Request::builder()
+                        .uri("/")
+                        .header("host", host)
+                        .body(Body::empty())
+                        .unwrap();
+                    assert_eq!(through(&st, req).await.0, StatusCode::OK);
+                }
+                started.elapsed().as_secs_f64() * 1e6 / n as f64
+            }
+        };
+        run("one.test", 500).await;
+        run("many.test", 500).await;
+        for round in 1..=3 {
+            let one = run("one.test", 4000).await;
+            let many = run("many.test", 4000).await;
+            println!("round {round}: one copy {one:.0} us/request, two copies {many:.0} us/request, extra {:.0} us", many - one);
+        }
+    }
+
     #[tokio::test]
     async fn copies_of_a_service_take_turns_and_a_dead_one_is_passed_over() {
         let dir = tempfile::tempdir().unwrap();
@@ -509,8 +588,33 @@ mod tests {
             let (status, _, body) = ask().await;
             assert_eq!((status, body.as_str()), (StatusCode::OK, "a"));
         }
+        // A request with a body cannot be sent twice: the first one that meets
+        // the dead copy fails, and that is what takes it out of the turns.
+        let post = || {
+            let st = st.clone();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("host", "many.test")
+                    .header("content-length", "2")
+                    .body(Body::from("hi"))
+                    .unwrap();
+                through(&st, req).await.0
+            }
+        };
+        let pool = st.pools.read().unwrap()[&a].clone();
+        pool.note(b, true);
+        let mut failed = 0;
+        for _ in 0..6 {
+            if post().await != StatusCode::OK {
+                failed += 1;
+            }
+        }
+        assert!(failed <= 1, "{failed} requests with a body failed");
+        assert!(!pool.trusted(b) && pool.trusted(a));
         // With none open the first is tried, and the request fails as usual.
-        assert_eq!(first_open(&[b]).await, b);
+        assert_eq!(first_open(&crate::server::Pool::new(vec![b])).await, b);
     }
 
     #[tokio::test]

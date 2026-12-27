@@ -181,6 +181,29 @@ build against new, alternated twice (Windows, peak working set).
 | Previous (upload held in memory) | 234,479,616 bytes | 237,101,056 bytes |
 | New (upload streamed to disk) | 18,948,096 bytes | 11,800,576 bytes |
 
+### Sharing requests between copies (2026-12-26)
+
+With several copies of a service the proxy first opened a connection to the
+chosen copy to see that it was up, before every request. Measured with
+`cargo test --release --lib what_taking_turns_costs -- --ignored --nocapture`
+(4,000 requests one after another through the proxy code to an in-process
+app, three rounds; Windows 11, loopback):
+
+| Measure | Before | After |
+|---|---|---|
+| One copy, per request | 141 / 131 / 121 us | 131 / 130 / 139 us |
+| Two copies, per request | 499 / 465 / 486 us | 134 / 131 / 135 us |
+| Extra for taking turns | 358 / 334 / 365 us | 3 / 1 / -4 us |
+
+What changed: a copy that accepted a connection within the last second is not
+asked again; a forward that cannot connect clears that at once, and a request
+without a body is then sent to another copy, so it is still answered. A
+request with a body cannot be sent twice: the first one to meet a copy that
+has just died fails (at most one in the test), where before none did. In a
+Linux container the "after" figures read 165 / 163 / 164 us against 160 / 169
+/ 163 us for one copy; "before" was not measured there. This is the proxy
+code driven in-process, not a load test over the network.
+
 ## Dependency audit
 
 `cargo audit` against the RustSec advisory database.

@@ -265,13 +265,49 @@ impl AppState {
 pub struct Pool {
     ports: Vec<u16>,
     turn: std::sync::atomic::AtomicUsize,
+    /// When each port last accepted a connection, in milliseconds since
+    /// `born` plus one; zero for never, or not since it last failed.
+    seen: Vec<std::sync::atomic::AtomicU64>,
+    born: std::time::Instant,
 }
+
+/// How long a copy that accepted a connection is trusted to still be up.
+/// Checking before every request costs more than the request itself.
+const TRUSTED_FOR_MS: u64 = 1000;
 
 impl Pool {
     pub fn new(ports: Vec<u16>) -> Self {
         Pool {
+            seen: ports.iter().map(|_| Default::default()).collect(),
             ports,
             turn: Default::default(),
+            born: std::time::Instant::now(),
+        }
+    }
+
+    fn slot(&self, port: u16) -> Option<&std::sync::atomic::AtomicU64> {
+        let at = self.ports.iter().position(|p| *p == port)?;
+        self.seen.get(at)
+    }
+
+    /// True if the port accepted a connection within the last second.
+    pub fn trusted(&self, port: u16) -> bool {
+        let now = self.born.elapsed().as_millis() as u64 + 1;
+        self.slot(port).is_some_and(|seen| {
+            let at = seen.load(std::sync::atomic::Ordering::Relaxed);
+            at != 0 && now.saturating_sub(at) <= TRUSTED_FOR_MS
+        })
+    }
+
+    /// Note that the port accepted a connection just now (`true`), or
+    /// failed, so that it is checked again before its next turn.
+    pub fn note(&self, port: u16, up: bool) {
+        let now = self.born.elapsed().as_millis() as u64 + 1;
+        if let Some(seen) = self.slot(port) {
+            seen.store(
+                if up { now } else { 0 },
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
 
@@ -586,6 +622,13 @@ pub mod testing {
             Some(&4321)
         );
         let pool = st.pools.read().unwrap().get(&4321).cloned().unwrap();
+        // A port is trusted only after it answered, and not once it failed.
+        assert!(!pool.trusted(4322) && !pool.trusted(9));
+        pool.note(4322, true);
+        pool.note(9, true);
+        assert!(pool.trusted(4322) && !pool.trusted(4321) && !pool.trusted(9));
+        pool.note(4322, false);
+        assert!(!pool.trusted(4322));
         assert_eq!(pool.in_turn(), [4321, 4322, 4323]);
         assert_eq!(pool.in_turn(), [4322, 4323, 4321]);
         assert_eq!(pool.in_turn(), [4323, 4321, 4322]);
