@@ -1664,7 +1664,7 @@ mod tests {
         };
         st.db.insert_service(&svc).unwrap();
         let now = db::now();
-        for ago in [26 * 3600, 3 * 3600, 30 * 60, 60] {
+        for ago in [26 * 3600, 3 * 3600, 30 * 60, 20] {
             let point = UsagePoint {
                 at: now - ago,
                 cpu_percent: 1.5,
