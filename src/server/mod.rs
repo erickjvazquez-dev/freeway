@@ -7,6 +7,7 @@ pub mod cron;
 pub mod db;
 pub mod deploy;
 pub mod listen;
+pub mod metrics;
 pub mod proxy;
 pub mod runtime;
 pub mod secrets;
@@ -393,6 +394,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     }
 
     tokio::spawn(cron::run_forever(st.clone()));
+    tokio::spawn(metrics::run_forever(st.clone()));
 
     // An app that dies on its own is started again; one that keeps dying
     // is taken out of rotation.

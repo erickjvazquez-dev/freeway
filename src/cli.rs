@@ -842,6 +842,18 @@ pub fn cron_remove(ctx: &Ctx, id: String) -> Result<()> {
     Ok(())
 }
 
+/// One line on an hour of samples, or nothing when there are none yet.
+fn last_hour(past: &[crate::model::UsagePoint]) -> Option<String> {
+    let peak = past.iter().map(|p| p.memory_bytes).max()?;
+    let busiest = past.iter().map(|p| p.cpu_percent).fold(0.0, f64::max);
+    let mean = past.iter().map(|p| p.cpu_percent).sum::<f64>() / past.len() as f64;
+    Some(format!(
+        "Last hour  memory peaked at {}; processor averaged {mean:.1}%, peaked at {busiest:.1}% ({} samples)",
+        mib(peak),
+        past.len()
+    ))
+}
+
 fn mib(bytes: u64) -> String {
     let mib = bytes as f64 / (1024.0 * 1024.0);
     if mib >= 1024.0 {
@@ -862,6 +874,14 @@ pub fn stats(ctx: &Ctx) -> Result<()> {
         mib(usage.memory_bytes),
         mib(usage.memory_limit_bytes)
     );
+    let past: Vec<crate::model::UsagePoint> = ctx.client.get(&format!(
+        "/services/{}/usage/history{}",
+        ctx.service()?,
+        ctx.q()
+    ))?;
+    if let Some(line) = last_hour(&past) {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -954,6 +974,21 @@ pub fn delete(ctx: &Ctx, whole_project: bool, yes: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_hour_of_samples_is_summed_up_in_one_line() {
+        let point = |cpu_percent, mib: u64| crate::model::UsagePoint {
+            at: 0,
+            cpu_percent,
+            memory_bytes: mib << 20,
+            memory_limit_bytes: 4096 << 20,
+        };
+        assert_eq!(last_hour(&[]), None);
+        assert_eq!(
+            last_hour(&[point(1.0, 700), point(9.0, 1536), point(2.0, 800)]).unwrap(),
+            "Last hour  memory peaked at 1.5 GiB; processor averaged 4.0%, peaked at 9.0% (3 samples)"
+        );
+    }
 
     #[test]
     fn arguments_reach_the_shell_as_typed() {

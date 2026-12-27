@@ -560,22 +560,36 @@ async fn get_usage(
             "the service is not running".into(),
         ));
     };
-    let mut total = st.runtime.usage(&active.id).await;
-    // Several copies: what they use together, against their limits together.
-    for id in deploy::copy_ids(&st, &active.id).iter().skip(1) {
-        if let (Some(sum), Some(one)) = (total.as_mut(), st.runtime.usage(id).await) {
-            sum.cpu_percent += one.cpu_percent;
-            sum.memory_bytes += one.memory_bytes;
-            sum.memory_limit_bytes += one.memory_limit_bytes;
-        }
-    }
-    match total {
+    match deploy::usage_of(&st, &active.id).await {
         Some(usage) => Ok(Json(usage)),
         None => Err(ApiError(
             StatusCode::CONFLICT,
             "usage is only known for services run in containers".into(),
         )),
     }
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    minutes: Option<i64>,
+}
+
+/// What the service used over the last while (an hour unless asked; a day
+/// at most, which is what is kept), sampled once a minute, oldest first.
+async fn get_usage_history(
+    State(st): St,
+    Path(id): Path<String>,
+    Query(q): Query<EnvQuery>,
+    Query(h): Query<HistoryQuery>,
+) -> Res<Vec<crate::model::UsagePoint>> {
+    let svc = service(&st, &id)?;
+    let env = environment(&st, &svc.project_id, &q)?;
+    let minutes = h.minutes.unwrap_or(60).clamp(1, 24 * 60);
+    Ok(Json(st.db.usage_since(
+        &svc.id,
+        &env.id,
+        db::now() - minutes * 60,
+    )?))
 }
 
 async fn update_service(
@@ -1090,6 +1104,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/services/{id}/upload", post(upload_service))
         .route("/services/{id}/stop", post(stop_service))
         .route("/services/{id}/usage", get(get_usage))
+        .route("/services/{id}/usage/history", get(get_usage_history))
         .route("/services/{id}/run", post(run_in_service))
         .route(
             "/services/{id}/webhook",
@@ -1441,6 +1456,97 @@ mod tests {
         assert_eq!(
             status(store_upload(chunks(&[&[0x1f, 0x8b]]), &nowhere, 10).await),
             StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_history_is_served_for_the_time_asked_and_needs_a_token() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let st = testing::state(dir.path());
+        let token = super::super::new_token();
+        st.db.insert_token("t", &hash_token(&token)).unwrap();
+        let proj = st.db.create_project("shop").unwrap();
+        let env = st.db.environment(&proj.id, "production").unwrap().unwrap();
+        let svc = Service {
+            id: db::new_id(),
+            project_id: proj.id.clone(),
+            name: "web".into(),
+            image: None,
+            repo: None,
+            branch: None,
+            start_command: None,
+            build_command: None,
+            port: None,
+            healthcheck_path: None,
+            volume_path: None,
+            created_at: 0,
+            memory_mb: None,
+            cpu_milli: None,
+            replicas: None,
+        };
+        st.db.insert_service(&svc).unwrap();
+        let now = db::now();
+        for ago in [26 * 3600, 3 * 3600, 30 * 60, 60] {
+            let point = UsagePoint {
+                at: now - ago,
+                cpu_percent: 1.5,
+                memory_bytes: 5 << 20,
+                memory_limit_bytes: 64 << 20,
+            };
+            st.db.add_usage(&svc.id, &env.id, &point).unwrap();
+        }
+        let app = router(st.clone());
+        let ask = |query: &str, with_token: bool| {
+            let mut req =
+                Request::builder().uri(format!("/api/v1/services/{}/usage/history{query}", svc.id));
+            if with_token {
+                req = req.header("authorization", format!("Bearer {token}"));
+            }
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+                let status = res.status();
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+                )
+            }
+        };
+        assert_eq!(ask("", false).await.0, StatusCode::UNAUTHORIZED);
+        let (status, hour) = ask("", true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hour.as_array().unwrap().len(), 2, "an hour unless asked");
+        assert!(
+            hour[0]["at"].as_i64() < hour[1]["at"].as_i64(),
+            "oldest first"
+        );
+        assert_eq!(hour[1]["memory_bytes"], 5 << 20);
+        assert_eq!(
+            ask("?minutes=240", true).await.1.as_array().unwrap().len(),
+            3
+        );
+        // Never more than the day that is kept, never less than a minute.
+        assert_eq!(
+            ask("?minutes=999999", true)
+                .await
+                .1
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            ask("?minutes=-5", true).await.1.as_array().unwrap().len(),
+            1,
+            "less than a minute is taken as one, which holds the newest sample"
+        );
+        assert_eq!(
+            ask("?environment=nope", true).await.0,
+            StatusCode::NOT_FOUND
         );
     }
 

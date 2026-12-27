@@ -58,6 +58,11 @@ CREATE TABLE IF NOT EXISTS repo_heads(
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
   sha TEXT NOT NULL,
   PRIMARY KEY(service_id, environment_id));
+CREATE TABLE IF NOT EXISTS usage(
+  service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+  environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  at INTEGER NOT NULL, cpu REAL NOT NULL, memory INTEGER NOT NULL, memory_limit INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS usage_by_service ON usage(service_id, environment_id, at);
 CREATE TABLE IF NOT EXISTS copies(
   deployment_id TEXT NOT NULL REFERENCES deployments(id) ON DELETE CASCADE,
   n INTEGER NOT NULL, port INTEGER NOT NULL,
@@ -689,6 +694,46 @@ impl Db {
             params![json, service_id, env_id],
         )?;
         Ok(())
+    }
+
+    // What services were using, sampled over time.
+
+    pub fn add_usage(&self, service_id: &str, env_id: &str, point: &UsagePoint) -> R<()> {
+        self.c().execute(
+            "INSERT INTO usage VALUES(?,?,?,?,?,?)",
+            params![
+                service_id,
+                env_id,
+                point.at,
+                point.cpu_percent,
+                point.memory_bytes as i64,
+                point.memory_limit_bytes as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A service's samples from `since` on, oldest first.
+    pub fn usage_since(&self, service_id: &str, env_id: &str, since: i64) -> R<Vec<UsagePoint>> {
+        self.c()
+            .prepare(
+                "SELECT at,cpu,memory,memory_limit FROM usage
+                 WHERE service_id=? AND environment_id=? AND at>=? ORDER BY at",
+            )?
+            .query_map(params![service_id, env_id, since], |r| {
+                Ok(UsagePoint {
+                    at: r.get(0)?,
+                    cpu_percent: r.get(1)?,
+                    memory_bytes: r.get::<_, i64>(2)? as u64,
+                    memory_limit_bytes: r.get::<_, i64>(3)? as u64,
+                })
+            })?
+            .collect()
+    }
+
+    /// Forget samples older than `before`. Returns how many went.
+    pub fn prune_usage(&self, before: i64) -> R<usize> {
+        self.c().execute("DELETE FROM usage WHERE at<?", [before])
     }
 
     // The second and later copies of a deployment that runs as several.

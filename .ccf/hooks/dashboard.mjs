@@ -58,6 +58,29 @@ try {
   await ev(`(()=>{const k=document.querySelector('input[placeholder=KEY]');k.value='XSS';document.querySelector('input[placeholder=value]').value='<img src=x onerror=window.__pwned=1>';k.form.requestSubmit()})()`);
   expect(await until("<img src=x"), "a variable holding markup is shown as text");
   expect(!(await ev("!!window.__pwned")), "that markup did not run");
+  // The usage charts. This server runs plain processes, which report no
+  // usage, so samples are written straight into its database.
+  let sqlite = null;
+  try { sqlite = await import("node:sqlite"); } catch {}
+  if (!sqlite) {
+    console.log("  skip usage charts: this Node has no sqlite module");
+  } else {
+    expect(!(await text()).includes("Usage, last hour"), "no usage card while there are no samples");
+    const db = new sqlite.DatabaseSync(`${scratch}/data/freeway.db`);
+    const svc = db.prepare("SELECT id FROM services").get().id, env = db.prepare("SELECT id FROM environments").get().id;
+    const now = Math.floor(Date.now() / 1000), add = db.prepare("INSERT INTO usage VALUES(?,?,?,?,?,?)");
+    for (let i = 0; i < 30; i++) add.run(svc, env, now - (29 - i) * 60, i === 12 ? 87.5 : 3 + i / 10, (200 + i * 10) * 1048576, 1024 * 1048576);
+    db.close();
+    await ev("route()");
+    expect(await until("Usage, last hour"), "the usage card appears once there are samples");
+    const page = await text();
+    expect(page.includes("490 MiB") && page.includes("Peak 490 MiB of 1.0 GiB allowed"), "memory shows the latest value and the peak against the limit");
+    expect(page.includes("5.9% of one core") && page.includes("Peak 87.5% of one core"), "processor shows the latest value and the peak");
+    expect((await ev("document.querySelectorAll('#usage polyline').length")) === 2 && (await ev("document.querySelector('#usage polyline').getAttribute('points').split(' ').length")) === 30, "each chart draws a line through all 30 samples");
+    await ev(`(()=>{const c=document.querySelectorAll('#usage svg')[1];c.focus();for(let i=0;i<18;i++)c.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft'}))})()`);
+    expect(((await ev("document.querySelectorAll('#usage .at')[1].textContent")) || "").includes("87.5% of one core"), "the arrow keys read a single minute's value");
+    expect((await ev("document.querySelectorAll('#usage details tr').length")) === 31, "the same samples are available as a table");
+  }
   expect(problems.length === 0, "no script errors" + (problems.length ? ": " + problems.join("; ") : ""));
   ws.close();
 } catch (e) {

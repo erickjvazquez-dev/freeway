@@ -399,6 +399,20 @@ pub fn copy_ids(st: &AppState, dep_id: &str) -> Vec<String> {
         .collect()
 }
 
+/// What a deployment is using now: its copies together, against their
+/// limits together. `None` where the runtime cannot tell.
+pub async fn usage_of(st: &AppState, dep_id: &str) -> Option<crate::model::Usage> {
+    let mut total = st.runtime.usage(dep_id).await?;
+    for id in copy_ids(st, dep_id).iter().skip(1) {
+        if let Some(one) = st.runtime.usage(id).await {
+            total.cpu_percent += one.cpu_percent;
+            total.memory_bytes += one.memory_bytes;
+            total.memory_limit_bytes += one.memory_limit_bytes;
+        }
+    }
+    Some(total)
+}
+
 /// Stop a deployment's app, every copy of it.
 pub async fn stop_copies(st: &AppState, dep_id: &str) {
     for id in copy_ids(st, dep_id) {

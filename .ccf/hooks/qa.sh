@@ -204,6 +204,13 @@ crons="$(cd "$WORK/api" && "$FREEWAY" cron 2>&1)"
 echo "$crons" | grep -q "(ok " && echo "  ok   the scheduled command ran in the service and succeeded" || { echo "  FAIL schedule: $crons"; fails=$((fails + 1)); }
 (cd "$WORK/api" && "$FREEWAY" cron remove "$(echo "$crons" | head -1 | cut -d' ' -f1)" >/dev/null) || fails=$((fails + 1))
 
+echo "QA: usage over time"
+# Sampled once a minute; the api service has been up for longer than that by now.
+for _ in $(seq 1 25); do (cd "$WORK/api" && "$FREEWAY" stats 2>/dev/null) | grep -q "^Last hour" && break; sleep 3; done
+past="$(cd "$WORK/api" && "$FREEWAY" stats 2>&1 | grep "^Last hour")"
+echo "$past" | grep -qE "memory peaked at [0-9.]+ (MiB|GiB); processor averaged [0-9.]+%.*\([0-9]+ samples\)" \
+  && echo "  ok   samples of real usage are kept: $past" || { echo "  FAIL no usage history: $(cd "$WORK/api" && "$FREEWAY" stats 2>&1 | tr '\n' ' ')"; fails=$((fails + 1)); }
+
 echo "QA: nothing piles up in the engine"
 site_id="$(sed -n 's/.*"service": *"\([^"]*\)".*/\1/p' "$WORK/site/.freeway.json")"
 for n in three four five six; do
