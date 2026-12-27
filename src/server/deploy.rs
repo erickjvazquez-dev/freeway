@@ -391,6 +391,12 @@ fn copy_id(dep_id: &str, n: u32) -> String {
     format!("{dep_id}-r{n}")
 }
 
+/// The deployment and number a copy's name stands for, if it is one.
+fn copy_of(id: &str) -> Option<(&str, u32)> {
+    let (dep_id, n) = id.rsplit_once("-r")?;
+    Some((dep_id, n.parse().ok()?))
+}
+
 /// A deployment and its extra copies, as the runtime knows them.
 pub fn copy_ids(st: &AppState, dep_id: &str) -> Vec<String> {
     let extra = st.db.copies(dep_id).unwrap_or_default();
@@ -999,6 +1005,27 @@ impl Restarts {
 /// What to do about an active deployment whose app exited on its own:
 /// start it again after a wait, or mark it crashed once it has exited too often.
 pub fn app_exited(st: &Arc<AppState>, restarts: &mut Restarts, dep_id: String) {
+    // One of several copies keeps stopping: it alone is taken out of
+    // service, and the others go on answering.
+    if let Some((parent, n)) = copy_of(&dep_id) {
+        if !matches!(st.db.deployment(parent), Ok(Some(d)) if d.status == "active") {
+            return;
+        }
+        if !matches!(st.db.remove_copy(parent, n), Ok(1)) {
+            return;
+        }
+        st.rebuild_routes();
+        let left = st.db.copies(parent).map_or(0, |c| c.len()) + 1;
+        logline(
+            &st.log_path(parent),
+            &format!(
+                "==> Copy {n} keeps stopping. It is taken out of service; {left} still running. Deploy again to bring it back."
+            ),
+        );
+        let st = st.clone();
+        tokio::spawn(async move { st.runtime.stop(&dep_id).await });
+        return;
+    }
     if !matches!(st.db.deployment(&dep_id), Ok(Some(d)) if d.status == "active") {
         return;
     }
@@ -1339,6 +1366,64 @@ mod tests {
         ] {
             assert_eq!(commit_id(not), None, "{not}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_keeps_stopping_is_dropped_and_the_rest_keep_serving() {
+        assert_eq!(copy_of("abc123-r2"), Some(("abc123", 2)));
+        assert_eq!(copy_of("abc123"), None);
+        assert_eq!(copy_of("abc123-rx"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::server::testing::state(dir.path());
+        let project = st.db.create_project("many").unwrap();
+        let env = st
+            .db
+            .environment(&project.id, "production")
+            .unwrap()
+            .unwrap();
+        let mut svc = repo_service("unused", None);
+        svc.project_id = project.id.clone();
+        st.db.insert_service(&svc).unwrap();
+        let dep = st
+            .db
+            .create_deployment(&svc.id, &env.id, "image", None)
+            .unwrap();
+        st.db.set_port(&dep.id, 4000).unwrap();
+        st.db.add_copy(&dep.id, 2, 4002).unwrap();
+        st.db.add_copy(&dep.id, 3, 4003).unwrap();
+        let mut restarts = Restarts::default();
+        let copy = |n: u32| format!("{}-r{n}", dep.id);
+
+        // Not live yet: nothing is touched.
+        app_exited(&st, &mut restarts, copy(2));
+        assert_eq!(st.db.copies(&dep.id).unwrap().len(), 2);
+
+        st.db.set_status(&dep.id, "active", None).unwrap();
+        st.rebuild_routes();
+        assert_eq!(st.pools.read().unwrap()[&4000].in_turn().len(), 3);
+        app_exited(&st, &mut restarts, copy(2));
+        assert_eq!(st.db.copies(&dep.id).unwrap(), [(3, 4003)]);
+        let mut ports = st.pools.read().unwrap()[&4000].in_turn();
+        ports.sort();
+        assert_eq!(
+            ports,
+            [4000, 4003],
+            "requests no longer go to the dropped copy"
+        );
+        assert_eq!(st.db.deployment(&dep.id).unwrap().unwrap().status, "active");
+        let log = std::fs::read_to_string(st.log_path(&dep.id)).unwrap();
+        assert!(
+            log.contains("Copy 2 keeps stopping") && log.contains("2 still running"),
+            "{log}"
+        );
+
+        // Said twice, or about a copy that never was: nothing more happens.
+        app_exited(&st, &mut restarts, copy(2));
+        app_exited(&st, &mut restarts, copy(9));
+        app_exited(&st, &mut restarts, "nothing-r2".into());
+        assert_eq!(st.db.copies(&dep.id).unwrap(), [(3, 4003)]);
+        assert_eq!(std::fs::read_to_string(st.log_path(&dep.id)).unwrap(), log);
     }
 
     #[tokio::test]

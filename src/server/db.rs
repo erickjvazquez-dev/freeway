@@ -760,6 +760,13 @@ impl Db {
         Ok(())
     }
 
+    pub fn remove_copy(&self, dep_id: &str, n: u32) -> R<usize> {
+        self.c().execute(
+            "DELETE FROM copies WHERE deployment_id=? AND n=?",
+            params![dep_id, n],
+        )
+    }
+
     /// The number and local port of each extra copy, in order.
     pub fn copies(&self, dep_id: &str) -> R<Vec<(u32, u16)>> {
         self.list(
