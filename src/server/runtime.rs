@@ -380,10 +380,24 @@ impl Runtime {
     /// cannot start, exits unsuccessfully, or runs longer than `limit`.
     pub async fn run_logged(
         &self,
+        cmd: Command,
+        log: &Path,
+        what: &str,
+        limit: Duration,
+    ) -> Result<(), String> {
+        self.run_logged_until(cmd, log, what, limit, std::future::pending())
+            .await
+    }
+
+    /// As `run_logged`, and also stopped, with all it started, as soon as
+    /// `stop` completes.
+    pub async fn run_logged_until(
+        &self,
         mut cmd: Command,
         log: &Path,
         what: &str,
         limit: Duration,
+        stop: impl std::future::Future<Output = ()>,
     ) -> Result<(), String> {
         piped(&mut cmd);
         cmd.kill_on_drop(true);
@@ -395,7 +409,18 @@ impl Runtime {
             .map_err(|e| format!("could not run {what}: {e}"))?;
         let pumps = capture(&mut child, log, self.max_log_bytes);
         let pid = child.id();
-        let status = match tokio::time::timeout(limit, child.wait()).await {
+        let ended = tokio::select! {
+            ended = tokio::time::timeout(limit, child.wait()) => Some(ended),
+            _ = stop => None,
+        };
+        let Some(ended) = ended else {
+            if let Some(pid) = pid {
+                kill_tree(pid).await;
+            }
+            let _ = child.kill().await;
+            return Err(format!("{what} was stopped"));
+        };
+        let status = match ended {
             Ok(status) => status.map_err(|e| format!("could not run {what}: {e}"))?,
             Err(_) => {
                 // Stop everything the command started, not just the command.
@@ -575,10 +600,24 @@ impl Runtime {
     /// variables, volume, network and limits, and its output in `l.log`.
     /// Nothing is published and nothing is restarted.
     pub async fn run_once(&self, l: Launch, command: &str, limit: Duration) -> Result<(), String> {
+        self.run_once_until(l, command, limit, std::future::pending())
+            .await
+    }
+
+    /// As `run_once`, and also stopped as soon as `stop` completes.
+    pub async fn run_once_until(
+        &self,
+        l: Launch,
+        command: &str,
+        limit: Duration,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<(), String> {
         if !self.docker {
             let mut c = shell(command);
             c.current_dir(&l.artifact).envs(l.env.iter().cloned());
-            return self.run_logged(c, &l.log, "the command", limit).await;
+            return self
+                .run_logged_until(c, &l.log, "the command", limit, stop)
+                .await;
         }
         let _ = Command::new(&self.cli)
             .args(["network", "create", &l.network])
@@ -593,10 +632,12 @@ impl Runtime {
         c.args(["--network", &l.network]);
         let env_file = with_settings(&mut c, &l)?;
         c.arg(&l.artifact).args(["sh", "-c", command]);
-        let ran = self.run_logged(c, &l.log, "the command", limit).await;
+        let ran = self
+            .run_logged_until(c, &l.log, "the command", limit, stop)
+            .await;
         let _ = std::fs::remove_file(&env_file);
         if ran.is_err() {
-            // Out of time: the client was stopped, the container may not have been.
+            // Out of time, or stopped: the client was stopped, the container may not have been.
             let _ = Command::new(&self.cli)
                 .args(["rm", "-f", &name])
                 .stdin(Stdio::null())

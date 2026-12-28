@@ -1434,6 +1434,32 @@ fn a_pre_deploy_command_runs_before_the_new_version_and_can_stop_it() {
         );
         assert!(child.wait().unwrap().success());
     }
+    // A command whose reader goes away is stopped, with what it started.
+    {
+        use std::io::{BufRead, BufReader};
+        let late = s.dir.path().join("late.txt");
+        let shown = late.display().to_string();
+        let slow = if cfg!(windows) {
+            format!("echo started& ping -n 7 127.0.0.1 >nul& echo x> \"{shown}\"")
+        } else {
+            format!("echo started; sleep 6; echo x > '{shown}'")
+        };
+        let mut child = Command::new(BIN)
+            .args(["run", &slow])
+            .current_dir(&app)
+            .env("FREEWAY_CONFIG_DIR", s.dir.path().join("config"))
+            .env_remove("FREEWAY_SERVER")
+            .env_remove("FREEWAY_TOKEN")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap().trim(), "started");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::thread::sleep(Duration::from_secs(10));
+        assert!(!late.exists(), "the command went on after its reader left");
+    }
     // Nothing is left of a run.
     let left: Vec<_> = std::fs::read_dir(s.data().join("logs"))
         .unwrap()

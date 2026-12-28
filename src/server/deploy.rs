@@ -561,6 +561,9 @@ pub fn run_streaming(
         ran: tokio::sync::oneshot::Receiver<Result<(), String>>,
         result: Option<Result<(), String>>,
         closed: bool,
+        /// Dropped with the stream: that is how the command learns that
+        /// nobody is reading any more.
+        _reading: tokio::sync::oneshot::Sender<()>,
     }
     impl Drop for Follow {
         fn drop(&mut self) {
@@ -571,8 +574,16 @@ pub fn run_streaming(
     let log = plan.log.clone();
     let (done, ran) = tokio::sync::oneshot::channel();
     let left = log.clone();
+    let (reading, gone) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
-        let result = st.runtime.run_once(plan, &command, RUN_LIMIT).await;
+        // A reader that went away (the CLI was interrupted) stops the command.
+        let stop = async move {
+            let _ = gone.await;
+        };
+        let result = st
+            .runtime
+            .run_once_until(plan, &command, RUN_LIMIT, stop)
+            .await;
         // Nobody listening any more: the output has no reader, so it goes.
         if done.send(result).is_err() {
             let _ = std::fs::remove_file(&left);
@@ -584,6 +595,7 @@ pub fn run_streaming(
         ran,
         result: None,
         closed: false,
+        _reading: reading,
     };
     futures_util::stream::unfold(follow, move |mut f| async move {
         if f.closed {
