@@ -122,6 +122,11 @@ struct ServiceFlags {
     /// (docker runtime; 1 for a single copy).
     #[arg(long)]
     replicas: Option<u32>,
+    /// Open this port on the server and pass plain TCP connections to the
+    /// service, for a database or anything else that is not HTTP (0 closes
+    /// it). Takes effect within seconds, without a deploy.
+    #[arg(long)]
+    tcp_port: Option<u16>,
 }
 
 impl From<ServiceFlags> for ServiceInput {
@@ -137,6 +142,7 @@ impl From<ServiceFlags> for ServiceInput {
             healthcheck_path: f.healthcheck,
             volume_path: f.volume,
             replicas: f.replicas,
+            tcp_port: f.tcp_port,
             memory_mb: f.memory,
             cpu_milli: f
                 .cpus

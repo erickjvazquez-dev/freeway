@@ -11,6 +11,7 @@ pub mod metrics;
 pub mod proxy;
 pub mod runtime;
 pub mod secrets;
+pub mod tcp;
 pub mod tls;
 
 use crate::model::{Environment, Project, ServerInfo, Service};
@@ -441,6 +442,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
     tokio::spawn(cron::run_forever(st.clone()));
     tokio::spawn(metrics::run_forever(st.clone()));
+    tokio::spawn(tcp::run_forever(st.clone()));
 
     // An app that dies on its own is started again; one that keeps dying
     // is taken out of rotation.
@@ -582,6 +584,7 @@ pub mod testing {
             memory_mb: None,
             cpu_milli: None,
             replicas: None,
+            tcp_port: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();
@@ -693,6 +696,7 @@ pub mod testing {
             memory_mb: None,
             cpu_milli: None,
             replicas: None,
+            tcp_port: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();

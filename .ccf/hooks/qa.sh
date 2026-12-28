@@ -133,6 +133,18 @@ echo "$shelled" | grep -q "shell kept in /tmp sees hola" && echo "  ok   a shell
 sleep 2
 left="$(docker ps --format '{{.Names}}' | grep -c '^freeway-run-' || true)"
 [ "$left" = 0 ] && echo "  ok   a shell that ended left no container" || { echo "  FAIL $left one-off containers left after the shell"; fails=$((fails + 1)); }
+# A port of its own: plain TCP from outside reaches the service's container.
+(cd "$WORK/api" && "$FREEWAY" set --tcp-port 17391 >/dev/null 2>&1) || { echo "  FAIL a public port could not be set"; fails=$((fails + 1)); }
+raw=000
+for _ in 1 2 3 4 5 6 7 8; do
+  raw="$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://127.0.0.1:17391/ || true)"
+  [ "$raw" != 000 ] && break
+  sleep 1
+done
+[ "$raw" != 000 ] && echo "  ok   the service answers on its public port (HTTP $raw over plain TCP)" || { echo "  FAIL nothing answered on the public port"; fails=$((fails + 1)); }
+(cd "$WORK/api" && "$FREEWAY" set --tcp-port 0 >/dev/null 2>&1) || true
+sleep 4
+curl -s -o /dev/null -m 3 http://127.0.0.1:17391/ && { echo "  FAIL the public port stayed open after it was closed"; fails=$((fails + 1)); } || echo "  ok   a closed public port refuses connections"
 # The schedule added above may be having its turn at this very moment (it
 # runs through the same path), so a container seen here gets time to finish.
 for _ in $(seq 1 40); do

@@ -44,6 +44,10 @@ pub struct Service {
     /// How many copies run at once, when more than one.
     #[serde(default)]
     pub replicas: Option<u32>,
+    /// A port on the server that reaches the service from outside as plain
+    /// TCP, for a service that does not speak HTTP.
+    #[serde(default)]
+    pub tcp_port: Option<u16>,
 }
 
 /// A command run in a service on a schedule.
@@ -125,6 +129,9 @@ pub struct ServiceInput {
     /// Copies to run at once; 0 or 1 means one.
     #[serde(default)]
     pub replicas: Option<u32>,
+    /// 0 closes the port.
+    #[serde(default)]
+    pub tcp_port: Option<u16>,
 }
 
 /// Deployment statuses, in the order a healthy deployment passes through them:

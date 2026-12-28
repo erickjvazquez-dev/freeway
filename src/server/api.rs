@@ -457,6 +457,12 @@ fn apply(svc: &mut Service, input: ServiceInput, docker: bool) -> Result<(), Api
         }
         svc.cpu_milli = (milli != 0).then_some(milli);
     }
+    if let Some(port) = input.tcp_port {
+        if port != 0 && port < 1024 {
+            return Err(bad("a public port is 1024 or higher, or 0 for none"));
+        }
+        svc.tcp_port = (port != 0).then_some(port);
+    }
     if let Some(n) = input.replicas {
         if n > 16 {
             return Err(bad("a service runs at most 16 copies"));
@@ -480,6 +486,28 @@ fn apply(svc: &mut Service, input: ServiceInput, docker: bool) -> Result<(), Api
         ));
     }
     Ok(())
+}
+
+/// Refuse a public port that another service has, or that cannot be opened
+/// on this machine. A port the service already has is not asked about again.
+fn public_port_is_free(st: &AppState, svc: &Service) -> Result<(), ApiError> {
+    let Some(port) = svc.tcp_port else {
+        return Ok(());
+    };
+    let taken = st.db.tcp_ports()?;
+    if taken.iter().any(|(p, id)| *p == port && *id == svc.id) {
+        return Ok(());
+    }
+    if taken.iter().any(|(p, _)| *p == port) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("port {port} is already given to another service"),
+        ));
+    }
+    let address = super::tcp::address(&st.cfg.proxy_addr, port);
+    std::net::TcpListener::bind(&address)
+        .map(|_| ())
+        .map_err(|e| bad(format!("port {port} cannot be opened on this server: {e}")))
 }
 
 async fn create_service(
@@ -506,9 +534,11 @@ async fn create_service(
         memory_mb: None,
         cpu_milli: None,
         replicas: None,
+        tcp_port: None,
         created_at: db::now(),
     };
     apply(&mut svc, input, st.runtime.is_docker())?;
+    public_port_is_free(&st, &svc)?;
     st.db.insert_service(&svc)?;
     Ok(Json(svc))
 }
@@ -655,6 +685,7 @@ async fn update_service(
 ) -> Res<Service> {
     let mut svc = service(&st, &id)?;
     apply(&mut svc, input, st.runtime.is_docker())?;
+    public_port_is_free(&st, &svc)?;
     st.db.update_service(&svc)?;
     st.rebuild_routes();
     Ok(Json(svc))
@@ -1777,6 +1808,7 @@ mod tests {
             memory_mb: None,
             cpu_milli: None,
             replicas: None,
+            tcp_port: None,
         };
         st.db.insert_service(&svc).unwrap();
         let now = db::now();
@@ -1862,12 +1894,14 @@ mod tests {
             memory_mb: None,
             cpu_milli: None,
             replicas: None,
+            tcp_port: None,
         };
         let set = |svc: &mut Service, input: ServiceInput, docker: bool| {
             apply(svc, input, docker).map_err(|e| e.1)
         };
         let copies = |n| ServiceInput {
             replicas: Some(n),
+            tcp_port: None,
             ..Default::default()
         };
         let mut svc = blank();
@@ -1928,6 +1962,7 @@ mod tests {
                 memory_mb: None,
                 cpu_milli: None,
                 replicas: None,
+                tcp_port: None,
                 created_at: db::now(),
             };
             st.db.insert_service(&svc).unwrap();

@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS domains(
   host TEXT NOT NULL UNIQUE);
 ";
 
-const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas";
+const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas,tcp_port";
 const DEP: &str =
     "id,service_id,environment_id,status,source,artifact,host_port,error,created_at,finished_at";
 
@@ -125,6 +125,7 @@ fn service_row(r: &Row) -> R<Service> {
         memory_mb: r.get(12)?,
         cpu_milli: r.get(13)?,
         replicas: r.get(14)?,
+        tcp_port: r.get(15)?,
         created_at: r.get(11)?,
     })
 }
@@ -203,7 +204,7 @@ impl Db {
             }
         }
         // Databases made before resource limits lack their columns.
-        for column in ["memory_mb", "cpu_milli", "replicas"] {
+        for column in ["memory_mb", "cpu_milli", "replicas", "tcp_port"] {
             let has = conn
                 .prepare("SELECT 1 FROM pragma_table_info('services') WHERE name=?")?
                 .exists([column])?;
@@ -417,7 +418,7 @@ impl Db {
     pub fn insert_service(&self, s: &Service) -> R<()> {
         self.c()
             .execute(
-                &format!("INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+                &format!("INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
                 params![
                     s.id,
                     s.project_id,
@@ -433,7 +434,8 @@ impl Db {
                     s.created_at,
                     s.memory_mb,
                     s.cpu_milli,
-                    s.replicas
+                    s.replicas,
+                    s.tcp_port
                 ],
             )
             .map(|_| ())
@@ -443,7 +445,7 @@ impl Db {
         self.c()
             .execute(
                 "UPDATE services SET name=?,image=?,repo=?,branch=?,start_command=?,build_command=?,
-                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=?,replicas=? WHERE id=?",
+                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=?,replicas=?,tcp_port=? WHERE id=?",
                 params![
                     s.name,
                     s.image,
@@ -457,10 +459,19 @@ impl Db {
                     s.memory_mb,
                     s.cpu_milli,
                     s.replicas,
+                    s.tcp_port,
                     s.id
                 ],
             )
             .map(|_| ())
+    }
+
+    /// The public ports services ask for, each with its service.
+    pub fn tcp_ports(&self) -> R<Vec<(u16, String)>> {
+        let c = self.c();
+        let mut q = c.prepare("SELECT tcp_port,id FROM services WHERE tcp_port IS NOT NULL")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
     }
 
     pub fn services(&self, project_id: &str) -> R<Vec<Service>> {
@@ -1066,6 +1077,7 @@ mod tests {
             memory_mb: None,
             cpu_milli: None,
             replicas: None,
+            tcp_port: None,
             created_at: now(),
         };
         db.insert_service(&svc).unwrap();

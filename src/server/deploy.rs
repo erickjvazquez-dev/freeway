@@ -1480,6 +1480,7 @@ mod tests {
             memory_mb: None,
             cpu_milli: None,
             replicas: None,
+            tcp_port: None,
             created_at: 0,
         }
     }

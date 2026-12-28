@@ -1499,6 +1499,75 @@ fn a_pre_deploy_command_runs_before_the_new_version_and_can_stop_it() {
         body["error"].as_str().unwrap().contains("has ended"),
         "{body}"
     );
+    // A port of its own: plain TCP from outside reaches the service.
+    {
+        use std::io::{Read, Write};
+        let free = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let asked = |port: u16| -> Option<String> {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+            c.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+            c.write_all(b"GET / HTTP/1.0\r\nHost: web.pre.localhost\r\n\r\n")
+                .ok()?;
+            let mut said = String::new();
+            c.read_to_string(&mut said).ok()?;
+            Some(said)
+        };
+        let until = |want: &dyn Fn() -> bool| {
+            let from = Instant::now();
+            while !want() && from.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            want()
+        };
+        let port = free();
+        let out = s.ok(&app, &["set", "--tcp-port", &port.to_string()]);
+        assert!(
+            !out.contains("freeway deploy"),
+            "no deploy is needed: {out}"
+        );
+        assert!(
+            out.contains(&format!("Port {port} on the server now reaches")),
+            "{out}"
+        );
+        assert!(
+            until(&|| asked(port).is_some_and(|said| said.ends_with("one"))),
+            "the service did not answer on its public port: {:?}",
+            asked(port)
+        );
+        // Low ports, a port in use and a port another service has are refused.
+        let out = s.cli(&app, &["set", "--tcp-port", "80"]);
+        assert!(
+            printed(&out).contains("1024 or higher"),
+            "{}",
+            printed(&out)
+        );
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = held.local_addr().unwrap().port().to_string();
+        let out = s.cli(&app, &["set", "--tcp-port", &busy]);
+        assert!(
+            printed(&out).contains("cannot be opened"),
+            "{}",
+            printed(&out)
+        );
+        let (code, body) = s.api(
+            "POST",
+            "/projects/pre/services",
+            Some(json!({ "name": "other", "tcp_port": port })),
+        );
+        assert_eq!(code, 409, "{body}");
+        // Setting something else leaves the port as it is; 0 closes it.
+        s.ok(&app, &["set", "--healthcheck", "/"]);
+        assert!(asked(port).is_some_and(|said| said.ends_with("one")));
+        let out = s.ok(&app, &["set", "--tcp-port", "0"]);
+        assert!(out.contains("is closed"), "{out}");
+        assert!(
+            until(&|| std::net::TcpStream::connect(("127.0.0.1", port)).is_err()),
+            "the public port stayed open"
+        );
+    }
     // Nothing is left of a run.
     let left: Vec<_> = std::fs::read_dir(s.data().join("logs"))
         .unwrap()

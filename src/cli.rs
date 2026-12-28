@@ -714,10 +714,26 @@ pub fn status(ctx: &Ctx) -> Result<()> {
 }
 
 pub fn set(ctx: &Ctx, input: ServiceInput) -> Result<()> {
-    let svc: Service = ctx.client.patch(
-        &format!("/services/{}", ctx.service()?),
-        &serde_json::to_value(&input)?,
-    )?;
+    let sent = serde_json::to_value(&input)?;
+    // A public port is opened and closed at once; the rest waits for a deploy.
+    let only_the_port = sent
+        .as_object()
+        .is_some_and(|o| o.iter().all(|(k, v)| v.is_null() || k == "tcp_port"));
+    let svc: Service = ctx
+        .client
+        .patch(&format!("/services/{}", ctx.service()?), &sent)?;
+    match (input.tcp_port, svc.tcp_port) {
+        (Some(_), Some(port)) => println!(
+            "Port {port} on the server now reaches {} as plain TCP, within a few seconds. \
+             Anyone who can reach that port can connect: give the service a password.",
+            svc.name
+        ),
+        (Some(_), None) => println!("The public port of {} is closed.", svc.name),
+        _ => {}
+    }
+    if input.tcp_port.is_some() && only_the_port {
+        return Ok(());
+    }
     println!(
         "Updated {}. Run `freeway deploy` (or `freeway up`) to apply it.",
         svc.name

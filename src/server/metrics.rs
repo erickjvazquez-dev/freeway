@@ -79,6 +79,7 @@ mod tests {
             memory_mb: None,
             cpu_milli: None,
             replicas: None,
+            tcp_port: None,
         };
         st.db.insert_service(&svc).unwrap();
         let dep = st
