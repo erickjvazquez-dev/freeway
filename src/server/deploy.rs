@@ -475,12 +475,11 @@ pub const RUN_LIMIT: Duration = Duration::from_secs(900);
 
 /// Run one command in the service's live build, with its variables and
 /// volume. Returns what it printed, and whether it succeeded.
-pub async fn run_command(
+pub fn plan_run(
     st: &AppState,
     svc: &Service,
     env: &Environment,
-    command: &str,
-) -> Result<(bool, String), String> {
+) -> Result<crate::server::runtime::Launch, String> {
     let proj = st
         .db
         .project(&svc.project_id)
@@ -499,6 +498,18 @@ pub async fn run_command(
     let id = crate::server::db::new_id();
     plan.dep_id = id.clone();
     plan.log = st.cfg.data_dir.join("logs").join(format!("run-{id}.log"));
+    Ok(plan)
+}
+
+/// Run one command in a service's live build and return whether it
+/// succeeded and what it printed.
+pub async fn run_command(
+    st: &AppState,
+    svc: &Service,
+    env: &Environment,
+    command: &str,
+) -> Result<(bool, String), String> {
+    let plan = plan_run(st, svc, env)?;
     let log = plan.log.clone();
     let ran = st.runtime.run_once(plan, command, RUN_LIMIT).await;
     let output = std::fs::read_to_string(&log).unwrap_or_default();
@@ -506,6 +517,103 @@ pub async fn run_command(
     Ok(match ran {
         Ok(()) => (true, output),
         Err(why) => (false, format!("{output}{why}\n")),
+    })
+}
+
+/// What a file has gained from byte `at` on, as text, and how many bytes
+/// that was. A character cut in half at the end is left for the next call,
+/// unless `last` says there will be none.
+pub fn grown(path: &Path, at: u64, last: bool) -> (String, u64) {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path).and_then(|mut f| {
+        f.seek(SeekFrom::Start(at))?;
+        f.take(64 * 1024).read_to_end(&mut bytes)
+    });
+    if read.is_err() || bytes.is_empty() {
+        return (String::new(), 0);
+    }
+    let whole = match std::str::from_utf8(&bytes) {
+        Ok(_) => bytes.len(),
+        // Cut mid-character at the end: wait for the rest.
+        Err(e) if e.error_len().is_none() && !last && e.valid_up_to() > 0 => e.valid_up_to(),
+        Err(e) if e.error_len().is_none() && !last => return (String::new(), 0),
+        // Not text at all: passed on as well as it can be.
+        Err(_) => bytes.len(),
+    };
+    (
+        String::from_utf8_lossy(&bytes[..whole]).into_owned(),
+        whole as u64,
+    )
+}
+
+/// Run one command in a service's live build, handing back its output as
+/// it is printed: lines of JSON, `{"out": "..."}` for output and one
+/// closing `{"ok": true|false, "error": ...}`.
+pub fn run_streaming(
+    st: Arc<AppState>,
+    plan: crate::server::runtime::Launch,
+    command: String,
+) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
+    struct Follow {
+        log: PathBuf,
+        at: u64,
+        ran: tokio::sync::oneshot::Receiver<Result<(), String>>,
+        result: Option<Result<(), String>>,
+        closed: bool,
+    }
+    impl Drop for Follow {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.log);
+        }
+    }
+    let line = |v: serde_json::Value| Ok(axum::body::Bytes::from(format!("{v}\n")));
+    let log = plan.log.clone();
+    let (done, ran) = tokio::sync::oneshot::channel();
+    let left = log.clone();
+    tokio::spawn(async move {
+        let result = st.runtime.run_once(plan, &command, RUN_LIMIT).await;
+        // Nobody listening any more: the output has no reader, so it goes.
+        if done.send(result).is_err() {
+            let _ = std::fs::remove_file(&left);
+        }
+    });
+    let follow = Follow {
+        log,
+        at: 0,
+        ran,
+        result: None,
+        closed: false,
+    };
+    futures_util::stream::unfold(follow, move |mut f| async move {
+        if f.closed {
+            return None;
+        }
+        loop {
+            if f.result.is_none() {
+                use tokio::sync::oneshot::error::TryRecvError;
+                match f.ran.try_recv() {
+                    Ok(result) => f.result = Some(result),
+                    Err(TryRecvError::Closed) => {
+                        f.result = Some(Err("the command was cut short".into()))
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+            let ended = f.result.is_some();
+            let (text, took) = grown(&f.log, f.at, ended);
+            if took > 0 {
+                f.at += took;
+                return Some((line(serde_json::json!({ "out": text })), f));
+            }
+            if ended {
+                f.closed = true;
+                let result = f.result.take().unwrap_or(Ok(()));
+                let end = serde_json::json!({ "ok": result.is_ok(), "error": result.err() });
+                return Some((line(end), f));
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     })
 }
 
@@ -1480,6 +1588,34 @@ mod tests {
         ] {
             assert_eq!(commit_id(not), None, "{not}");
         }
+    }
+
+    #[test]
+    fn what_a_file_gained_is_read_without_cutting_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("run.log");
+        assert_eq!(grown(&log, 0, false), (String::new(), 0), "no file yet");
+        std::fs::write(&log, "uno\n").unwrap();
+        assert_eq!(grown(&log, 0, false), ("uno\n".to_string(), 4));
+        assert_eq!(grown(&log, 4, false), (String::new(), 0), "nothing new");
+        // "ñ" is two bytes; only its first has been written so far.
+        let mut bytes = b"uno\nni".to_vec();
+        bytes.push(0xC3);
+        std::fs::write(&log, &bytes).unwrap();
+        assert_eq!(grown(&log, 4, false), ("ni".to_string(), 2));
+        assert_eq!(
+            grown(&log, 6, false),
+            (String::new(), 0),
+            "half a character waits"
+        );
+        bytes.push(0xB1);
+        std::fs::write(&log, &bytes).unwrap();
+        assert_eq!(grown(&log, 6, false), ("ñ".to_string(), 2));
+        // At the very end, or for bytes that are not text, nothing is held back.
+        std::fs::write(&log, [0xC3]).unwrap();
+        assert_eq!(grown(&log, 0, true), ("\u{fffd}".to_string(), 1));
+        std::fs::write(&log, [0xFF, b'a']).unwrap();
+        assert_eq!(grown(&log, 0, false), ("\u{fffd}a".to_string(), 2));
     }
 
     #[test]

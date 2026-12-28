@@ -795,20 +795,56 @@ pub fn run(ctx: &Ctx, command: Vec<String>) -> Result<()> {
     let slow = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(960))
         .build()?;
-    let done: Value = ctx.client.send(
-        slow.post(format!(
+    let res = slow
+        .post(format!(
             "{}/services/{}/run{}",
             ctx.client.base,
             ctx.service()?,
             ctx.q()
         ))
-        .json(&json!({ "command": line })),
-    )?;
-    print!("{}", done["output"].as_str().unwrap_or_default());
-    if done["ok"].as_bool() != Some(true) {
+        .bearer_auth(&ctx.client.token)
+        .json(&json!({ "command": line, "stream": true }))
+        .send()
+        .with_context(|| format!("could not reach the freeway server at {}", ctx.client.base))?;
+    if !res.status().is_success() {
+        let status = res.status();
+        let message = serde_json::from_str::<Value>(&res.text()?)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("the server answered {status}"));
+        bail!(message);
+    }
+    let ok = show_run(std::io::BufReader::new(res), &mut std::io::stdout())?;
+    if !ok {
         bail!("the command failed");
     }
     Ok(())
+}
+
+/// Print a command's output as the server sends it; true if it succeeded.
+/// A server from before output was sent live answers with one object that
+/// holds it all, and that is read too.
+fn show_run(lines: impl std::io::BufRead, out: &mut impl std::io::Write) -> Result<bool> {
+    let mut ok = None;
+    for line in lines.lines() {
+        let line = line.context("the connection to the server was lost")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let part: Value = serde_json::from_str(&line)
+            .context("the server sent an answer freeway could not read")?;
+        if let Some(text) = part["out"].as_str().or(part["output"].as_str()) {
+            out.write_all(text.as_bytes())?;
+            out.flush()?;
+        }
+        if let Some(why) = part["error"].as_str() {
+            writeln!(out, "{why}")?;
+        }
+        if let Some(done) = part["ok"].as_bool() {
+            ok = Some(done);
+        }
+    }
+    ok.ok_or_else(|| anyhow!("the connection to the server was lost before the command finished"))
 }
 
 /// List the linked service's scheduled commands with how each last went.
@@ -1088,6 +1124,36 @@ mod tests {
         assert_eq!(amount(1_000), "1.0 kB");
         assert_eq!(amount(4_100_000), "4.1 MB");
         assert_eq!(amount(2_500_000_000), "2.5 GB");
+    }
+
+    #[test]
+    fn a_commands_output_is_shown_as_it_comes() {
+        let show = |sent: &str| {
+            let mut out = Vec::new();
+            let ok = show_run(sent.as_bytes(), &mut out);
+            (
+                ok.map_err(|e| e.to_string()),
+                String::from_utf8(out).unwrap(),
+            )
+        };
+        let sent = "{\"out\":\"one\\n\"}\n\n{\"out\":\"two\\n\"}\n{\"ok\":true,\"error\":null}\n";
+        assert_eq!(show(sent), (Ok(true), "one\ntwo\n".to_string()));
+        let failed = "{\"out\":\"x\"}\n{\"ok\":false,\"error\":\"it exited with code 4\"}\n";
+        assert_eq!(
+            show(failed),
+            (Ok(false), "xit exited with code 4\n".to_string())
+        );
+        // An older server: everything in one object.
+        assert_eq!(
+            show("{\"ok\":true,\"output\":\"all\\n\"}"),
+            (Ok(true), "all\n".to_string())
+        );
+        // Cut off before the end, or not what was expected.
+        assert!(show("{\"out\":\"half\"}\n")
+            .0
+            .unwrap_err()
+            .contains("before the command finished"));
+        assert!(show("<html>").0.unwrap_err().contains("could not read"));
     }
 
     #[test]

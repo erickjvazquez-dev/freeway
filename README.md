@@ -85,7 +85,7 @@ freeway logs [-f]                  log of the latest deployment
 freeway variables [set K=V ... | unset K ...]
 freeway set --start CMD --build CMD --port N --healthcheck /path --volume /data --memory MiB --cpus N
 freeway stats                      processor, memory, network and disk in use right now
-freeway run -- CMD                 run one command in the live build, with its variables and volume
+freeway run -- CMD                 run one command in the live build, with its variables and volume; output shows as it is printed
 freeway cron [add "0 3 * * *" -- CMD | remove ID]   commands on a schedule (UTC)
 freeway domain [host] [--remove]   show addresses, attach or detach a custom domain
 freeway environment [name]         list environments, or switch (creates it if new)

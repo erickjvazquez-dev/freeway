@@ -527,6 +527,9 @@ async fn get_service(
 #[derive(Deserialize)]
 struct RunInput {
     command: String,
+    /// Send the output as it is printed, not all at the end.
+    #[serde(default)]
+    stream: bool,
 }
 
 /// Run one command in the service's live build and return what it printed.
@@ -535,14 +538,25 @@ async fn run_in_service(
     Path(id): Path<String>,
     Query(q): Query<EnvQuery>,
     Json(input): Json<RunInput>,
-) -> Res<Value> {
+) -> Result<Response, ApiError> {
     validate::command(&input.command).map_err(bad)?;
     let svc = service(&st, &id)?;
     let env = environment(&st, &svc.project_id, &q)?;
+    if input.stream {
+        // What can be refused is refused before the first line is sent.
+        let plan =
+            deploy::plan_run(&st, &svc, &env).map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+        let lines = deploy::run_streaming(st.clone(), plan, input.command);
+        return Ok((
+            [(header::CONTENT_TYPE, "application/x-ndjson")],
+            Body::from_stream(lines),
+        )
+            .into_response());
+    }
     let (ok, output) = deploy::run_command(&st, &svc, &env, &input.command)
         .await
         .map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
-    Ok(Json(json!({ "ok": ok, "output": output })))
+    Ok(Json(json!({ "ok": ok, "output": output })).into_response())
 }
 
 /// What the service's live deployment is using right now.

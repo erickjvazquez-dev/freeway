@@ -1404,6 +1404,36 @@ fn a_pre_deploy_command_runs_before_the_new_version_and_can_stop_it() {
         "{}",
         printed(&out)
     );
+    // Output is shown while the command is still running, not at its end.
+    {
+        use std::io::{BufRead, BufReader};
+        let slow = if cfg!(windows) {
+            "echo first& ping -n 4 127.0.0.1 >nul& echo second"
+        } else {
+            "echo first; sleep 3; echo second"
+        };
+        let mut child = Command::new(BIN)
+            .args(["run", slow])
+            .current_dir(&app)
+            .env("FREEWAY_CONFIG_DIR", s.dir.path().join("config"))
+            .env_remove("FREEWAY_SERVER")
+            .env_remove("FREEWAY_TOKEN")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let first = lines.next().unwrap().unwrap();
+        let seen = Instant::now();
+        assert_eq!(first.trim(), "first");
+        let second = lines.next().unwrap().unwrap();
+        assert_eq!(second.trim(), "second");
+        assert!(
+            seen.elapsed() > Duration::from_millis(1500),
+            "the first line only came with the second, after {:?}",
+            seen.elapsed()
+        );
+        assert!(child.wait().unwrap().success());
+    }
     // Nothing is left of a run.
     let left: Vec<_> = std::fs::read_dir(s.data().join("logs"))
         .unwrap()
