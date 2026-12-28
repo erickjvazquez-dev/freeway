@@ -1108,7 +1108,7 @@ pub fn app_exited(st: &Arc<AppState>, restarts: &mut Restarts, dep_id: String) {
         logline(
             &st.log_path(parent),
             &format!(
-                "==> Copy {n} keeps stopping. It is taken out of service; {left} still running. Deploy again to bring it back."
+                "==> Copy {n} keeps stopping or was stopped. It is taken out of service; {left} still running. Deploy again to bring it back."
             ),
         );
         let st = st.clone();
@@ -1555,7 +1555,7 @@ mod tests {
         assert_eq!(st.db.deployment(&dep.id).unwrap().unwrap().status, "active");
         let log = std::fs::read_to_string(st.log_path(&dep.id)).unwrap();
         assert!(
-            log.contains("Copy 2 keeps stopping") && log.contains("2 still running"),
+            log.contains("Copy 2 keeps stopping or was stopped") && log.contains("2 still running"),
             "{log}"
         );
 

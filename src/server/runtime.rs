@@ -450,6 +450,21 @@ impl Runtime {
                     // Removed: there is nothing more to copy.
                     None => return,
                 }
+                // Stopped from outside, with "docker stop": the engine will
+                // not start it again, so there is nothing to wait for.
+                // Asked twice, so the moment between an exit and the
+                // engine's restart is not taken for it.
+                if stays_stopped(&cli, &name).await {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if stays_stopped(&cli, &name).await {
+                        logline(
+                            &log,
+                            "==> The container was stopped from outside and is not being started again.",
+                        );
+                        let _ = exits.send(dep_id);
+                        return;
+                    }
+                }
                 if short_lived {
                     // It keeps stopping soon after it starts. The server
                     // takes it out of service; restarting for ever helps nobody.
@@ -885,6 +900,26 @@ fn now_stamp() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     format!("{}.{:09}", now.as_secs(), now.subsec_nanos())
+}
+
+/// True if a container exists, is not running, and is not about to be
+/// started again by the engine.
+async fn stays_stopped(cli: &str, name: &str) -> bool {
+    let out = Command::new(cli)
+        .args([
+            "inspect",
+            "-f",
+            "{{.State.Running}} {{.State.Restarting}}",
+            name,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(30), out).await {
+        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).trim() == "false false",
+        _ => false,
+    }
 }
 
 /// How often the engine has restarted a container, or `None` if it is gone.

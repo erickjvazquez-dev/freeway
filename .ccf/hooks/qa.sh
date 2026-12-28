@@ -195,6 +195,32 @@ echo "$stats" | grep -q "of 192 MiB" && echo "  ok   usage adds the copies up" |
 docker stop "$(copies_of_api "" | tail -1)" >/dev/null 2>&1
 bad=0; for _ in $(seq 1 6); do curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" | grep -q "greeting=hola" || bad=$((bad + 1)); done
 [ "$bad" = "0" ] && echo "  ok   with one copy stopped every request is still answered" || { echo "  FAIL $bad of 6 requests failed with one copy stopped"; fails=$((fails + 1)); }
+# The first copy now crashes again and again, for real: its own app is told
+# to exit, inside its container, each time the engine has started it again.
+second="$(copies_of_api -a | grep -- '-r[0-9]*$' | head -1)"
+first="$(copies_of_api -a | grep -v -- '-r[0-9]*$' | head -1)"
+# The copy stopped by hand above was taken out of service, and that is said once.
+for _ in $(seq 1 20); do (cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null) | grep -q "Copy 2 keeps stopping or was stopped" && break; sleep 0.5; done
+said="$( (cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null) | grep -c "The container stopped. The engine starts it again")"
+(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null) | grep -q "was stopped from outside" && [ "$said" -le 1 ] \
+  && echo "  ok   a copy stopped by hand is taken out of service without a show of restarts" || { echo "  FAIL a copy stopped by hand: $said restart lines"; fails=$((fails + 1)); }
+# Two fresh copies for the next check.
+(cd "$WORK/api" && "$FREEWAY" deploy >"$WORK/up5b.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up5b.log"; }
+for _ in $(seq 1 20); do [ "$(copies_of_api "" | wc -l | tr -d ' ')" = "2" ] && break; sleep 0.5; done
+second="$(copies_of_api "" | grep -- '-r[0-9]*$' | head -1)"
+first="$(copies_of_api "" | grep -v -- '-r[0-9]*$' | head -1)"
+crash_log() { (cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null); }
+for _ in $(seq 1 90); do
+  crash_log | grep -q "The first copy keeps stopping" && break
+  docker exec "$first" node -e 'require("http").get("http://127.0.0.1:"+process.env.PORT+"/crash").on("error",()=>{})' >/dev/null 2>&1
+  sleep 1
+done
+crash_log | grep -q "The first copy keeps stopping. It is taken out of service; 1 still running" \
+  && echo "  ok   a first copy that keeps crashing is taken out of service" || { echo "  FAIL the crashing first copy was not taken out (first=$first second=$second): $(crash_log | grep "==>" | tail -14 | tr "\n" " ")"; fails=$((fails + 1)); }
+bad=0; for _ in $(seq 1 6); do curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" | grep -q "greeting=hola" || bad=$((bad + 1)); done
+[ "$bad" = "0" ] && echo "  ok   the other copy answers every request" || { echo "  FAIL $bad of 6 requests failed after the first copy was taken out"; fails=$((fails + 1)); }
+for _ in $(seq 1 20); do [ "$(docker inspect -f '{{.State.Running}}' "$first" 2>/dev/null)" != "true" ] && break; sleep 0.5; done
+[ "$(docker inspect -f '{{.State.Running}}' "$first" 2>/dev/null)" != "true" ] && echo "  ok   and it is no longer run, stopped or removed" || { echo "  FAIL the crashing copy is still being run"; fails=$((fails + 1)); }
 (cd "$WORK/api" && "$FREEWAY" set --replicas 1 >/dev/null && "$FREEWAY" deploy >"$WORK/up6.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up6.log"; }
 for _ in $(seq 1 20); do [ "$(copies_of_api -a | wc -l | tr -d ' ')" = "1" ] && break; sleep 0.5; done
 left_copies="$(copies_of_api -a | wc -l | tr -d ' ')"
