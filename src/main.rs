@@ -274,6 +274,8 @@ enum Cmd {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Open a shell in the linked service's live build.
+    Shell,
     /// List the linked service's scheduled commands, or change them.
     Cron {
         #[command(subcommand)]
@@ -377,6 +379,7 @@ fn main() {
         Cmd::Set { flags } => ctx().and_then(|c| cli::set(&c, flags.into())),
         Cmd::Webhook { remove, previews } => ctx().and_then(|c| cli::webhook(&c, remove, previews)),
         Cmd::Run { command } => ctx().and_then(|c| cli::run(&c, command)),
+        Cmd::Shell => ctx().and_then(|c| cli::shell(&c)),
         Cmd::Cron { cmd } => ctx().and_then(|c| match cmd {
             None => cli::cron_list(&c),
             Some(CronCmd::Add { schedule, command }) => cli::cron_add(&c, schedule, command),

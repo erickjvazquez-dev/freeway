@@ -288,6 +288,9 @@ fn pump(
 }
 
 /// Send a command's output through pipes instead of straight to a file.
+/// What is typed into a running command, a piece at a time.
+pub type Typed = tokio::sync::mpsc::Receiver<Vec<u8>>;
+
 fn piped(cmd: &mut Command) {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -393,13 +396,30 @@ impl Runtime {
     /// `stop` completes.
     pub async fn run_logged_until(
         &self,
-        mut cmd: Command,
+        cmd: Command,
         log: &Path,
         what: &str,
         limit: Duration,
         stop: impl std::future::Future<Output = ()>,
     ) -> Result<(), String> {
+        self.run_fed_until(cmd, log, what, limit, stop, None).await
+    }
+
+    /// As `run_logged_until`, and what arrives on `input` is written to the
+    /// program's input. When `input` closes, so does the program's input.
+    pub async fn run_fed_until(
+        &self,
+        mut cmd: Command,
+        log: &Path,
+        what: &str,
+        limit: Duration,
+        stop: impl std::future::Future<Output = ()>,
+        input: Option<Typed>,
+    ) -> Result<(), String> {
         piped(&mut cmd);
+        if input.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
         cmd.kill_on_drop(true);
         // Its own process group, so a timeout can stop all of it.
         #[cfg(unix)]
@@ -408,6 +428,17 @@ impl Runtime {
             .spawn()
             .map_err(|e| format!("could not run {what}: {e}"))?;
         let pumps = capture(&mut child, log, self.max_log_bytes);
+        if let (Some(mut typed), Some(mut stdin)) = (input, child.stdin.take()) {
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                while let Some(bytes) = typed.recv().await {
+                    if stdin.write_all(&bytes).await.is_err() || stdin.flush().await.is_err() {
+                        break;
+                    }
+                }
+                // Dropped here: the program reads the end of its input.
+            });
+        }
         let pid = child.id();
         let ended = tokio::select! {
             ended = tokio::time::timeout(limit, child.wait()) => Some(ended),
@@ -612,11 +643,33 @@ impl Runtime {
         limit: Duration,
         stop: impl std::future::Future<Output = ()>,
     ) -> Result<(), String> {
+        self.run_once_fed(l, command, limit, stop, None).await
+    }
+
+    /// The command that gives a shell where `run_once` runs commands.
+    pub fn shell_command(&self) -> &'static str {
+        if !self.docker && cfg!(windows) {
+            "cmd /Q /D"
+        } else {
+            "sh"
+        }
+    }
+
+    /// As `run_once_until`, with what arrives on `input` written to the
+    /// command's input.
+    pub async fn run_once_fed(
+        &self,
+        l: Launch,
+        command: &str,
+        limit: Duration,
+        stop: impl std::future::Future<Output = ()>,
+        input: Option<Typed>,
+    ) -> Result<(), String> {
         if !self.docker {
             let mut c = shell(command);
             c.current_dir(&l.artifact).envs(l.env.iter().cloned());
             return self
-                .run_logged_until(c, &l.log, "the command", limit, stop)
+                .run_fed_until(c, &l.log, "the command", limit, stop, input)
                 .await;
         }
         let _ = Command::new(&self.cli)
@@ -629,11 +682,15 @@ impl Runtime {
         let name = format!("freeway-run-{}", l.dep_id);
         let mut c = Command::new(&self.cli);
         c.args(["run", "--rm", "--name", &name, "--label", "freeway=1"]);
+        if input.is_some() {
+            // Keeps the command's input open, so it can be typed into.
+            c.arg("-i");
+        }
         c.args(["--network", &l.network]);
         let env_file = with_settings(&mut c, &l)?;
         c.arg(&l.artifact).args(["sh", "-c", command]);
         let ran = self
-            .run_logged_until(c, &l.log, "the command", limit, stop)
+            .run_fed_until(c, &l.log, "the command", limit, stop, input)
             .await;
         let _ = std::fs::remove_file(&env_file);
         if ran.is_err() {

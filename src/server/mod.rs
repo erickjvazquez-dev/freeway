@@ -84,6 +84,8 @@ pub struct AppState {
     pub challenges: Mutex<HashMap<String, String>>,
     /// Failed logins per client address.
     pub logins: api::LoginLimiter,
+    /// Open shells by their session: where what is typed into each goes.
+    pub shells: Mutex<HashMap<String, tokio::sync::mpsc::Sender<Vec<u8>>>>,
     /// One lock per service and environment, so its deployments run one at a time.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -113,6 +115,7 @@ impl AppState {
                 .no_proxy()
                 .build()?,
             locks: Mutex::default(),
+            shells: Mutex::default(),
             challenges: Mutex::default(),
             tls: std::sync::OnceLock::new(),
             upstream: proxy::upstream_client(),

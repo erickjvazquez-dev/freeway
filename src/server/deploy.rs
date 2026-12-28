@@ -554,6 +554,8 @@ pub fn run_streaming(
     st: Arc<AppState>,
     plan: crate::server::runtime::Launch,
     command: String,
+    limit: Duration,
+    shell: Option<(String, crate::server::runtime::Typed)>,
 ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
     struct Follow {
         log: PathBuf,
@@ -580,10 +582,14 @@ pub fn run_streaming(
         let stop = async move {
             let _ = gone.await;
         };
+        let (session, input) = shell.unzip();
         let result = st
             .runtime
-            .run_once_until(plan, &command, RUN_LIMIT, stop)
+            .run_once_fed(plan, &command, limit, stop, input)
             .await;
+        if let Some(session) = session {
+            st.shells.lock().unwrap().remove(&session);
+        }
         // Nobody listening any more: the output has no reader, so it goes.
         if done.send(result).is_err() {
             let _ = std::fs::remove_file(&left);
@@ -627,6 +633,68 @@ pub fn run_streaming(
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
     })
+}
+
+/// How long a shell may stay open.
+pub const SHELL_LIMIT: Duration = Duration::from_secs(3600);
+/// How many shells may be open at once on one server.
+pub const SHELLS_AT_ONCE: usize = 16;
+
+/// Open a shell in a service's live build: a new container (or process) of
+/// it with the service's variables, volume and network, not the running
+/// one. The first line sent is `{"session": "..."}`, the name under which
+/// `type_into` reaches it; then output and a closing line as for
+/// `run_streaming`. The shell ends when it exits, when its input is ended,
+/// when nobody reads its output any more, or after `SHELL_LIMIT`.
+pub fn open_shell(
+    st: Arc<AppState>,
+    plan: crate::server::runtime::Launch,
+) -> Result<impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>>, String> {
+    use futures_util::StreamExt;
+    let session = uuid::Uuid::new_v4().simple().to_string();
+    let (typed, input) = tokio::sync::mpsc::channel(64);
+    {
+        let mut shells = st.shells.lock().unwrap();
+        if shells.len() >= SHELLS_AT_ONCE {
+            return Err(format!(
+                "{SHELLS_AT_ONCE} shells are open already; close one first"
+            ));
+        }
+        shells.insert(session.clone(), typed);
+    }
+    let first = serde_json::json!({ "session": session });
+    let first =
+        futures_util::stream::once(
+            async move { Ok(axum::body::Bytes::from(format!("{first}\n"))) },
+        );
+    let command = st.runtime.shell_command().to_string();
+    Ok(first.chain(run_streaming(
+        st,
+        plan,
+        command,
+        SHELL_LIMIT,
+        Some((session, input)),
+    )))
+}
+
+/// Type `text` into an open shell, and with `end` close its input, which
+/// ends it once it has read everything.
+pub async fn type_into(
+    st: &AppState,
+    session: &str,
+    text: Option<String>,
+    end: bool,
+) -> Result<(), String> {
+    let gone = || "this shell has ended".to_string();
+    let typed = st.shells.lock().unwrap().get(session).cloned();
+    let typed = typed.ok_or_else(gone)?;
+    if let Some(text) = text {
+        typed.send(text.into_bytes()).await.map_err(|_| gone())?;
+    }
+    if end {
+        st.shells.lock().unwrap().remove(session);
+    }
+    Ok(())
 }
 
 /// True if a connection to the port is accepted and then kept: not closed

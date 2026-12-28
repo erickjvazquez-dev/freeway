@@ -546,7 +546,7 @@ async fn run_in_service(
         // What can be refused is refused before the first line is sent.
         let plan =
             deploy::plan_run(&st, &svc, &env).map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
-        let lines = deploy::run_streaming(st.clone(), plan, input.command);
+        let lines = deploy::run_streaming(st.clone(), plan, input.command, deploy::RUN_LIMIT, None);
         return Ok((
             [(header::CONTENT_TYPE, "application/x-ndjson")],
             Body::from_stream(lines),
@@ -557,6 +557,48 @@ async fn run_in_service(
         .await
         .map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
     Ok(Json(json!({ "ok": ok, "output": output })).into_response())
+}
+
+/// Open a shell in the service's live build; its output is the answer.
+async fn open_shell(
+    State(st): St,
+    Path(id): Path<String>,
+    Query(q): Query<EnvQuery>,
+) -> Result<Response, ApiError> {
+    let svc = service(&st, &id)?;
+    let env = environment(&st, &svc.project_id, &q)?;
+    let conflict = |e| ApiError(StatusCode::CONFLICT, e);
+    let plan = deploy::plan_run(&st, &svc, &env).map_err(conflict)?;
+    let lines = deploy::open_shell(st.clone(), plan).map_err(conflict)?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/x-ndjson")],
+        Body::from_stream(lines),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct TypedInput {
+    #[serde(default)]
+    text: Option<String>,
+    /// Nothing more will be typed.
+    #[serde(default)]
+    end: bool,
+}
+
+/// Type into an open shell.
+async fn type_into_shell(
+    State(st): St,
+    Path(session): Path<String>,
+    Json(input): Json<TypedInput>,
+) -> Res<Value> {
+    if input.text.as_ref().is_some_and(|t| t.len() > 64 * 1024) {
+        return Err(bad("that is too much to type at once (64 KiB at most)"));
+    }
+    deploy::type_into(&st, &session, input.text, input.end)
+        .await
+        .map_err(|e| ApiError(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// What the service's live deployment is using right now.
@@ -1322,6 +1364,8 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/services/{id}/usage", get(get_usage))
         .route("/services/{id}/usage/history", get(get_usage_history))
         .route("/services/{id}/run", post(run_in_service))
+        .route("/services/{id}/shell", post(open_shell))
+        .route("/shells/{session}/input", post(type_into_shell))
         .route(
             "/services/{id}/webhook",
             post(create_webhook).delete(delete_webhook),

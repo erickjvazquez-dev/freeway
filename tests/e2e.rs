@@ -1460,6 +1460,45 @@ fn a_pre_deploy_command_runs_before_the_new_version_and_can_stop_it() {
         std::thread::sleep(Duration::from_secs(10));
         assert!(!late.exists(), "the command went on after its reader left");
     }
+    // A shell keeps what one line did for the next, and ends with its input.
+    for leave in ["exit\n", ""] {
+        use std::io::Write;
+        let mut child = Command::new(BIN)
+            .arg("shell")
+            .current_dir(&app)
+            .env("FREEWAY_CONFIG_DIR", s.dir.path().join("config"))
+            .env_remove("FREEWAY_SERVER")
+            .env_remove("FREEWAY_TOKEN")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let set = if cfg!(windows) {
+            "set KEPT=shell-kept\necho it is %KEPT%\n"
+        } else {
+            "KEPT=shell-kept\necho it is $KEPT\n"
+        };
+        let mut typing = child.stdin.take().unwrap();
+        typing
+            .write_all(format!("{set}{leave}").as_bytes())
+            .unwrap();
+        drop(typing);
+        let out = child.wait_with_output().unwrap();
+        let text = printed(&out);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("it is shell-kept"), "{text}");
+    }
+    let (code, body) = s.api(
+        "POST",
+        "/shells/nosuchshell/input",
+        Some(json!({ "text": "ls\n" })),
+    );
+    assert_eq!(code, 404, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("has ended"),
+        "{body}"
+    );
     // Nothing is left of a run.
     let left: Vec<_> = std::fs::read_dir(s.data().join("logs"))
         .unwrap()

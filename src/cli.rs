@@ -821,6 +821,101 @@ pub fn run(ctx: &Ctx, command: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+/// A shell in the linked service's live build: lines typed here are run
+/// there, and what they print is shown as it comes.
+pub fn shell(ctx: &Ctx) -> Result<()> {
+    let slow = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(3700))
+        .build()?;
+    let res = slow
+        .post(format!(
+            "{}/services/{}/shell{}",
+            ctx.client.base,
+            ctx.service()?,
+            ctx.q()
+        ))
+        .bearer_auth(&ctx.client.token)
+        .send()
+        .with_context(|| format!("could not reach the freeway server at {}", ctx.client.base))?;
+    if !res.status().is_success() {
+        let status = res.status();
+        let message = serde_json::from_str::<Value>(&res.text()?)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("the server answered {status}"));
+        bail!(message);
+    }
+    eprintln!(
+        "A shell in a new container of the live build, with its variables and volume; \
+         not the running container. Type exit to leave. Full-screen programs will not work."
+    );
+    let (base, token) = (ctx.client.base.clone(), ctx.client.token.clone());
+    let ended = show_shell(
+        std::io::BufReader::new(res),
+        &mut std::io::stdout(),
+        |session| {
+            let (base, token) = (base.clone(), token.clone());
+            // Left running at the end: it may be waiting for a line that never comes.
+            std::thread::spawn(move || {
+                let http = reqwest::blocking::Client::new();
+                let url = format!("{base}/shells/{session}/input");
+                type_lines(std::io::stdin().lock(), |typed| {
+                    http.post(&url)
+                        .bearer_auth(&token)
+                        .json(&typed)
+                        .send()
+                        .is_ok_and(|r| r.status().is_success())
+                });
+            });
+        },
+    )?;
+    if let Some(why) = ended {
+        eprintln!("The shell ended: {why}");
+    }
+    Ok(())
+}
+
+/// Send each line read to the shell, then say that no more will come.
+/// Stops early when the shell no longer takes them.
+fn type_lines(lines: impl std::io::BufRead, mut send: impl FnMut(Value) -> bool) {
+    for line in lines.lines() {
+        let Ok(line) = line else { break };
+        if !send(json!({ "text": format!("{line}\n") })) {
+            return;
+        }
+    }
+    send(json!({ "end": true }));
+}
+
+/// Print a shell's output as the server sends it, calling `opened` with the
+/// session's name when the server gives it. Returns why the shell ended, if
+/// it did not just exit.
+fn show_shell(
+    lines: impl std::io::BufRead,
+    out: &mut impl std::io::Write,
+    mut opened: impl FnMut(String),
+) -> Result<Option<String>> {
+    for line in lines.lines() {
+        let line = line.context("the connection to the server was lost")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let part: Value = serde_json::from_str(&line)
+            .context("the server sent an answer freeway could not read")?;
+        if let Some(session) = part["session"].as_str() {
+            opened(session.to_string());
+        }
+        if let Some(text) = part["out"].as_str() {
+            out.write_all(text.as_bytes())?;
+            out.flush()?;
+        }
+        if part["ok"].is_boolean() {
+            return Ok(part["error"].as_str().map(str::to_string));
+        }
+    }
+    bail!("the connection to the server was lost")
+}
+
 /// Print a command's output as the server sends it; true if it succeeded.
 /// A server from before output was sent live answers with one object that
 /// holds it all, and that is read too.
@@ -1307,6 +1402,45 @@ mod tests {
         }
         // The real setting keeps the same order against the server's default.
         assert!(CONNECTION_IDLE * 4 <= Duration::from_secs(15));
+    }
+
+    #[test]
+    fn a_shell_shows_what_comes_and_sends_what_is_typed() {
+        let sent = b"{\"session\":\"abc\"}\n\n{\"out\":\"one\\n\"}\n{\"out\":\"two\\n\"}\n{\"ok\":true,\"error\":null}\n{\"out\":\"late\"}\n";
+        let (mut shown, mut sessions) = (Vec::new(), Vec::new());
+        let ended = show_shell(&sent[..], &mut shown, |s| sessions.push(s)).unwrap();
+        assert_eq!(ended, None);
+        assert_eq!(String::from_utf8(shown).unwrap(), "one\ntwo\n");
+        assert_eq!(sessions, ["abc"]);
+
+        let failed = b"{\"ok\":false,\"error\":\"the command timed out\"}\n";
+        let ended = show_shell(&failed[..], &mut Vec::new(), |_| {}).unwrap();
+        assert_eq!(ended.as_deref(), Some("the command timed out"));
+        // Cut off before the end, or not what a server sends.
+        assert!(show_shell(&b"{\"out\":\"x\"}\n"[..], &mut Vec::new(), |_| {}).is_err());
+        assert!(show_shell(&b"<html>\n"[..], &mut Vec::new(), |_| {}).is_err());
+
+        // Each line goes as typed, then the end is said once.
+        let mut typed = Vec::new();
+        type_lines(&b"ls -la\r\necho hi\n"[..], |v| {
+            typed.push(v.to_string());
+            true
+        });
+        assert_eq!(
+            typed,
+            [
+                r#"{"text":"ls -la\n"}"#,
+                r#"{"text":"echo hi\n"}"#,
+                r#"{"end":true}"#
+            ]
+        );
+        // A shell that has gone takes nothing more, and is not told the end.
+        let mut tries = 0;
+        type_lines(&b"one\ntwo\n"[..], |_| {
+            tries += 1;
+            false
+        });
+        assert_eq!(tries, 1);
     }
 
     #[test]

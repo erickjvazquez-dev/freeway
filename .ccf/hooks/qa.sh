@@ -127,6 +127,12 @@ cron_added=$(date +%s)
 ran="$(cd "$WORK/api" && "$FREEWAY" run -- node -e 'console.log("run sees " + process.env.GREETING)' 2>&1)"
 echo "$ran" | grep -q "run sees hola" && echo "  ok   a one-off command runs in the service's image with its variables" || { echo "  FAIL one-off command: $ran"; fails=$((fails + 1)); }
 (cd "$WORK/api" && "$FREEWAY" run -- exit 7 >/dev/null 2>&1) && { echo "  FAIL a failing one-off command was reported as a success"; fails=$((fails + 1)); } || echo "  ok   a failing one-off command is reported as failed"
+# A shell: what one line sets the next line sees, and it ends with its input.
+shelled="$(cd "$WORK/api" && printf 'cd /tmp\nKEPT=kept\necho "shell $KEPT in $(pwd) sees $GREETING"\n' | "$FREEWAY" shell 2>&1)"
+echo "$shelled" | grep -q "shell kept in /tmp sees hola" && echo "  ok   a shell keeps its state between lines and has the service's variables" || { echo "  FAIL shell: $shelled"; fails=$((fails + 1)); }
+sleep 2
+left="$(docker ps --format '{{.Names}}' | grep -c '^freeway-run-' || true)"
+[ "$left" = 0 ] && echo "  ok   a shell that ended left no container" || { echo "  FAIL $left one-off containers left after the shell"; fails=$((fails + 1)); }
 # The schedule added above may be having its turn at this very moment (it
 # runs through the same path), so a container seen here gets time to finish.
 for _ in $(seq 1 40); do
