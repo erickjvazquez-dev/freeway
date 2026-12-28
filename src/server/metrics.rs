@@ -27,6 +27,8 @@ pub async fn sample(st: &AppState, now: i64) -> usize {
             memory_limit_bytes: usage.memory_limit_bytes,
             network_in_bytes: Some(usage.network_in_bytes),
             network_out_bytes: Some(usage.network_out_bytes),
+            disk_read_bytes: Some(usage.disk_read_bytes),
+            disk_write_bytes: Some(usage.disk_write_bytes),
         };
         if st
             .db
@@ -92,6 +94,8 @@ mod tests {
             memory_limit_bytes: 8 << 30,
             network_in_bytes: Some(1_000),
             network_out_bytes: Some(2_000),
+            disk_read_bytes: Some(3_000),
+            disk_write_bytes: Some(4_000),
         };
         st.db
             .add_usage(&svc.id, &env.id, &point(now - KEPT_SECS - 1))

@@ -99,6 +99,10 @@ pub struct UsagePoint {
     pub network_in_bytes: Option<u64>,
     #[serde(default)]
     pub network_out_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_read_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_write_bytes: Option<u64>,
 }
 
 /// Fields a client may set on a service. An empty string (or port 0) clears a field.

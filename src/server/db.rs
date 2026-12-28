@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS usage(
   service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
   at INTEGER NOT NULL, cpu REAL NOT NULL, memory INTEGER NOT NULL, memory_limit INTEGER NOT NULL,
-  net_in INTEGER, net_out INTEGER);
+  net_in INTEGER, net_out INTEGER, disk_read INTEGER, disk_write INTEGER);
 CREATE INDEX IF NOT EXISTS usage_by_service ON usage(service_id, environment_id, at);
 CREATE TABLE IF NOT EXISTS copies(
   deployment_id TEXT NOT NULL REFERENCES deployments(id) ON DELETE CASCADE,
@@ -192,8 +192,8 @@ impl Db {
                 "ALTER TABLE webhooks ADD COLUMN previews INTEGER NOT NULL DEFAULT 0",
             )?;
         }
-        // Databases made before network traffic was kept lack its columns.
-        for column in ["net_in", "net_out"] {
+        // Databases made before network and disk traffic were kept lack the columns.
+        for column in ["net_in", "net_out", "disk_read", "disk_write"] {
             let has = conn
                 .prepare("SELECT 1 FROM pragma_table_info('usage') WHERE name=?")?
                 .exists([column])?;
@@ -725,8 +725,8 @@ impl Db {
 
     pub fn add_usage(&self, service_id: &str, env_id: &str, point: &UsagePoint) -> R<()> {
         self.c().execute(
-            "INSERT INTO usage(service_id,environment_id,at,cpu,memory,memory_limit,net_in,net_out)
-             VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO usage(service_id,environment_id,at,cpu,memory,memory_limit,net_in,net_out,disk_read,disk_write)
+             VALUES(?,?,?,?,?,?,?,?,?,?)",
             params![
                 service_id,
                 env_id,
@@ -735,7 +735,9 @@ impl Db {
                 point.memory_bytes as i64,
                 point.memory_limit_bytes as i64,
                 point.network_in_bytes.map(|n| n as i64),
-                point.network_out_bytes.map(|n| n as i64)
+                point.network_out_bytes.map(|n| n as i64),
+                point.disk_read_bytes.map(|n| n as i64),
+                point.disk_write_bytes.map(|n| n as i64)
             ],
         )?;
         Ok(())
@@ -745,7 +747,7 @@ impl Db {
     pub fn usage_since(&self, service_id: &str, env_id: &str, since: i64) -> R<Vec<UsagePoint>> {
         self.c()
             .prepare(
-                "SELECT at,cpu,memory,memory_limit,net_in,net_out FROM usage
+                "SELECT at,cpu,memory,memory_limit,net_in,net_out,disk_read,disk_write FROM usage
                  WHERE service_id=? AND environment_id=? AND at>=? ORDER BY at",
             )?
             .query_map(params![service_id, env_id, since], |r| {
@@ -756,6 +758,8 @@ impl Db {
                     memory_limit_bytes: r.get::<_, i64>(3)? as u64,
                     network_in_bytes: r.get::<_, Option<i64>>(4)?.map(|n| n as u64),
                     network_out_bytes: r.get::<_, Option<i64>>(5)?.map(|n| n as u64),
+                    disk_read_bytes: r.get::<_, Option<i64>>(6)?.map(|n| n as u64),
+                    disk_write_bytes: r.get::<_, Option<i64>>(7)?.map(|n| n as u64),
                 })
             })?
             .collect()
@@ -1204,6 +1208,8 @@ mod tests {
             memory_limit_bytes: 9,
             network_in_bytes: Some(1_000),
             network_out_bytes: Some(3_000),
+            disk_read_bytes: Some(5_000),
+            disk_write_bytes: Some(7_000),
         };
         db.add_usage(&svc, &env, &new).unwrap();
         let old = UsagePoint {

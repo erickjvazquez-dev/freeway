@@ -922,10 +922,12 @@ fn last_hour(past: &[crate::model::UsagePoint]) -> Option<String> {
     let busiest = past.iter().map(|p| p.cpu_percent).fold(0.0, f64::max);
     let mean = past.iter().map(|p| p.cpu_percent).sum::<f64>() / past.len() as f64;
     Some(format!(
-        "Last hour  memory peaked at {}; processor averaged {mean:.1}%, peaked at {busiest:.1}%; network {} in, {} out ({} samples)",
+        "Last hour  memory peaked at {}; processor averaged {mean:.1}%, peaked at {busiest:.1}%; network {} in, {} out; disk {} read, {} written ({} samples)",
         mib(peak),
         amount(moved(past.iter().filter_map(|p| p.network_in_bytes))),
         amount(moved(past.iter().filter_map(|p| p.network_out_bytes))),
+        amount(moved(past.iter().filter_map(|p| p.disk_read_bytes))),
+        amount(moved(past.iter().filter_map(|p| p.disk_write_bytes))),
         past.len()
     ))
 }
@@ -1097,22 +1099,25 @@ mod tests {
             // The out total stands for traffic: memory in MiB, as kB.
             network_in_bytes: Some(0),
             network_out_bytes: Some(mib * 1000),
+            disk_read_bytes: Some(0),
+            disk_write_bytes: Some(mib),
         };
         assert_eq!(last_hour(&[]), None);
         // Out went 700 kB, 1536 kB, then back to 800 kB after a new start:
         // 836 kB more, then all 800 kB of the new total.
         assert_eq!(
             last_hour(&[point(1.0, 700), point(9.0, 1536), point(2.0, 800)]).unwrap(),
-            "Last hour  memory peaked at 1.5 GiB; processor averaged 4.0%, peaked at 9.0%; network 0 B in, 1.6 MB out (3 samples)"
+            "Last hour  memory peaked at 1.5 GiB; processor averaged 4.0%, peaked at 9.0%; network 0 B in, 1.6 MB out; disk 0 B read, 1.6 kB written (3 samples)"
         );
         // Samples from before traffic was kept say nothing: the first total
         // after them is where the count starts, not traffic of this hour.
         let mut old = point(1.0, 700);
         (old.network_in_bytes, old.network_out_bytes) = (None, None);
+        (old.disk_read_bytes, old.disk_write_bytes) = (None, None);
         assert!(
             last_hour(&[old.clone(), old, point(1.0, 900), point(1.0, 950)])
                 .unwrap()
-                .contains("network 0 B in, 50.0 kB out (4 samples)")
+                .contains("network 0 B in, 50.0 kB out; disk 0 B read, 50 B written (4 samples)")
         );
         assert_eq!(moved([].into_iter()), 0);
         assert_eq!(moved([5].into_iter()), 0, "one reading shows no change");
