@@ -929,6 +929,17 @@ impl Db {
             .optional()
     }
 
+    /// The services with a preview in an environment, each with the branch
+    /// it is built from. A service that only came along, running the
+    /// image it runs in production, has an empty one.
+    pub fn previews_in(&self, env_id: &str) -> R<Vec<(String, String)>> {
+        self.list(
+            "SELECT service_id,branch FROM previews WHERE environment_id=? ORDER BY service_id",
+            [env_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+
     /// Forget a service's preview in an environment. Returns how many
     /// previews of other services the environment still holds.
     pub fn remove_preview(&self, service_id: &str, env_id: &str) -> R<i64> {

@@ -856,8 +856,11 @@ async fn pipeline(
         .map_err(es)?
         .ok_or("the environment was deleted")?;
     // A preview of a pull request is built from that request's branch.
+    // (A service that only came along with one has no branch of its own.)
     if let Some(branch) = st.db.preview_branch(&svc.id, &env.id).map_err(es)? {
-        svc.branch = Some(branch);
+        if !branch.is_empty() {
+            svc.branch = Some(branch);
+        }
     }
     let svc = svc;
     let log = st.log_path(&dep.id);
@@ -1802,6 +1805,21 @@ mod tests {
         };
         st.db.update_variables(&svc.id, &prod.id, &secret).unwrap();
         st.db.set_webhook_secret(&svc.id, "whsec_x").unwrap();
+        // The project also runs a cache from an image, and a second app
+        // from a repository of its own.
+        let mut cache = repo_service("unused", None);
+        (cache.name, cache.repo, cache.image) = ("cache".into(), None, Some("redis:7".into()));
+        cache.project_id = project.id.clone();
+        st.db.insert_service(&cache).unwrap();
+        let size = crate::model::VariablesUpdate {
+            set: [("MAXMEMORY".to_string(), "64mb".to_string())].into(),
+            ..Default::default()
+        };
+        st.db.update_variables(&cache.id, &prod.id, &size).unwrap();
+        let mut other = repo_service("elsewhere", None);
+        other.name = "other".into();
+        other.project_id = project.id.clone();
+        st.db.insert_service(&other).unwrap();
 
         let notice = |action: &str, number: u64, branch: &str, from: &str| {
             serde_json::to_vec(&json!({
@@ -1873,6 +1891,29 @@ mod tests {
             st.db.variables(&svc.id, &preview.id).unwrap()["API_KEY"],
             "k-123"
         );
+        // The cache comes along, with its variables; the other app, which
+        // has a repository and requests of its own, does not.
+        assert_eq!(
+            st.db.previews_in(&preview.id).unwrap().len(),
+            2,
+            "the app and the cache"
+        );
+        assert_eq!(
+            st.db.preview_branch(&cache.id, &preview.id).unwrap(),
+            Some(String::new())
+        );
+        assert_eq!(
+            st.db.variables(&cache.id, &preview.id).unwrap()["MAXMEMORY"],
+            "64mb"
+        );
+        let came = settled(&st, &cache.id, &preview.id).await;
+        assert_eq!((came.len(), came[0].source.as_str()), (1, "image"));
+        let cache_log = st.log_path(&came[0].id);
+        assert!(st
+            .db
+            .deployment_ids_in(&other.id, &preview.id)
+            .unwrap()
+            .is_empty());
         let built = settled(&st, &svc.id, &preview.id).await;
         assert_eq!(built.len(), 1);
         let log_path = st.log_path(&built[0].id);
@@ -1889,6 +1930,14 @@ mod tests {
             .unwrap();
         assert_eq!(settled(&st, &svc.id, &preview.id).await.len(), 2);
         assert_eq!(envs(), ["pr-7", "production"]);
+        assert_eq!(
+            st.db
+                .deployment_ids_in(&cache.id, &preview.id)
+                .unwrap()
+                .len(),
+            1,
+            "a push builds the app again, and leaves the cache running"
+        );
 
         // An environment somebody made by hand is not a preview to remove.
         st.db.create_environment(&project.id, "pr-9").unwrap();
@@ -1910,6 +1959,17 @@ mod tests {
         assert_eq!(said["removed"], "pr-7", "{said}");
         assert_eq!(envs(), ["pr-9", "production"]);
         assert!(!log_path.exists());
+        assert!(!cache_log.exists(), "what came along goes too");
+        assert!(st.db.previews_in(&preview.id).unwrap().is_empty());
+        assert!(st
+            .db
+            .deployment_ids_in(&cache.id, &preview.id)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            st.db.variables(&cache.id, &prod.id).unwrap()["MAXMEMORY"],
+            "64mb"
+        );
         assert!(st
             .db
             .deployment_ids_in(&svc.id, &preview.id)

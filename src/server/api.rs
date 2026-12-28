@@ -890,16 +890,34 @@ pub(super) async fn preview_event(
                     }
                     let env = st.db.create_environment(&svc.project_id, &name)?;
                     // It starts with the variables production has.
-                    if let Some(from) = envs
+                    let from = envs
                         .iter()
                         .find(|e| e.name == "production")
-                        .or(envs.first())
-                    {
-                        let copy = VariablesUpdate {
-                            set: st.db.variables(&svc.id, &from.id)?,
-                            ..Default::default()
-                        };
-                        st.db.update_variables(&svc.id, &env.id, &copy)?;
+                        .or(envs.first());
+                    let with_variables = |id: &str| -> Result<(), ApiError> {
+                        if let Some(from) = from {
+                            let copy = VariablesUpdate {
+                                set: st.db.variables(id, &from.id)?,
+                                ..Default::default()
+                            };
+                            st.db.update_variables(id, &env.id, &copy)?;
+                        }
+                        Ok(())
+                    };
+                    with_variables(&svc.id)?;
+                    // What the app talks to comes along: the project's
+                    // services that run an image (a database, a cache) are
+                    // started here too, empty, so the preview does not
+                    // read or write production's. A service built from a
+                    // repository has pull requests of its own.
+                    for other in st.db.services(&svc.project_id)? {
+                        if other.id == svc.id || other.image.is_none() {
+                            continue;
+                        }
+                        with_variables(&other.id)?;
+                        st.db.set_preview(&other.id, &env.id, "", number)?;
+                        // One that cannot start does not stop the preview.
+                        let _ = start_deployment(st, &other, &env, "image", None, None);
                     }
                     env
                 }
@@ -921,19 +939,59 @@ pub(super) async fn preview_event(
             if st.db.preview_branch(&svc.id, &env.id)?.is_none() {
                 return ignored("there is no preview of this pull request");
             }
-            deploy::stop_in_flight_in(st, &svc.id, &env.id).await;
-            deploy::stop_service(st, &svc.id, Some(&env.id)).await;
-            let ids = st.db.deployment_ids_in(&svc.id, &env.id)?;
-            remove_deployment_files(st, &svc.id, ids);
-            st.db.forget_service_in(&svc.id, &env.id)?;
-            if st.db.remove_preview(&svc.id, &env.id)? == 0 {
+            remove_from_preview(st, &svc.id, &env).await?;
+            // With no other app previewed here, what came along goes too,
+            // and then the environment itself.
+            let rest = st.db.previews_in(&env.id)?;
+            if rest.iter().all(|(_, branch)| branch.is_empty()) {
+                for (id, _) in rest {
+                    remove_from_preview(st, &id, &env).await?;
+                }
                 st.db.delete_environment(&env.id)?;
+                // The environment's own network has nothing on it now.
+                let network = runtime::network_name(&svc.project_id, &env.name);
+                let st = st.clone();
+                tokio::spawn(async move {
+                    // The containers are removed in the background too, and a
+                    // network still in use is refused: asked for now, and
+                    // once more when they have surely gone.
+                    for wait in [0, 3, 12] {
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        st.runtime.remove("network", vec![network.clone()]).await;
+                    }
+                });
             }
             st.rebuild_routes();
             Ok(json!({ "removed": name }))
         }
         _ => ignored("nothing to do for this action"),
     }
+}
+
+/// Take one service out of a preview: stop it there and remove its
+/// deployments, files, variables and data in that environment.
+async fn remove_from_preview(
+    st: &Arc<AppState>,
+    service_id: &str,
+    env: &Environment,
+) -> Result<(), ApiError> {
+    deploy::stop_in_flight_in(st, service_id, &env.id).await;
+    deploy::stop_service(st, service_id, Some(&env.id)).await;
+    let ids = st.db.deployment_ids_in(service_id, &env.id)?;
+    remove_deployment_files(st, service_id, ids);
+    st.db.forget_service_in(service_id, &env.id)?;
+    st.db.remove_preview(service_id, &env.id)?;
+    // A preview's data is its own and goes with it.
+    let _ = std::fs::remove_dir_all(
+        st.cfg
+            .data_dir
+            .join("volumes")
+            .join(format!("{service_id}-{}", env.name)),
+    );
+    let volume = runtime::volume_name(service_id, &env.name);
+    let st = st.clone();
+    tokio::spawn(async move { st.runtime.remove("volume", vec![volume]).await });
+    Ok(())
 }
 
 /// Remove the logs, builds and images of some of a service's deployments.
