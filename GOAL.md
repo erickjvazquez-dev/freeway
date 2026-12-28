@@ -73,12 +73,13 @@ From my knowledge of Railway, not checked against its current documentation. "Ye
 | Custom domains | Yes, without TLS |
 | Automatic HTTPS for app domains | Yes: certificates from Let's Encrypt or any ACME authority, renewed automatically (`--acme`); tested against a test authority, not yet against Let's Encrypt itself. HTTP is redirected to HTTPS once a name has a certificate. No wildcard certificates (needs DNS-01) |
 | Deploy on git push (GitHub) | Partly: the server checks each repository every minute and deploys a new commit; and `freeway webhook` gives a signed endpoint for instant deploys (GitHub signature format only) |
-| Preview environments per pull request | Partly: `freeway webhook --previews` deploys each same-repository pull request to `pr-<number>` and removes it on close; one service per preview, GitHub only |
+| Preview environments per pull request | Partly: `freeway webhook --previews` deploys each same-repository pull request to `pr-<number>`, starts the project's image services (a database, a cache) in it, empty, and removes everything on close; services built from another repository do not come along; GitHub only, and not yet tried with a notice from GitHub itself |
 | Watch paths (skip deploys that change nothing that runs) | Yes, from `railway.toml` |
 | Pre-deploy command (migrations) | Yes, from `railway.toml` |
 | Cron jobs, one-off commands with the service variables | Yes: `freeway run` and `freeway cron` (Railway runs a cron as its own service; here it is a command in an existing one) |
-| Metrics (CPU, memory, requests) | Partly: live usage, a day of per-minute history, charts for the last hour in the dashboard; no network or disk figures, no alerts |
-| Resource limits | No |
+| A shell in the service (`railway ssh`) | Partly: `freeway shell` is a shell in a new container of the live build with its variables, volume and network; not the running container, and no terminal (no prompt, no full-screen programs) |
+| Metrics (CPU, memory, requests) | Partly: live usage, a day of per-minute history with network and disk totals, charts for the last hour in the dashboard (processor, memory, network); no request counts, no alerts |
+| Resource limits | Yes on docker: `freeway set --memory` and `--cpus` |
 | Replicas, more than one machine, regions | Partly: `--replicas N` on one machine (docker runtime); no second machine, no regions |
 | TCP proxy for non-HTTP services from outside | No |
 | Sleep when idle | No |
@@ -91,12 +92,12 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 
 ## Next
 
-- [ ] TLS on the proxy with automatic certificates (ACME).
+- [x] TLS on the proxy with automatic certificates (ACME); tested against a test authority, not Let's Encrypt itself.
 - [ ] Deploy on git push, next steps: a per-service switch to turn it off; other environments than production.
-- [ ] Resource limits per service (memory, CPU) on the docker runtime.
+- [x] Resource limits per service (memory, CPU) on the docker runtime.
 - [ ] Build cache limits (the engine's build cache is never pruned).
 - [ ] Stream logs (server-sent events) instead of polling; keep runtime logs bounded (rotation).
-- [ ] Health check for non-HTTP container services that is better than "stayed up 15 seconds".
+- [x] Health check for non-HTTP container services: a connection that must be kept open, no request sent (REAL-19).
 - [ ] More templates: mysql, mongodb, minio.
 - [ ] Roles: read-only and deploy-only tokens, per-project scope.
 - [ ] Metrics per service (requests, status codes, CPU, memory) in the dashboard.
