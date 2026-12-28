@@ -629,6 +629,24 @@ pub fn run_streaming(
     })
 }
 
+/// True if a connection to the port is accepted and then kept: not closed
+/// within a quarter of a second. Something that greets first (a mail or
+/// database server) counts as well.
+async fn tcp_held(port: u16) -> bool {
+    use tokio::io::AsyncReadExt;
+    let connect = tokio::net::TcpStream::connect(("127.0.0.1", port));
+    let Ok(Ok(mut stream)) = tokio::time::timeout(Duration::from_secs(2), connect).await else {
+        return false;
+    };
+    let mut first = [0u8; 1];
+    match tokio::time::timeout(Duration::from_millis(250), stream.read(&mut first)).await {
+        // Nothing said and nothing closed: somebody is waiting for us.
+        Err(_) => true,
+        Ok(Ok(n)) => n > 0,
+        Ok(Err(_)) => false,
+    }
+}
+
 async fn tcp_open(port: u16) -> bool {
     matches!(
         tokio::time::timeout(
@@ -669,10 +687,11 @@ async fn wait_healthy(
         let healthy = match path {
             Some(p) => matches!(http(p).await, Ok(r) if r.status().as_u16() < 400),
             None if !st.runtime.is_docker() => tcp_open(port).await,
-            None => {
-                http("/").await.is_ok()
-                    || (started.elapsed() > Duration::from_secs(15) && tcp_open(port).await)
-            }
+            // A container's published port accepts connections before the
+            // app listens, and drops them at once. No request is sent: a
+            // database or a cache is not a web server, and takes one for
+            // an attack.
+            None => tcp_held(port).await,
         };
         if healthy {
             return Ok(());
@@ -1603,6 +1622,46 @@ mod tests {
         ] {
             assert_eq!(commit_id(not), None, "{not}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_port_that_drops_connections_is_not_taken_for_a_running_app() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        let on = |l: &TcpListener| l.local_addr().unwrap().port();
+        // Waits for the client to speak, as a web server or a cache does.
+        let quiet = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let quiet_port = on(&quiet);
+        tokio::spawn(async move {
+            let mut kept = Vec::new();
+            while let Ok((s, _)) = quiet.accept().await {
+                kept.push(s);
+            }
+        });
+        // Speaks first, as a mail or database server does.
+        let greets = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let greets_port = on(&greets);
+        tokio::spawn(async move {
+            let mut kept = Vec::new();
+            while let Ok((mut s, _)) = greets.accept().await {
+                let _ = s.write_all(b"220 hello\r\n").await;
+                kept.push(s);
+            }
+        });
+        // Accepts and hangs up, as a container's port does with no app behind it.
+        let drops = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drops_port = on(&drops);
+        tokio::spawn(async move { while drops.accept().await.is_ok() {} });
+        let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = on(&nobody);
+        drop(nobody);
+
+        assert!(tcp_held(quiet_port).await);
+        assert!(tcp_held(greets_port).await);
+        assert!(!tcp_held(drops_port).await);
+        assert!(!tcp_held(closed_port).await);
+        // The plain check cannot tell the third from the first two.
+        assert!(tcp_open(drops_port).await);
     }
 
     #[test]

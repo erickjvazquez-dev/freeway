@@ -204,6 +204,25 @@ Linux container the "after" figures read 165 / 163 / 164 us against 160 / 169
 / 163 us for one copy; "before" was not measured there. This is the proxy
 code driven in-process, not a load test over the network.
 
+### Going live for a service that is not a web server (2026-12-28)
+
+A container with no health path was asked for `/` over HTTP, and a
+service that never answers HTTP was only accepted after 15 seconds.
+Measured with `freeway -s cache deploy` (the redis template, image already
+pulled, Docker Desktop on Windows 11), wall time of the command, two runs:
+
+| Measure | Before | After |
+|---|---|---|
+| Redeploy until live | 15.6 / 15.8 s | 0.7 / 0.9 s |
+| "Possible SECURITY ATTACK" lines in the redis log per deploy | 1 | 0 |
+
+What changed: the check opens a connection and sends nothing; the service
+counts as up when the connection is still open a quarter of a second later
+(or it spoke first). A published port with nothing listening behind it
+closes the connection at once: measured here at 1 to 3 ms, three tries.
+Not measured: Docker on Linux, where this path is covered by the container
+QA in CI but was not timed.
+
 ## Dependency audit
 
 `cargo audit` against the RustSec advisory database.
