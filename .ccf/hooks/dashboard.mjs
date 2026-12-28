@@ -68,7 +68,7 @@ try {
     expect(!(await text()).includes("Usage, last hour"), "no usage card while there are no samples");
     const db = new sqlite.DatabaseSync(`${scratch}/data/freeway.db`);
     const svc = db.prepare("SELECT id FROM services").get().id, env = db.prepare("SELECT id FROM environments").get().id;
-    const now = Math.floor(Date.now() / 1000), add = db.prepare("INSERT INTO usage VALUES(?,?,?,?,?,?)");
+    const now = Math.floor(Date.now() / 1000), add = db.prepare("INSERT INTO usage(service_id,environment_id,at,cpu,memory,memory_limit) VALUES(?,?,?,?,?,?)");
     for (let i = 0; i < 30; i++) add.run(svc, env, now - (29 - i) * 60, i === 12 ? 87.5 : 3 + i / 10, (200 + i * 10) * 1048576, 1024 * 1048576);
     db.close();
     await ev("route()");

@@ -61,7 +61,8 @@ CREATE TABLE IF NOT EXISTS repo_heads(
 CREATE TABLE IF NOT EXISTS usage(
   service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
-  at INTEGER NOT NULL, cpu REAL NOT NULL, memory INTEGER NOT NULL, memory_limit INTEGER NOT NULL);
+  at INTEGER NOT NULL, cpu REAL NOT NULL, memory INTEGER NOT NULL, memory_limit INTEGER NOT NULL,
+  net_in INTEGER NOT NULL DEFAULT 0, net_out INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS usage_by_service ON usage(service_id, environment_id, at);
 CREATE TABLE IF NOT EXISTS copies(
   deployment_id TEXT NOT NULL REFERENCES deployments(id) ON DELETE CASCADE,
@@ -190,6 +191,17 @@ impl Db {
             conn.execute_batch(
                 "ALTER TABLE webhooks ADD COLUMN previews INTEGER NOT NULL DEFAULT 0",
             )?;
+        }
+        // Databases made before network traffic was kept lack its columns.
+        for column in ["net_in", "net_out"] {
+            let has = conn
+                .prepare("SELECT 1 FROM pragma_table_info('usage') WHERE name=?")?
+                .exists([column])?;
+            if !has {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE usage ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+                ))?;
+            }
         }
         // Databases made before resource limits lack their columns.
         for column in ["memory_mb", "cpu_milli", "replicas"] {
@@ -714,14 +726,17 @@ impl Db {
 
     pub fn add_usage(&self, service_id: &str, env_id: &str, point: &UsagePoint) -> R<()> {
         self.c().execute(
-            "INSERT INTO usage VALUES(?,?,?,?,?,?)",
+            "INSERT INTO usage(service_id,environment_id,at,cpu,memory,memory_limit,net_in,net_out)
+             VALUES(?,?,?,?,?,?,?,?)",
             params![
                 service_id,
                 env_id,
                 point.at,
                 point.cpu_percent,
                 point.memory_bytes as i64,
-                point.memory_limit_bytes as i64
+                point.memory_limit_bytes as i64,
+                point.network_in_bytes as i64,
+                point.network_out_bytes as i64
             ],
         )?;
         Ok(())
@@ -731,7 +746,7 @@ impl Db {
     pub fn usage_since(&self, service_id: &str, env_id: &str, since: i64) -> R<Vec<UsagePoint>> {
         self.c()
             .prepare(
-                "SELECT at,cpu,memory,memory_limit FROM usage
+                "SELECT at,cpu,memory,memory_limit,net_in,net_out FROM usage
                  WHERE service_id=? AND environment_id=? AND at>=? ORDER BY at",
             )?
             .query_map(params![service_id, env_id, since], |r| {
@@ -740,6 +755,8 @@ impl Db {
                     cpu_percent: r.get(1)?,
                     memory_bytes: r.get::<_, i64>(2)? as u64,
                     memory_limit_bytes: r.get::<_, i64>(3)? as u64,
+                    network_in_bytes: r.get::<_, i64>(4)? as u64,
+                    network_out_bytes: r.get::<_, i64>(5)? as u64,
                 })
             })?
             .collect()
@@ -1146,6 +1163,51 @@ mod tests {
             )
             .unwrap();
         assert!(db.variables(&svc, &env).is_err());
+    }
+
+    #[test]
+    fn samples_from_before_traffic_was_kept_are_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let (db, svc, env) = seeded(&path, 1);
+        drop(db);
+        // The table as it was first made, with one sample in it.
+        let raw = Connection::open(&path).unwrap();
+        raw.execute_batch(
+            "DROP TABLE usage;
+             CREATE TABLE usage(service_id TEXT NOT NULL, environment_id TEXT NOT NULL,
+               at INTEGER NOT NULL, cpu REAL NOT NULL, memory INTEGER NOT NULL, memory_limit INTEGER NOT NULL);",
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO usage VALUES(?,?,10,1.5,7,9)",
+            params![svc, env],
+        )
+        .unwrap();
+        drop(raw);
+
+        let db = Db::open(&path, cipher(1)).unwrap();
+        let new = UsagePoint {
+            at: 20,
+            cpu_percent: 2.0,
+            memory_bytes: 8,
+            memory_limit_bytes: 9,
+            network_in_bytes: 1_000,
+            network_out_bytes: 3_000,
+        };
+        db.add_usage(&svc, &env, &new).unwrap();
+        let old = UsagePoint {
+            at: 10,
+            cpu_percent: 1.5,
+            memory_bytes: 7,
+            memory_limit_bytes: 9,
+            ..Default::default()
+        };
+        assert_eq!(db.usage_since(&svc, &env, 0).unwrap(), [old, new]);
+        // Opening it again changes nothing.
+        drop(db);
+        let db = Db::open(&path, cipher(1)).unwrap();
+        assert_eq!(db.usage_since(&svc, &env, 0).unwrap().len(), 2);
     }
 
     #[test]

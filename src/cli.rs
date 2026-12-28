@@ -922,10 +922,27 @@ fn last_hour(past: &[crate::model::UsagePoint]) -> Option<String> {
     let busiest = past.iter().map(|p| p.cpu_percent).fold(0.0, f64::max);
     let mean = past.iter().map(|p| p.cpu_percent).sum::<f64>() / past.len() as f64;
     Some(format!(
-        "Last hour  memory peaked at {}; processor averaged {mean:.1}%, peaked at {busiest:.1}% ({} samples)",
+        "Last hour  memory peaked at {}; processor averaged {mean:.1}%, peaked at {busiest:.1}%; network {} in, {} out ({} samples)",
         mib(peak),
+        amount(moved(past.iter().map(|p| p.network_in_bytes))),
+        amount(moved(past.iter().map(|p| p.network_out_bytes))),
         past.len()
     ))
+}
+
+/// How much a running total grew over a row of readings. A total that
+/// went down was started again from nothing (a new deployment), so all of
+/// the new reading counts.
+fn moved(totals: impl Iterator<Item = u64>) -> u64 {
+    let mut sum = 0;
+    let mut before: Option<u64> = None;
+    for now in totals {
+        if let Some(before) = before {
+            sum += if now >= before { now - before } else { now };
+        }
+        before = Some(now);
+    }
+    sum
 }
 
 fn mib(bytes: u64) -> String {
@@ -1077,12 +1094,20 @@ mod tests {
             cpu_percent,
             memory_bytes: mib << 20,
             memory_limit_bytes: 4096 << 20,
+            // The out total stands for traffic: memory in MiB, as kB.
+            network_in_bytes: 0,
+            network_out_bytes: mib * 1000,
         };
         assert_eq!(last_hour(&[]), None);
+        // Out went 700 kB, 1536 kB, then back to 800 kB after a new start:
+        // 836 kB more, then all 800 kB of the new total.
         assert_eq!(
             last_hour(&[point(1.0, 700), point(9.0, 1536), point(2.0, 800)]).unwrap(),
-            "Last hour  memory peaked at 1.5 GiB; processor averaged 4.0%, peaked at 9.0% (3 samples)"
+            "Last hour  memory peaked at 1.5 GiB; processor averaged 4.0%, peaked at 9.0%; network 0 B in, 1.6 MB out (3 samples)"
         );
+        assert_eq!(moved([].into_iter()), 0);
+        assert_eq!(moved([5].into_iter()), 0, "one reading shows no change");
+        assert_eq!(moved([5, 9, 9, 12].into_iter()), 7);
     }
 
     #[test]

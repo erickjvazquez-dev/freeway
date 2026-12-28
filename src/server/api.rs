@@ -1684,6 +1684,7 @@ mod tests {
                 cpu_percent: 1.5,
                 memory_bytes: 5 << 20,
                 memory_limit_bytes: 64 << 20,
+                ..Default::default()
             };
             st.db.add_usage(&svc.id, &env.id, &point).unwrap();
         }

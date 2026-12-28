@@ -85,13 +85,19 @@ pub struct Usage {
 }
 
 /// What a service was using at one moment.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct UsagePoint {
     /// Seconds since 1970.
     pub at: i64,
     pub cpu_percent: f64,
     pub memory_bytes: u64,
     pub memory_limit_bytes: u64,
+    /// The running totals at that moment, counted from when the
+    /// containers then running were started.
+    #[serde(default)]
+    pub network_in_bytes: u64,
+    #[serde(default)]
+    pub network_out_bytes: u64,
 }
 
 /// Fields a client may set on a service. An empty string (or port 0) clears a field.

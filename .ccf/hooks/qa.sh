@@ -245,7 +245,7 @@ echo "QA: usage over time"
 # Sampled once a minute; the api service has been up for longer than that by now.
 for _ in $(seq 1 25); do (cd "$WORK/api" && "$FREEWAY" stats 2>/dev/null) | grep -q "^Last hour" && break; sleep 3; done
 past="$(cd "$WORK/api" && "$FREEWAY" stats 2>&1 | grep "^Last hour")"
-echo "$past" | grep -qE "memory peaked at [0-9.]+ (MiB|GiB); processor averaged [0-9.]+%.*\([0-9]+ samples\)" \
+echo "$past" | grep -qE "memory peaked at [0-9.]+ (MiB|GiB); processor averaged [0-9.]+%.*; network [0-9.]+ (B|kB|MB) in, [0-9.]+ (B|kB|MB) out \([0-9]+ samples\)" \
   && echo "  ok   samples of real usage are kept: $past" || { echo "  FAIL no usage history: $(cd "$WORK/api" && "$FREEWAY" stats 2>&1 | tr '\n' ' ')"; fails=$((fails + 1)); }
 
 echo "QA: nothing piles up in the engine"
