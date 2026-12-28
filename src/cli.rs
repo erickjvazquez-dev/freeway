@@ -901,6 +901,17 @@ fn mib(bytes: u64) -> String {
     }
 }
 
+/// A count of bytes in the decimal units the engine reports traffic in.
+fn amount(bytes: u64) -> String {
+    let b = bytes as f64;
+    match bytes {
+        0..=999 => format!("{bytes} B"),
+        1_000..=999_999 => format!("{:.1} kB", b / 1e3),
+        1_000_000..=999_999_999 => format!("{:.1} MB", b / 1e6),
+        _ => format!("{:.1} GB", b / 1e9),
+    }
+}
+
 /// Show what the linked service is using right now.
 pub fn stats(ctx: &Ctx) -> Result<()> {
     let usage: crate::model::Usage =
@@ -911,6 +922,16 @@ pub fn stats(ctx: &Ctx) -> Result<()> {
         "Memory     {} of {}",
         mib(usage.memory_bytes),
         mib(usage.memory_limit_bytes)
+    );
+    println!(
+        "Network    {} in, {} out since it started",
+        amount(usage.network_in_bytes),
+        amount(usage.network_out_bytes)
+    );
+    println!(
+        "Disk       {} read, {} written since it started",
+        amount(usage.disk_read_bytes),
+        amount(usage.disk_write_bytes)
     );
     let past: Vec<crate::model::UsagePoint> = ctx.client.get(&format!(
         "/services/{}/usage/history{}",
@@ -1058,6 +1079,15 @@ mod tests {
         );
         std::fs::write(&exclude, "/.freeway.json\n").unwrap();
         assert!(!keep_out_of_git(d));
+    }
+
+    #[test]
+    fn amounts_of_traffic_read_in_the_engines_units() {
+        assert_eq!(amount(0), "0 B");
+        assert_eq!(amount(999), "999 B");
+        assert_eq!(amount(1_000), "1.0 kB");
+        assert_eq!(amount(4_100_000), "4.1 MB");
+        assert_eq!(amount(2_500_000_000), "2.5 GB");
     }
 
     #[test]

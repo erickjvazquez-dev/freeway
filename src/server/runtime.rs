@@ -198,7 +198,7 @@ fn size_in_bytes(text: &str) -> Option<u64> {
         "TiB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
         _ => return None,
     };
-    (number >= 0.0).then_some((number * factor) as u64)
+    (number >= 0.0).then_some((number * factor).round() as u64)
 }
 
 /// One line of `stats --format '{{json .}}'` as figures.
@@ -210,10 +210,25 @@ fn parse_usage(line: &str) -> Option<crate::model::Usage> {
         .parse()
         .ok()?;
     let (used, limit) = row["MemUsage"].as_str()?.split_once('/')?;
+    // An engine that leaves these out, or writes them another way, still
+    // gets its processor and memory figures through.
+    let pair = |key: &str| {
+        row[key]
+            .as_str()
+            .and_then(|both| both.split_once('/'))
+            .and_then(|(a, b)| Some((size_in_bytes(a)?, size_in_bytes(b)?)))
+            .unwrap_or((0, 0))
+    };
+    let (network_in_bytes, network_out_bytes) = pair("NetIO");
+    let (disk_read_bytes, disk_write_bytes) = pair("BlockIO");
     Some(crate::model::Usage {
         cpu_percent,
         memory_bytes: size_in_bytes(used)?,
         memory_limit_bytes: size_in_bytes(limit)?,
+        network_in_bytes,
+        network_out_bytes,
+        disk_read_bytes,
+        disk_write_bytes,
     })
 }
 
@@ -965,6 +980,21 @@ mod tests {
         let usage = parse_usage(line).unwrap();
         assert_eq!(usage.cpu_percent, 12.5);
         assert_eq!(usage.memory_bytes, 788 * 1024 * 1024);
+        assert_eq!(
+            (usage.network_in_bytes, usage.network_out_bytes),
+            (1000, 2000)
+        );
+        assert_eq!((usage.disk_read_bytes, usage.disk_write_bytes), (0, 0));
+        // Without them, or with something unreadable, the rest still counts.
+        let plain = parse_usage(
+            r#"{"CPUPerc":"1%","MemUsage":"1MiB / 2MiB","NetIO":"n/a","BlockIO":"4.1MB / 12kB"}"#,
+        )
+        .unwrap();
+        assert_eq!((plain.network_in_bytes, plain.network_out_bytes), (0, 0));
+        assert_eq!(
+            (plain.disk_read_bytes, plain.disk_write_bytes),
+            (4_100_000, 12_000)
+        );
         assert_eq!(
             usage.memory_limit_bytes,
             (15.6 * 1024.0 * 1024.0 * 1024.0) as u64

@@ -191,6 +191,8 @@ for _ in $(seq 1 20); do [ "$(copies_of_api "" | wc -l | tr -d ' ')" = "2" ] && 
 seen="$(hosts_seen 6)"
 [ "$seen" = "2" ] && echo "  ok   requests are shared between the copies" || { echo "  FAIL requests reached $seen copies, wanted 2"; fails=$((fails + 1)); }
 stats="$(cd "$WORK/api" && "$FREEWAY" stats 2>&1)"
+echo "$stats" | grep -qE "^Network +[0-9.]+ (B|kB|MB) in, [0-9.]+ (B|kB|MB) out" && echo "$stats" | grep -q "^Disk " && ! echo "$stats" | grep -q "^Network    0 B in" \
+  && echo "  ok   network and disk traffic are reported: $(echo "$stats" | grep "^Network")" || { echo "  FAIL no traffic figures: $stats"; fails=$((fails + 1)); }
 echo "$stats" | grep -q "of 192 MiB" && echo "  ok   usage adds the copies up" || { echo "  FAIL usage with two copies: $stats"; fails=$((fails + 1)); }
 docker stop "$(copies_of_api "" | tail -1)" >/dev/null 2>&1
 bad=0; for _ in $(seq 1 6); do curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" | grep -q "greeting=hola" || bad=$((bad + 1)); done
@@ -228,7 +230,10 @@ left_copies="$(copies_of_api -a | wc -l | tr -d ' ')"
 
 echo "QA: a command on a schedule"
 # It fires at the next minute and is noticed within 30 s of that.
-while [ $(( $(date +%s) - cron_added )) -lt 100 ]; do
+# The checks before this one take longer than that by now, and a look may
+# land in the middle of a run, so a full further minute is allowed as well.
+cron_wait=$(date +%s)
+while [ $(( $(date +%s) - cron_added )) -lt 100 ] || [ $(( $(date +%s) - cron_wait )) -lt 75 ]; do
   (cd "$WORK/api" && "$FREEWAY" cron) | grep -q "(ok " && break
   sleep 3
 done

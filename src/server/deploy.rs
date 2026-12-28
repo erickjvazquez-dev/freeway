@@ -425,6 +425,10 @@ pub async fn usage_of(st: &AppState, dep_id: &str) -> Option<crate::model::Usage
                 sum.cpu_percent += one.cpu_percent;
                 sum.memory_bytes += one.memory_bytes;
                 sum.memory_limit_bytes += one.memory_limit_bytes;
+                sum.network_in_bytes += one.network_in_bytes;
+                sum.network_out_bytes += one.network_out_bytes;
+                sum.disk_read_bytes += one.disk_read_bytes;
+                sum.disk_write_bytes += one.disk_write_bytes;
             }
             None => total = Some(one),
         }
