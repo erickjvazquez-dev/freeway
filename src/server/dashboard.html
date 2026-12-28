@@ -90,13 +90,25 @@ function svg(tag, attrs, ...kids) {
   return n;
 }
 function size(bytes) { const m = bytes / 1048576; return m >= 1024 ? (m / 1024).toFixed(1) + " GiB" : Math.round(m) + " MiB"; }
+function amount(b) { return b < 1e3 ? b + " B" : b < 1e6 ? (b / 1e3).toFixed(1) + " kB" : b < 1e9 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e9).toFixed(1) + " GB"; }
+// What went over the network between one sample and the next, from the
+// running totals. A total that went down was started again by a new
+// deployment, so all of it counts. Samples without totals say nothing.
+function traffic(points) {
+  const known = points.filter((p) => p.network_in_bytes != null && p.network_out_bytes != null);
+  const grew = (now, before) => now >= before ? now - before : now;
+  return known.slice(1).map((p, i) => ({ at: p.at,
+    inb: grew(p.network_in_bytes, known[i].network_in_bytes), outb: grew(p.network_out_bytes, known[i].network_out_bytes) }));
+}
 function clock(ts) { return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); }
 // One figure with its trend: the latest value, a line over the period, and
 // the value under the pointer (or the arrow keys) spelled out below.
-function tile(label, points, pick, say, note) {
+// `from` is where the time axis starts, for a line that begins later than
+// its neighbours: it is then drawn where it belongs, not stretched.
+function tile(label, points, pick, say, note, from) {
   const W = 300, H = 56, values = points.map(pick), top = Math.max(...values, 1e-9) * 1.15;
-  const t0 = points[0].at, span = Math.max(points[points.length - 1].at - t0, 1);
-  const x = (i) => points.length === 1 ? W / 2 : (points[i].at - t0) / span * W, y = (v) => H - 2 - v / top * (H - 8);
+  const t0 = from ?? points[0].at, span = Math.max(points[points.length - 1].at - t0, 1);
+  const x = (i) => points.length === 1 && from == null ? W / 2 : (points[i].at - t0) / span * W, y = (v) => H - 2 - v / top * (H - 8);
   const hair = svg("line", { class: "hair", y1: 0, y2: H, visibility: "hidden" });
   const dot = svg("ellipse", { class: "dot", rx: 4, ry: 4, visibility: "hidden" });
   const at = el("div", { class: "dim at" }, note);
@@ -134,15 +146,18 @@ function usageCard(points) {
   if (!points.length) return null;
   const last = points[points.length - 1], peak = (pick) => Math.max(...points.map(pick));
   const percent = (v) => v.toFixed(1) + "% of one core";
+  const net = traffic(points), sum = (pick) => net.reduce((a, p) => a + pick(p), 0);
+  const moved = new Map(net.map((p) => [p.at, amount(p.inb + p.outb)]));
   return [
     el("h2", null, "Usage, last hour"),
     el("div", { class: "card", id: "usage" },
       el("div", { class: "tiles" },
         tile("Memory", points, (p) => p.memory_bytes, size, "Peak " + size(peak((p) => p.memory_bytes)) + " of " + size(last.memory_limit_bytes) + " allowed"),
-        tile("Processor", points, (p) => p.cpu_percent, percent, "Peak " + percent(peak((p) => p.cpu_percent)))),
+        tile("Processor", points, (p) => p.cpu_percent, percent, "Peak " + percent(peak((p) => p.cpu_percent))),
+        net.length ? tile("Network", net, (p) => p.inb + p.outb, (v) => amount(v) + " a minute", amount(sum((p) => p.inb)) + " in, " + amount(sum((p) => p.outb)) + " out", points[0].at) : null),
       el("details", { style: "margin-top:.6rem" }, el("summary", { class: "dim" }, "Show as a table (" + points.length + " samples, one a minute)"),
-        el("table", null, el("tr", null, el("th", null, "Time"), el("th", null, "Memory"), el("th", null, "Processor")),
-          points.map((p) => el("tr", null, el("td", null, clock(p.at)), el("td", null, size(p.memory_bytes)), el("td", null, percent(p.cpu_percent))))))),
+        el("table", null, el("tr", null, el("th", null, "Time"), el("th", null, "Memory"), el("th", null, "Processor"), el("th", null, "Network")),
+          points.map((p) => el("tr", null, el("td", null, clock(p.at)), el("td", null, size(p.memory_bytes)), el("td", null, percent(p.cpu_percent)), el("td", null, moved.get(p.at) || "")))))),
   ];
 }
 function when(ts) { return ts ? new Date(ts * 1000).toLocaleString() : ""; }

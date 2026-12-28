@@ -68,18 +68,27 @@ try {
     expect(!(await text()).includes("Usage, last hour"), "no usage card while there are no samples");
     const db = new sqlite.DatabaseSync(`${scratch}/data/freeway.db`);
     const svc = db.prepare("SELECT id FROM services").get().id, env = db.prepare("SELECT id FROM environments").get().id;
-    const now = Math.floor(Date.now() / 1000), add = db.prepare("INSERT INTO usage(service_id,environment_id,at,cpu,memory,memory_limit) VALUES(?,?,?,?,?,?)");
-    for (let i = 0; i < 30; i++) add.run(svc, env, now - (29 - i) * 60, i === 12 ? 87.5 : 3 + i / 10, (200 + i * 10) * 1048576, 1024 * 1048576);
+    const now = Math.floor(Date.now() / 1000), add = db.prepare("INSERT INTO usage(service_id,environment_id,at,cpu,memory,memory_limit,net_in,net_out) VALUES(?,?,?,?,?,?,?,?)");
+    // The first ten are from before traffic was kept. From the eleventh the
+    // totals grow by 1 kB in and 3 kB out a minute, and start again at the
+    // twenty-first, as a new deployment's would.
+    const total = (i, per) => i < 10 ? null : i < 20 ? (i - 10) * per : 500 + (i - 20) * per;
+    for (let i = 0; i < 30; i++) add.run(svc, env, now - (29 - i) * 60, i === 12 ? 87.5 : 3 + i / 10, (200 + i * 10) * 1048576, 1024 * 1048576, total(i, 1000), total(i, 3000));
     db.close();
     await ev("route()");
     expect(await until("Usage, last hour"), "the usage card appears once there are samples");
     const page = await text();
     expect(page.includes("490 MiB") && page.includes("Peak 490 MiB of 1.0 GiB allowed"), "memory shows the latest value and the peak against the limit");
     expect(page.includes("5.9% of one core") && page.includes("Peak 87.5% of one core"), "processor shows the latest value and the peak");
-    expect((await ev("document.querySelectorAll('#usage polyline').length")) === 2 && (await ev("document.querySelector('#usage polyline').getAttribute('points').split(' ').length")) === 30, "each chart draws a line through all 30 samples");
+    expect((await ev("document.querySelectorAll('#usage polyline').length")) === 3 && (await ev("document.querySelector('#usage polyline').getAttribute('points').split(' ').length")) === 30, "each chart draws a line through all 30 samples");
     await ev(`(()=>{const c=document.querySelectorAll('#usage svg')[1];c.focus();for(let i=0;i<18;i++)c.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft'}))})()`);
     expect(((await ev("document.querySelectorAll('#usage .at')[1].textContent")) || "").includes("87.5% of one core"), "the arrow keys read a single minute's value");
     expect((await ev("document.querySelectorAll('#usage details tr').length")) === 31, "the same samples are available as a table");
+    expect(page.includes("4.0 kB a minute") && page.includes("18.5 kB in, 54.5 kB out"), "network shows the last minute and the hour's totals, counting a restart of the totals once");
+    expect((await ev("document.querySelectorAll('#usage polyline')[2].getAttribute('points').split(' ').length")) === 19, "the network line starts where totals were first kept");
+    expect(Math.abs(parseFloat(await ev("document.querySelectorAll('#usage polyline')[2].getAttribute('points')")) - 300 * 11 / 29) < 0.2, "and is drawn on the same hour as the other two, not stretched over it");
+    await ev(`(()=>{const c=document.querySelectorAll('#usage svg')[2];c.focus();for(let i=0;i<10;i++)c.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft'}))})()`);
+    expect(((await ev("document.querySelectorAll('#usage .at')[2].textContent")) || "").includes("1.0 kB a minute"), "the minute the totals started again reads as the new totals, not a negative");
   }
   expect(problems.length === 0, "no script errors" + (problems.length ? ": " + problems.join("; ") : ""));
   ws.close();
