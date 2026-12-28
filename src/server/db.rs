@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS usage(
   service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
   at INTEGER NOT NULL, cpu REAL NOT NULL, memory INTEGER NOT NULL, memory_limit INTEGER NOT NULL,
-  net_in INTEGER NOT NULL DEFAULT 0, net_out INTEGER NOT NULL DEFAULT 0);
+  net_in INTEGER, net_out INTEGER);
 CREATE INDEX IF NOT EXISTS usage_by_service ON usage(service_id, environment_id, at);
 CREATE TABLE IF NOT EXISTS copies(
   deployment_id TEXT NOT NULL REFERENCES deployments(id) ON DELETE CASCADE,
@@ -198,9 +198,8 @@ impl Db {
                 .prepare("SELECT 1 FROM pragma_table_info('usage') WHERE name=?")?
                 .exists([column])?;
             if !has {
-                conn.execute_batch(&format!(
-                    "ALTER TABLE usage ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
-                ))?;
+                // Left empty for the samples already there: not known.
+                conn.execute_batch(&format!("ALTER TABLE usage ADD COLUMN {column} INTEGER"))?;
             }
         }
         // Databases made before resource limits lack their columns.
@@ -735,8 +734,8 @@ impl Db {
                 point.cpu_percent,
                 point.memory_bytes as i64,
                 point.memory_limit_bytes as i64,
-                point.network_in_bytes as i64,
-                point.network_out_bytes as i64
+                point.network_in_bytes.map(|n| n as i64),
+                point.network_out_bytes.map(|n| n as i64)
             ],
         )?;
         Ok(())
@@ -755,8 +754,8 @@ impl Db {
                     cpu_percent: r.get(1)?,
                     memory_bytes: r.get::<_, i64>(2)? as u64,
                     memory_limit_bytes: r.get::<_, i64>(3)? as u64,
-                    network_in_bytes: r.get::<_, i64>(4)? as u64,
-                    network_out_bytes: r.get::<_, i64>(5)? as u64,
+                    network_in_bytes: r.get::<_, Option<i64>>(4)?.map(|n| n as u64),
+                    network_out_bytes: r.get::<_, Option<i64>>(5)?.map(|n| n as u64),
                 })
             })?
             .collect()
@@ -1192,8 +1191,8 @@ mod tests {
             cpu_percent: 2.0,
             memory_bytes: 8,
             memory_limit_bytes: 9,
-            network_in_bytes: 1_000,
-            network_out_bytes: 3_000,
+            network_in_bytes: Some(1_000),
+            network_out_bytes: Some(3_000),
         };
         db.add_usage(&svc, &env, &new).unwrap();
         let old = UsagePoint {

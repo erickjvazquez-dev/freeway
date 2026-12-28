@@ -93,11 +93,12 @@ pub struct UsagePoint {
     pub memory_bytes: u64,
     pub memory_limit_bytes: u64,
     /// The running totals at that moment, counted from when the
-    /// containers then running were started.
+    /// containers then running were started. `None` for a sample taken
+    /// before these were kept: unknown, which is not the same as nothing.
     #[serde(default)]
-    pub network_in_bytes: u64,
+    pub network_in_bytes: Option<u64>,
     #[serde(default)]
-    pub network_out_bytes: u64,
+    pub network_out_bytes: Option<u64>,
 }
 
 /// Fields a client may set on a service. An empty string (or port 0) clears a field.
