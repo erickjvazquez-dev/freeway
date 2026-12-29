@@ -882,16 +882,17 @@ pub fn run(ctx: &Ctx, command: Vec<String>) -> Result<()> {
 
 /// A shell in the linked service's live build: lines typed here are run
 /// there, and what they print is shown as it comes.
-pub fn shell(ctx: &Ctx) -> Result<()> {
+pub fn shell(ctx: &Ctx, running: bool) -> Result<()> {
     let slow = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(3700))
         .build()?;
     let res = slow
         .post(format!(
-            "{}/services/{}/shell{}",
+            "{}/services/{}/shell{}{}",
             ctx.client.base,
             ctx.service()?,
-            ctx.q()
+            ctx.q(),
+            if running { "&running=true" } else { "" }
         ))
         .bearer_auth(&ctx.client.token)
         .send()
@@ -904,10 +905,18 @@ pub fn shell(ctx: &Ctx) -> Result<()> {
             .unwrap_or_else(|| format!("the server answered {status}"));
         bail!(message);
     }
-    eprintln!(
-        "A shell in a new container of the live build, with its variables and volume; \
-         not the running container. Type exit to leave. Full-screen programs will not work."
-    );
+    if running {
+        eprintln!(
+            "A shell inside the running container: what you change here, the app sees. \
+             Type exit to leave. Full-screen programs will not work."
+        );
+    } else {
+        eprintln!(
+            "A shell in a new container of the live build, with its variables and volume; \
+             not the running container (`--running` for that). Type exit to leave. \
+             Full-screen programs will not work."
+        );
+    }
     let (base, token) = (ctx.client.base.clone(), ctx.client.token.clone());
     let ended = show_shell(
         std::io::BufReader::new(res),

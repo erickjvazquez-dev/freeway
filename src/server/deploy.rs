@@ -368,6 +368,7 @@ fn plan_launch(
         memory_mb: svc.memory_mb,
         cpu_milli: svc.cpu_milli,
         log: st.log_path(&dep.id),
+        inside: None,
     })
 }
 
@@ -500,6 +501,34 @@ pub fn plan_run(
     plan.dep_id = id.clone();
     plan.log = st.cfg.data_dir.join("logs").join(format!("run-{id}.log"));
     Ok(plan)
+}
+
+/// As `plan_run`, for a command inside the container that is serving the
+/// service now. Only with a container engine, and only while it is up.
+pub async fn plan_inside(
+    st: &AppState,
+    svc: &Service,
+    env: &Environment,
+) -> Result<crate::server::runtime::Launch, String> {
+    if !st.runtime.is_docker() {
+        return Err(
+            "this server runs apps as processes: there is no container to open a shell in".into(),
+        );
+    }
+    let mut plan = plan_run(st, svc, env)?;
+    let recent = st.db.deployments(&svc.id, &env.id, 20).map_err(es)?;
+    let live = recent
+        .iter()
+        .find(|d| d.status == "active")
+        .ok_or("the service is asleep; a request to it wakes it")?;
+    // The first copy that is up: a first one taken out of service is passed over.
+    for id in copy_ids(st, &live.id) {
+        if st.runtime.is_running(&id).await {
+            plan.inside = Some(id);
+            return Ok(plan);
+        }
+    }
+    Err("no container of the service is running".into())
 }
 
 /// Run one command in a service's live build and return whether it

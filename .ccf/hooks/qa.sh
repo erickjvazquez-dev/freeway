@@ -135,6 +135,15 @@ echo "$ran" | grep -q "run sees hola" && echo "  ok   a one-off command runs in 
 # A shell: what one line sets the next line sees, and it ends with its input.
 shelled="$(cd "$WORK/api" && printf 'cd /tmp\nKEPT=kept\necho "shell $KEPT in $(pwd) sees $GREETING"\n' | "$FREEWAY" shell 2>&1)"
 echo "$shelled" | grep -q "shell kept in /tmp sees hola" && echo "  ok   a shell keeps its state between lines and has the service's variables" || { echo "  FAIL shell: $shelled"; fails=$((fails + 1)); }
+# A shell inside the running container: the same machine the app answers
+# from, where a new container of the build is another one.
+served_from="$(curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" | sed -n 's/^host=\([^ ]*\).*/\1/p')"
+inside="$(cd "$WORK/api" && printf 'echo "inside $(hostname) sees $GREETING"\n' | "$FREEWAY" shell --running 2>&1)"
+echo "$inside" | grep -q "inside $served_from sees hola" && [ -n "$served_from" ] && echo "  ok   a shell with --running is inside the container that serves the app" || { echo "  FAIL shell --running: app on '$served_from', shell said: $inside"; fails=$((fails + 1)); }
+beside="$(cd "$WORK/api" && printf 'echo "beside $(hostname)"\n' | "$FREEWAY" shell 2>&1)"
+echo "$beside" | grep -q "beside $served_from" && { echo "  FAIL a plain shell ran in the serving container"; fails=$((fails + 1)); } || echo "  ok   a plain shell is a container of its own"
+running_before="$(docker inspect "$api_container" --format '{{.State.Running}} {{.RestartCount}}' 2>/dev/null)"
+[ "$running_before" = "true 0" ] && echo "  ok   the app kept running through both" || { echo "  FAIL after the shells, the app's container: '$running_before'"; fails=$((fails + 1)); }
 sleep 2
 left="$(docker ps --format '{{.Names}}' | grep -c '^freeway-run-' || true)"
 [ "$left" = 0 ] && echo "  ok   a shell that ended left no container" || { echo "  FAIL $left one-off containers left after the shell"; fails=$((fails + 1)); }

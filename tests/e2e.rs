@@ -1708,6 +1708,15 @@ fn a_pre_deploy_command_runs_before_the_new_version_and_can_stop_it() {
         assert!(out.status.success(), "{text}");
         assert!(text.contains("it is shell-kept"), "{text}");
     }
+    // A shell inside the running container needs containers; this server
+    // runs apps as processes and says so.
+    let out = s.cli(&app, &["shell", "--running"]);
+    assert!(!out.status.success());
+    assert!(
+        printed(&out).contains("no container to open a shell in"),
+        "{}",
+        printed(&out)
+    );
     let (code, body) = s.api(
         "POST",
         "/shells/nosuchshell/input",

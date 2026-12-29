@@ -146,6 +146,9 @@ pub struct Launch {
     pub memory_mb: Option<u32>,
     pub cpu_milli: Option<u32>,
     pub log: PathBuf,
+    /// For a one-off command: run it inside this running container (by the
+    /// id it was started under) and not in a new one.
+    pub inside: Option<String>,
 }
 
 /// Add a launch's volume, limits and variables to an engine command. Returns
@@ -728,6 +731,19 @@ impl Runtime {
             .stderr(Stdio::null())
             .status()
             .await;
+        if let Some(target) = &l.inside {
+            // In the running container itself: its files, its processes, and
+            // the variables it was started with.
+            let mut c = Command::new(&self.cli);
+            c.arg("exec");
+            if input.is_some() {
+                c.arg("-i");
+            }
+            c.args([container_name(target).as_str(), "sh", "-c", command]);
+            return self
+                .run_fed_until(c, &l.log, "the command", limit, stop, input)
+                .await;
+        }
         self.build_is_here(&l.artifact).await?;
         let name = format!("freeway-run-{}", l.dep_id);
         let mut c = Command::new(&self.cli);

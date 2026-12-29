@@ -59,6 +59,14 @@ struct EnvQuery {
 }
 
 #[derive(Deserialize)]
+struct ShellQuery {
+    environment: Option<String>,
+    /// Open the shell inside the running container, not in a new one.
+    #[serde(default)]
+    running: bool,
+}
+
+#[derive(Deserialize)]
 struct LogQuery {
     offset: Option<u64>,
     /// Seconds to hold the request open while there is nothing new.
@@ -731,12 +739,21 @@ async fn run_in_service(
 async fn open_shell(
     State(st): St,
     Path(id): Path<String>,
-    Query(q): Query<EnvQuery>,
+    Query(q): Query<ShellQuery>,
 ) -> Result<Response, ApiError> {
     let svc = service(&st, &id)?;
+    let running = q.running;
+    let q = EnvQuery {
+        environment: q.environment,
+    };
     let env = environment(&st, &svc.project_id, &q)?;
     let conflict = |e| ApiError(StatusCode::CONFLICT, e);
-    let plan = deploy::plan_run(&st, &svc, &env).map_err(conflict)?;
+    let plan = if running {
+        deploy::plan_inside(&st, &svc, &env).await
+    } else {
+        deploy::plan_run(&st, &svc, &env)
+    }
+    .map_err(conflict)?;
     let lines = deploy::open_shell(st.clone(), plan).map_err(conflict)?;
     Ok((
         [(header::CONTENT_TYPE, "application/x-ndjson")],

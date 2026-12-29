@@ -298,7 +298,12 @@ enum Cmd {
         command: Vec<String>,
     },
     /// Open a shell in the linked service's live build.
-    Shell,
+    Shell {
+        /// Inside the container that is running now, to look at the app as
+        /// it is, instead of in a new container of the same build
+        #[arg(long)]
+        running: bool,
+    },
     /// List the linked service's scheduled commands, or change them.
     Cron {
         #[command(subcommand)]
@@ -402,7 +407,7 @@ fn main() {
         Cmd::Set { flags } => ctx().and_then(|c| cli::set(&c, flags.into())),
         Cmd::Webhook { remove, previews } => ctx().and_then(|c| cli::webhook(&c, remove, previews)),
         Cmd::Run { command } => ctx().and_then(|c| cli::run(&c, command)),
-        Cmd::Shell => ctx().and_then(|c| cli::shell(&c)),
+        Cmd::Shell { running } => ctx().and_then(|c| cli::shell(&c, running)),
         Cmd::Cron { cmd } => ctx().and_then(|c| match cmd {
             None => cli::cron_list(&c),
             Some(CronCmd::Add { schedule, command }) => cli::cron_add(&c, schedule, command),
