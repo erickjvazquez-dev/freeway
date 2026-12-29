@@ -28,7 +28,8 @@ const SCHEMA: &str = "
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS tokens(
-  id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL,
+  role TEXT NOT NULL DEFAULT 'admin');
 CREATE TABLE IF NOT EXISTS projects(
   id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS environments(
@@ -203,6 +204,13 @@ impl Db {
                 conn.execute_batch(&format!("ALTER TABLE usage ADD COLUMN {column} INTEGER"))?;
             }
         }
+        // Databases made before tokens had roles: every token there could do everything.
+        let has = conn
+            .prepare("SELECT 1 FROM pragma_table_info('tokens') WHERE name='role'")?
+            .exists([])?;
+        if !has {
+            conn.execute_batch("ALTER TABLE tokens ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'")?;
+        }
         // Databases made before resource limits lack their columns.
         for column in ["memory_mb", "cpu_milli", "replicas", "tcp_port"] {
             let has = conn
@@ -280,24 +288,30 @@ impl Db {
             .query_row("SELECT COUNT(*) FROM tokens", [], |r| r.get(0))
     }
 
+    /// A token that may do everything.
     pub fn insert_token(&self, name: &str, hash: &str) -> R<String> {
+        self.insert_token_as(name, hash, "admin")
+    }
+
+    pub fn insert_token_as(&self, name: &str, hash: &str, role: &str) -> R<String> {
         let id = new_id();
         self.c().execute(
-            "INSERT INTO tokens VALUES(?,?,?,?)",
-            params![id, name, hash, now()],
+            "INSERT INTO tokens(id,name,hash,created_at,role) VALUES(?,?,?,?,?)",
+            params![id, name, hash, now(), role],
         )?;
         Ok(id)
     }
 
     pub fn tokens(&self) -> R<Vec<TokenInfo>> {
         self.list(
-            "SELECT id, name, created_at FROM tokens ORDER BY created_at, id",
+            "SELECT id, name, created_at, role FROM tokens ORDER BY created_at, id",
             [],
             |r| {
                 Ok(TokenInfo {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     created_at: r.get(2)?,
+                    role: r.get(3)?,
                 })
             },
         )
@@ -315,20 +329,27 @@ impl Db {
             return Ok(None);
         }
         // One statement, so two revocations at once cannot remove the last two.
+        // What must be left is a token that may do everything: one that can
+        // only read could never make another.
         let removed = c.execute(
-            "DELETE FROM tokens WHERE id=? AND (SELECT COUNT(*) FROM tokens) > 1",
+            "DELETE FROM tokens WHERE id=? AND (role != 'admin'
+               OR (SELECT COUNT(*) FROM tokens WHERE role = 'admin') > 1)",
             [id],
         )?;
         Ok(Some(removed == 1))
     }
 
     pub fn token_valid(&self, hash: &str) -> bool {
+        self.token_role(hash).is_some()
+    }
+
+    /// What the token with this hash may do, if there is such a token.
+    pub fn token_role(&self, hash: &str) -> Option<String> {
         self.c()
-            .query_row("SELECT 1 FROM tokens WHERE hash=?", [hash], |_| Ok(()))
+            .query_row("SELECT role FROM tokens WHERE hash=?", [hash], |r| r.get(0))
             .optional()
             .ok()
             .flatten()
-            .is_some()
     }
 
     // Projects and environments.
@@ -1099,6 +1120,43 @@ mod tests {
         haystack
             .windows(needle.len())
             .any(|w| w == needle.as_bytes())
+    }
+
+    #[test]
+    fn tokens_from_before_roles_may_do_everything_and_one_such_always_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        // A database as it was before tokens had roles.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tokens(id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                   hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
+                 INSERT INTO tokens VALUES('old1','admin','hash-old',1);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path, cipher(1)).unwrap();
+        assert_eq!(db.token_role("hash-old").as_deref(), Some("admin"));
+        assert_eq!(db.token_role("hash-nobody"), None);
+        assert!(db.token_valid("hash-old") && !db.token_valid("hash-nobody"));
+
+        let reader = db.insert_token_as("viewer", "hash-read", "read").unwrap();
+        assert_eq!(db.token_role("hash-read").as_deref(), Some("read"));
+        let listed = db.tokens().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|t| t.id == reader && t.role == "read"));
+        // The only token that may do everything stays, though it is not the only token.
+        assert_eq!(db.revoke_token("old1").unwrap(), Some(false));
+        let second = db.insert_token("laptop", "hash-two").unwrap();
+        assert_eq!(db.revoke_token("old1").unwrap(), Some(true));
+        assert_eq!(db.revoke_token(&second).unwrap(), Some(false));
+        assert_eq!(db.revoke_token(&reader).unwrap(), Some(true));
+        assert_eq!(db.revoke_token("nosuch").unwrap(), None);
+        // Opened again: the column is there and is not added twice.
+        drop(db);
+        let db = Db::open(&path, cipher(1)).unwrap();
+        assert_eq!(db.token_role("hash-two").as_deref(), Some("admin"));
     }
 
     #[test]

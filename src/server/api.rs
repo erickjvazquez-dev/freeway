@@ -130,15 +130,50 @@ async fn auth(State(st): St, req: Request, next: Next) -> Response {
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "));
-    match token {
-        // Tokens are looked up by hash, so the comparison leaks nothing about a near miss.
-        Some(t) if st.db.token_valid(&hash_token(t)) => next.run(req).await,
-        _ => {
+    // Tokens are looked up by hash, so the comparison leaks nothing about a near miss.
+    match token.and_then(|t| st.db.token_role(&hash_token(t))) {
+        Some(role) if may(&role, req.method(), req.uri().path()) => next.run(req).await,
+        Some(role) => ApiError(
+            StatusCode::FORBIDDEN,
+            format!("this token ({role}) may not do that; it takes a token that may do everything"),
+        )
+        .into_response(),
+        None => {
             if let Some(ip) = ip {
                 st.logins.failed(ip, now);
             }
             ApiError(StatusCode::UNAUTHORIZED, "missing or invalid token".into()).into_response()
         }
+    }
+}
+
+/// The roles a token can have.
+pub const ROLES: [&str; 3] = ["admin", "deploy", "read"];
+
+/// Whether a token with this role may make this request.
+///
+/// `admin` may do everything. `read` may look, but not at variables (they
+/// hold secrets) or at the list of tokens. `deploy` may do what `read` may,
+/// and also deploy: upload a folder, deploy again, or roll back. Anything
+/// this function does not know is refused to all but `admin`.
+pub fn may(role: &str, method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    if role == "admin" {
+        return true;
+    }
+    let path = path.strip_prefix("/api/v1").unwrap_or(path);
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let looks =
+        *method == Method::GET && !matches!(parts[..], ["tokens"] | ["services", _, "variables"]);
+    let deploys = *method == Method::POST
+        && matches!(
+            parts[..],
+            ["services", _, "deploy" | "upload"] | ["deployments", _, "redeploy"]
+        );
+    match role {
+        "read" => looks,
+        "deploy" => looks || deploys,
+        _ => false,
     }
 }
 
@@ -314,14 +349,28 @@ async fn list_tokens(State(st): St) -> Res<Vec<TokenInfo>> {
     Ok(Json(st.db.tokens()?))
 }
 
-async fn create_token(State(st): St, Json(input): Json<NameInput>) -> Res<NewToken> {
+#[derive(Deserialize)]
+struct TokenInput {
+    name: String,
+    /// `admin` when left out.
+    role: Option<String>,
+}
+
+async fn create_token(State(st): St, Json(input): Json<TokenInput>) -> Res<NewToken> {
     validate::name(&input.name).map_err(bad)?;
+    let role = input.role.unwrap_or_else(|| "admin".into());
+    if !ROLES.contains(&role.as_str()) {
+        return Err(bad("a token's role is admin, deploy or read"));
+    }
     let token = super::new_token();
-    let id = st.db.insert_token(&input.name, &hash_token(&token))?;
+    let id = st
+        .db
+        .insert_token_as(&input.name, &hash_token(&token), &role)?;
     Ok(Json(NewToken {
         id,
         name: input.name,
         token,
+        role,
     }))
 }
 
@@ -330,7 +379,8 @@ async fn revoke_token(State(st): St, Path(id): Path<String>) -> Res<Value> {
         None => Err(missing("token")),
         Some(false) => Err(ApiError(
             StatusCode::CONFLICT,
-            "this is the only token. Create another one before revoking it.".into(),
+            "this is the only token that may do everything. Create another one before revoking it."
+                .into(),
         )),
         Some(true) => Ok(Json(json!({ "revoked": id }))),
     }
@@ -1450,6 +1500,59 @@ pub fn router(st: Arc<AppState>) -> Router {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_each_role_may_do() {
+        use super::may;
+        use axum::http::Method;
+        let s = "/services/abc";
+        // Looking: everyone, except at secrets and at the list of tokens.
+        for path in ["/projects", "/projects/shop", s, "/deployments/d1/logs"] {
+            for role in ["admin", "deploy", "read"] {
+                assert!(may(role, &Method::GET, path), "{role} GET {path}");
+                let nested = format!("/api/v1{path}");
+                assert!(may(role, &Method::GET, &nested), "{role} GET {nested}");
+            }
+        }
+        for path in ["/tokens", "/services/abc/variables", "/api/v1/tokens/"] {
+            assert!(may("admin", &Method::GET, path));
+            assert!(!may("deploy", &Method::GET, path), "{path}");
+            assert!(!may("read", &Method::GET, path), "{path}");
+        }
+        // Deploying: admin and deploy.
+        for path in [
+            "/services/abc/deploy",
+            "/services/abc/upload",
+            "/deployments/d1/redeploy",
+        ] {
+            assert!(may("admin", &Method::POST, path));
+            assert!(may("deploy", &Method::POST, path), "{path}");
+            assert!(!may("read", &Method::POST, path), "{path}");
+        }
+        // Everything else that changes something: admin only.
+        let changes = [
+            (Method::POST, "/projects"),
+            (Method::POST, "/tokens"),
+            (Method::POST, "/services/abc/run"),
+            (Method::POST, "/services/abc/shell"),
+            (Method::POST, "/shells/x/input"),
+            (Method::POST, "/services/abc/stop"),
+            (Method::POST, "/services/abc/webhook"),
+            (Method::POST, "/services/abc/deploy/extra"),
+            (Method::PUT, "/services/abc/variables"),
+            (Method::PATCH, "/services/abc"),
+            (Method::DELETE, "/services/abc"),
+            (Method::DELETE, "/tokens/t1"),
+        ];
+        for (method, path) in changes {
+            assert!(may("admin", &method, path));
+            assert!(!may("deploy", &method, path), "{method} {path}");
+            assert!(!may("read", &method, path), "{method} {path}");
+        }
+        // A role nobody defined may do nothing.
+        assert!(!may("owner", &Method::GET, "/projects"));
+        assert!(!may("", &Method::GET, "/projects"));
+    }
+
     use super::*;
     use crate::server::testing;
     use axum::body::Bytes;

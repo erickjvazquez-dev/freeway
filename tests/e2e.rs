@@ -969,6 +969,156 @@ fn tokens_can_be_created_listed_and_revoked() {
     assert_eq!(with(&s.token), 401);
     assert_eq!(with(&laptop), 200);
 
+    // Roles: a token that may only look, and one that may also deploy.
+    let made = |name: &str, role: &str| -> (String, String) {
+        let res = s
+            .http
+            .post(format!("{}/api/v1/tokens", s.api))
+            .bearer_auth(&laptop)
+            .json(&json!({ "name": name, "role": role }))
+            .send()
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 200);
+        let v: Value = res.json().unwrap();
+        assert_eq!(v["role"], role);
+        (
+            v["token"].as_str().unwrap().to_string(),
+            v["id"].as_str().unwrap().to_string(),
+        )
+    };
+    let ask = |token: &str, method: &str, path: &str, body: Option<Value>| -> u16 {
+        let url = format!("{}/api/v1{path}", s.api);
+        let req = match method {
+            "GET" => s.http.get(url),
+            "POST" => s.http.post(url),
+            "PUT" => s.http.put(url),
+            "PATCH" => s.http.patch(url),
+            _ => s.http.delete(url),
+        };
+        let req = req.bearer_auth(token);
+        let req = match body {
+            Some(b) => req.json(&b),
+            None => req,
+        };
+        req.send().unwrap().status().as_u16()
+    };
+    assert_eq!(
+        ask(
+            &laptop,
+            "POST",
+            "/projects",
+            Some(json!({ "name": "roles" }))
+        ),
+        200
+    );
+    let res = s
+        .http
+        .post(format!("{}/api/v1/projects/roles/services", s.api))
+        .bearer_auth(&laptop)
+        .json(&json!({ "name": "web" }))
+        .send()
+        .unwrap();
+    let svc = res.json::<Value>().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (reader, reader_id) = made("viewer", "read");
+    let (deployer, _) = made("ci-deploy", "deploy");
+    let vars = format!("/services/{svc}/variables");
+    for token in [&reader, &deployer] {
+        // Looking is allowed, but not at secrets or at who else has access.
+        assert_eq!(ask(token, "GET", "/projects", None), 200);
+        assert_eq!(ask(token, "GET", &format!("/services/{svc}"), None), 200);
+        assert_eq!(ask(token, "GET", &vars, None), 403);
+        assert_eq!(ask(token, "GET", "/tokens", None), 403);
+        // Changing things is not.
+        let name = json!({ "name": "more" });
+        assert_eq!(ask(token, "POST", "/projects", Some(name.clone())), 403);
+        assert_eq!(ask(token, "POST", "/tokens", Some(name)), 403);
+        assert_eq!(
+            ask(
+                token,
+                "PUT",
+                &vars,
+                Some(json!({ "set": { "A": "1" }, "unset": [] }))
+            ),
+            403
+        );
+        assert_eq!(
+            ask(
+                token,
+                "PATCH",
+                &format!("/services/{svc}"),
+                Some(json!({ "port": 1 }))
+            ),
+            403
+        );
+        assert_eq!(
+            ask(
+                token,
+                "POST",
+                &format!("/services/{svc}/run"),
+                Some(json!({ "command": "id" }))
+            ),
+            403
+        );
+        assert_eq!(
+            ask(token, "POST", &format!("/services/{svc}/shell"), None),
+            403
+        );
+        assert_eq!(ask(token, "DELETE", &format!("/services/{svc}"), None), 403);
+        assert_eq!(ask(token, "DELETE", "/projects/roles", None), 403);
+        assert_eq!(
+            ask(token, "DELETE", &format!("/tokens/{reader_id}"), None),
+            403
+        );
+    }
+    // Deploying is for the deploy token only. (Nothing to deploy yet: the
+    // request gets past the door and is turned down for that reason.)
+    let deploy = format!("/services/{svc}/deploy");
+    assert_eq!(ask(&reader, "POST", &deploy, None), 403);
+    assert_ne!(ask(&deployer, "POST", &deploy, None), 403);
+    assert_ne!(ask(&deployer, "POST", &deploy, None), 401);
+    // An unknown role is refused, and the listing says who may do what.
+    assert_eq!(
+        ask(
+            &laptop,
+            "POST",
+            "/tokens",
+            Some(json!({ "name": "x", "role": "root" }))
+        ),
+        400
+    );
+    // The last token that may do everything cannot go, however many others there are.
+    let laptop_id = {
+        let res = s
+            .http
+            .get(format!("{}/api/v1/tokens", s.api))
+            .bearer_auth(&laptop)
+            .send()
+            .unwrap();
+        let all: Value = res.json().unwrap();
+        let all = all.as_array().unwrap().clone();
+        assert!(all
+            .iter()
+            .any(|t| t["name"] == "viewer" && t["role"] == "read"));
+        assert!(all
+            .iter()
+            .any(|t| t["name"] == "ci-deploy" && t["role"] == "deploy"));
+        let mine = all.iter().find(|t| t["name"] == "laptop").unwrap();
+        assert_eq!(mine["role"], "admin");
+        mine["id"].as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        ask(&laptop, "DELETE", &format!("/tokens/{laptop_id}"), None),
+        409
+    );
+    assert_eq!(
+        ask(&laptop, "DELETE", &format!("/tokens/{reader_id}"), None),
+        200
+    );
+    assert_eq!(ask(&reader, "GET", "/projects", None), 401);
+
     // Tokens are not readable from the database file.
     let db = std::fs::read(s.data().join("freeway.db")).unwrap();
     let wal = std::fs::read(s.data().join("freeway.db-wal")).unwrap_or_default();

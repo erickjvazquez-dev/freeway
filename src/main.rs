@@ -177,7 +177,14 @@ enum TokenCmd {
     /// List the tokens that can use this server
     List,
     /// Create a token, for a teammate or for CI. It is shown once.
-    Create { name: String },
+    Create {
+        name: String,
+        /// What the token may do: `admin` (everything), `deploy` (look, and
+        /// deploy or roll back: for CI) or `read` (look only; neither of the
+        /// last two can read variables)
+        #[arg(long, default_value = "admin", value_parser = ["admin", "deploy", "read"])]
+        role: String,
+    },
     /// Revoke a token by its id
     Revoke { id: String },
 }
@@ -396,7 +403,7 @@ fn main() {
         Cmd::Environment { name } => cli::environment(name),
         Cmd::Token { cmd } => match cmd {
             TokenCmd::List => cli::token_list(),
-            TokenCmd::Create { name } => cli::token_create(name),
+            TokenCmd::Create { name, role } => cli::token_create(name, role),
             TokenCmd::Revoke { id } => cli::token_revoke(id),
         },
         Cmd::Delete { project, yes } => ctx().and_then(|c| cli::delete(&c, project, yes)),

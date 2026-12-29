@@ -202,6 +202,13 @@ pub struct TokenInfo {
     pub id: String,
     pub name: String,
     pub created_at: i64,
+    /// `admin`, `deploy` or `read`.
+    #[serde(default = "admin")]
+    pub role: String,
+}
+
+fn admin() -> String {
+    "admin".into()
 }
 
 /// The answer to creating a token: the only time the token is shown.
@@ -210,6 +217,8 @@ pub struct NewToken {
     pub id: String,
     pub name: String,
     pub token: String,
+    #[serde(default = "admin")]
+    pub role: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

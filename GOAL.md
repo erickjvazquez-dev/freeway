@@ -50,6 +50,7 @@ The owner's direction: deploy his own repos with Freeway, starting with `context
 - [x] REAL-21 A database reached from outside (2026-12-28, the redis of the test project): `freeway set --tcp-port 16379` and four seconds later a PING from the host got +PONG in 7 ms; it still answered after a redeploy; a second service asking for the same port was refused; `--tcp-port 0` closed it. Limits: production only; the port is opened on the proxy's address with no allow-list; with several copies it reaches the first.
 - [x] REAL-22 A build whose image was removed from outside (2026-12-28, after old test images were deleted by hand): a rollback to it made the engine try to fetch `freeway/<service>:<deployment>` from a public registry (refused there, the live app kept serving). Freeway never fetches its own builds now, and says the build is gone and to deploy again. Seen on the real case; the missing-image case has no automated test.
 - [x] PERF-2 Copies of a deployment start together, four at a time: the two-copy deploy of context-forge went from 59.8 s to 22.5 s and 23.2 s (docs/quality.md). Not measured: more than two copies.
+- [ ] FLAKE-2 Seen once in the container QA (2026-12-28): an app that exits every 4 s was not marked crashed within 120 s (three checks of that one step failed). The next run of the same code passed. Cause not found; the failed run's output was not kept. Keep the QA output on every run, and find the cause if it recurs.
 - [ ] FLAKE-1 Seen once on Windows (2026-12-26): after a failed deploy the old version answered 502. Not reproduced in 52 further runs; the test now prints status and logs when it happens. Find the cause if it recurs.
 - [ ] COV-1 Coverage campaign. Floor 92 (CI on Linux 94.74%, Windows 93.37%, tests and container QA together). Left: `cli.rs` and the rest of `server/runtime.rs`.
 - [ ] PERF-1 Proxy speed. Done: hyper client instead of reqwest (likely 5–10% faster, see docs/quality.md). Left: measure on a quiet machine; look at per-request allocations (URL string, header copies); the proxy does each request twice, so the ceiling is about half of direct speed.
@@ -86,7 +87,7 @@ From my knowledge of Railway, not checked against its current documentation. "Ye
 | Replicas, more than one machine, regions | Partly: `--replicas N` on one machine (docker runtime); no second machine, no regions |
 | TCP proxy for non-HTTP services from outside | Yes: `freeway set --tcp-port N` opens a port on the server for the service (production only; you choose the port, Railway assigns one) |
 | Sleep when idle | No |
-| Teams and roles | No (tokens only) |
+| Teams and roles | Partly: tokens with a role (`admin`, `deploy` for CI, `read`); neither of the last two can read variables. No users, no per-project scope |
 | Hosted for you, billing | Not a goal: Freeway is self-hosted |
 
 Where Freeway is already ahead: one binary with no account, runs on your own machine at no cost, a process runtime that needs no container engine, and it reads a Railway project as it is.
@@ -102,7 +103,8 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [x] Logs without polling: `freeway logs -f` holds one request open until there is something new (a line shows after a median 46 ms where it took 337 ms, see docs/quality.md) and goes on into the deployment that replaces the one it follows. The dashboard still polls. Runtime logs are bounded by `--max-log-mb`.
 - [x] Health check for non-HTTP container services: a connection that must be kept open, no request sent (REAL-19).
 - [ ] More templates: mysql, mongodb, minio.
-- [ ] Roles: read-only and deploy-only tokens, per-project scope.
+- [x] Roles: read-only and deploy-only tokens (`freeway token create NAME --role read|deploy`). The check is one function over method and path that refuses what it does not know; the last token that may do everything cannot be revoked.
+- [ ] Tokens scoped to one project.
 - [ ] Metrics per service (requests, status codes, CPU, memory) in the dashboard.
 - [x] Cron services and one-off commands (`freeway run`, `freeway cron`).
 - [x] Previews of pull requests: signed `pull_request` webhook events create `pr-<number>` (production's variables copied), build the request's branch, redeploy on push, and remove everything on close; forks, bad branch names and more than 20 previews per project are refused. Tested with a real local git repository and the HTTP route. Not done: delivery from GitHub itself not seen; other services of the project are not deployed into the preview; no comment back on the pull request; GitLab.
