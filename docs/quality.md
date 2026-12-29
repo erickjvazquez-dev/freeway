@@ -223,6 +223,34 @@ closes the connection at once: measured here at 1 to 3 ms, three tries.
 Not measured: Docker on Linux, where this path is covered by the container
 QA in CI but was not timed.
 
+### How soon a log line shows in `freeway logs -f` (2026-12-28)
+
+The follower asked the server for more twice a second. It now asks once
+and the server holds the request until the log grows, the deployment's
+status changes, or 20 seconds pass.
+
+Measured on a real app in a container (Docker Desktop on Windows 11): a
+script makes a request to the app, which logs it, and times from the
+app's answer to the line appearing on the follower's output. Twelve lines
+a run.
+
+| Measure | Before | After |
+|---|---|---|
+| Median | 337 ms | 46 ms |
+| Slowest | 507 ms | 69 ms |
+
+A first version of this change made every deploy from the CLI wait about
+20 seconds on Linux after going live (a status change between two
+requests went unnoticed); it showed as the Linux end-to-end tests taking
+161 s where they take 14 to 22 s, and was fixed before it was committed.
+The figures above are from the fixed build, where a redis redeploy from
+the CLI took 0.8 s.
+
+The figure includes the app writing the line and the container engine
+passing it on. Not measured: the number of requests a quiet follower
+makes (by design one every 20 seconds, where it was two a second), and
+Linux.
+
 ## Dependency audit
 
 `cargo audit` against the RustSec advisory database.

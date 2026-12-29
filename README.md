@@ -82,7 +82,7 @@ freeway link <project> [service]   link this folder to an existing project
 freeway up [--service name] [-d]   deploy this folder
 freeway add <name> --image IMG | --repo URL | --template postgres|redis
 freeway deploy [deployment]        deploy again, or roll back to an earlier deployment
-freeway logs [-f]                  log of the latest deployment
+freeway logs [-f]                  log of the latest deployment; -f follows it live, and on into the next deployment
 freeway variables [set K=V ... | unset K ...]
 freeway set --start CMD --build CMD --port N --healthcheck /path --volume /data --memory MiB --cpus N
 freeway stats                      processor, memory, network and disk in use right now

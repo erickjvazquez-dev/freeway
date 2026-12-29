@@ -303,8 +303,18 @@ pub fn pack(dir: &Path) -> Result<Vec<u8>> {
 /// Print a deployment's log as it grows. Returns the status it ended with.
 fn follow(client: &Client, dep_id: &str, until_live: bool) -> Result<String> {
     let mut offset = 0u64;
+    // Once the deployment is where the caller wants it, only what is left of
+    // its log is fetched: there is nothing to wait for.
+    let mut wait = 20;
+    let mut seen = String::new();
     loop {
-        let chunk: LogChunk = client.get(&format!("/deployments/{dep_id}/logs?offset={offset}"))?;
+        // The server holds the request until there is something to show.
+        let asked = std::time::Instant::now();
+        let chunk: LogChunk = client.get(&format!(
+            "/deployments/{dep_id}/logs?offset={offset}&wait={wait}{seen}"
+        ))?;
+        seen = format!("&seen={}", chunk.status);
+        let waited = asked.elapsed() >= Duration::from_millis(400);
         print!("{}", chunk.data);
         std::io::stdout().flush().ok();
         offset = chunk.next_offset;
@@ -316,7 +326,11 @@ fn follow(client: &Client, dep_id: &str, until_live: bool) -> Result<String> {
         if over && chunk.data.is_empty() {
             return Ok(chunk.status);
         }
-        if chunk.data.is_empty() {
+        if over {
+            wait = 0;
+        }
+        // A server from before requests were held answers at once: pace it here.
+        if chunk.data.is_empty() && !waited {
             // Short while a deployment is moving, so the command returns
             // promptly; relaxed when tailing a live app's log.
             let moving = !matches!(chunk.status.as_str(), "active");
@@ -584,6 +598,7 @@ pub fn deploy(ctx: &Ctx, deployment: Option<String>, detach: bool) -> Result<()>
 }
 
 pub fn logs(ctx: &Ctx, follow_log: bool, deployment: Option<String>) -> Result<()> {
+    let pinned = deployment.is_some();
     let id = match deployment {
         Some(id) => id,
         None => {
@@ -597,7 +612,25 @@ pub fn logs(ctx: &Ctx, follow_log: bool, deployment: Option<String>) -> Result<(
         }
     };
     if follow_log {
-        follow(&ctx.client, &id, false)?;
+        let mut id = id;
+        loop {
+            let ended = follow(&ctx.client, &id, false)?;
+            // Replaced by a newer deployment: go on with that one, unless
+            // this one was asked for by name.
+            if ended != "removed" || pinned {
+                break;
+            }
+            let status: ServiceStatus =
+                ctx.client
+                    .get(&format!("/services/{}{}", ctx.service()?, ctx.q()))?;
+            match status.latest {
+                Some(next) if next.id != id => {
+                    println!("--- deployment {} ---", next.id);
+                    id = next.id;
+                }
+                _ => break,
+            }
+        }
     } else {
         let mut offset = 0;
         loop {

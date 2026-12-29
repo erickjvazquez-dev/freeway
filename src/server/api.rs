@@ -15,7 +15,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
-    io::{Read, Seek, SeekFrom},
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -62,6 +61,10 @@ struct EnvQuery {
 #[derive(Deserialize)]
 struct LogQuery {
     offset: Option<u64>,
+    /// Seconds to hold the request open while there is nothing new.
+    wait: Option<u64>,
+    /// The status the client last saw; another one counts as something new.
+    seen: Option<String>,
 }
 
 /// Failed logins allowed from one address within `LOCKOUT` before it is
@@ -1212,30 +1215,54 @@ async fn get_deployment(State(st): St, Path(id): Path<String>) -> Res<Deployment
     ))
 }
 
-/// One chunk of a deployment's log, starting at a byte offset. Clients poll
-/// with the returned `next_offset` to follow the log.
+/// The longest a request for a log is held open, in seconds.
+const LOG_WAIT: u64 = 25;
+
+/// One chunk of a deployment's log, starting at a byte offset. Clients ask
+/// again with the returned `next_offset` to follow the log. With `wait`, a
+/// request that finds nothing new is held until there is something, the
+/// deployment's status changes, or that many seconds pass (25 at most), so
+/// following a quiet log costs a request now and then, not several a second.
 async fn get_logs(
     State(st): St,
     Path(id): Path<String>,
     Query(q): Query<LogQuery>,
 ) -> Res<LogChunk> {
-    const CHUNK: u64 = 256 * 1024;
     let dep = st
         .db
         .deployment(&id)?
         .ok_or_else(|| missing("deployment"))?;
     let offset = q.offset.unwrap_or(0);
-    let mut buf = Vec::new();
-    if let Ok(mut file) = std::fs::File::open(st.log_path(&dep.id)) {
-        if file.seek(SeekFrom::Start(offset)).is_ok() {
-            let _ = file.take(CHUNK).read_to_end(&mut buf);
+    let path = st.log_path(&dep.id);
+    let over = |status: &str| matches!(status, "failed" | "removed" | "crashed");
+    let until = Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(LOG_WAIT));
+    // What the client knows: without this, a status that changed between
+    // two of its requests would go unnoticed for the whole wait.
+    let known = q.seen.unwrap_or_else(|| dep.status.clone());
+    let mut status = dep.status;
+    let mut looks = 0u32;
+    loop {
+        // A character cut in half by the end of the file waits for its rest,
+        // unless nothing more will be written.
+        let (data, took) = deploy::grown(&path, offset, over(&status));
+        if took > 0 || status != known || Instant::now() >= until {
+            return Ok(Json(LogChunk {
+                next_offset: offset + took,
+                data,
+                status,
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        looks += 1;
+        if looks >= 5 {
+            looks = 0;
+            status = st
+                .db
+                .deployment(&id)?
+                .ok_or_else(|| missing("deployment"))?
+                .status;
         }
     }
-    Ok(Json(LogChunk {
-        next_offset: offset + buf.len() as u64,
-        data: String::from_utf8_lossy(&buf).into_owned(),
-        status: dep.status,
-    }))
 }
 
 // Domains.

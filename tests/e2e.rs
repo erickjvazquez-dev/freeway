@@ -1499,6 +1499,102 @@ fn a_pre_deploy_command_runs_before_the_new_version_and_can_stop_it() {
         body["error"].as_str().unwrap().contains("has ended"),
         "{body}"
     );
+    // Following the log goes on into the deployment that replaces the one followed.
+    {
+        use std::io::{BufRead, BufReader};
+        // The newest deployment is the one that failed above: put a live one in its place.
+        std::fs::write(app.join("index.html"), "one").unwrap();
+        std::fs::write(app.join("railway.toml"), "").unwrap();
+        let began = Instant::now();
+        s.ok(&app, &["up"]);
+        assert!(
+            began.elapsed() < Duration::from_secs(12),
+            "a deploy waited on its log after going live: {:?}",
+            began.elapsed()
+        );
+        let mut child = Command::new(BIN)
+            .args(["logs", "-f"])
+            .current_dir(&app)
+            .env("FREEWAY_CONFIG_DIR", s.dir.path().join("config"))
+            .env_remove("FREEWAY_SERVER")
+            .env_remove("FREEWAY_TOKEN")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (lines, seen) = std::sync::mpsc::channel();
+        let out = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = lines.send(line);
+            }
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        s.ok(&app, &["up"]);
+        let newest = active_id(&s, "pre", "web");
+        let marker = format!("--- deployment {newest} ---");
+        let mut shown: Vec<String> = Vec::new();
+        let from = Instant::now();
+        let done = |shown: &[String]| {
+            shown
+                .iter()
+                .position(|l| *l == marker)
+                .is_some_and(|at| shown[at..].iter().any(|l| l.contains("Live at")))
+        };
+        while !done(&shown) && from.elapsed() < Duration::from_secs(25) {
+            if let Ok(line) = seen.recv_timeout(Duration::from_millis(500)) {
+                shown.push(line);
+            }
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let at = shown
+            .iter()
+            .position(|l| *l == format!("--- deployment {newest} ---"))
+            .unwrap_or_else(|| panic!("the follower stayed on the old deployment: {shown:?}"));
+        assert!(
+            shown[at..].iter().any(|l| l.contains("Live at")),
+            "the new deployment's log was not shown: {shown:?}"
+        );
+    }
+    // A request for a log that has nothing new is held, and answered when asked not to wait.
+    {
+        let id = active_id(&s, "pre", "web");
+        let (_, first) = s.api("GET", &format!("/deployments/{id}/logs"), None);
+        let end = first["next_offset"].as_u64().unwrap();
+        let asked = Instant::now();
+        let (code, held) = s.api(
+            "GET",
+            &format!("/deployments/{id}/logs?offset={end}&wait=2"),
+            None,
+        );
+        assert_eq!(code, 200, "{held}");
+        assert_eq!(held["data"], "", "{held}");
+        assert!(
+            asked.elapsed() >= Duration::from_millis(1800),
+            "{:?}",
+            asked.elapsed()
+        );
+        // A status the client has not seen yet is news, and is not waited on.
+        let asked = Instant::now();
+        let (_, told) = s.api(
+            "GET",
+            &format!("/deployments/{id}/logs?offset={end}&wait=20&seen=deploying"),
+            None,
+        );
+        assert_eq!(told["status"], "active", "{told}");
+        assert!(
+            asked.elapsed() < Duration::from_millis(1000),
+            "{:?}",
+            asked.elapsed()
+        );
+        let asked = Instant::now();
+        s.api("GET", &format!("/deployments/{id}/logs?offset={end}"), None);
+        assert!(
+            asked.elapsed() < Duration::from_millis(1000),
+            "{:?}",
+            asked.elapsed()
+        );
+    }
     // A port of its own: plain TCP from outside reaches the service.
     {
         use std::io::{Read, Write};
