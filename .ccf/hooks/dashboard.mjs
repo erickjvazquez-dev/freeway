@@ -2,7 +2,7 @@
 // data, raises no script errors, and shows hostile text as text.
 // Usage: node dashboard.mjs <browser.exe> <api-url> <token> <scratch-dir>
 import { spawn } from "node:child_process";
-import { openSync, readFileSync } from "node:fs";
+import { appendFileSync, openSync, readFileSync } from "node:fs";
 const [exe, base, token, scratch] = process.argv.slice(2);
 const port = 9300 + Math.floor(Math.random() * 500);
 const flags = ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${scratch}/browser-profile`, "--window-size=1100,1400"];
@@ -54,6 +54,19 @@ try {
   expect(await until("Add a service") && (await text()).includes("active"), "project page shows the service as active");
   await ev("document.querySelector('.card a').click()");
   expect(await until("Live at"), "service page streams the deployment log");
+  // The log is followed with a request the server holds open: a new line
+  // shows without the page asking again and again.
+  const asked = () => ev("performance.getEntriesByType('resource').filter((r) => r.name.includes('/logs?')).length");
+  const shownId = ((await ev("[...document.querySelectorAll('h2')].map((h) => h.textContent).find((t) => t.startsWith('Log of '))")) || "").slice(7);
+  const wrote = Date.now();
+  appendFileSync(`${scratch}/data/logs/${shownId}.log`, "a line written while the page is open\n");
+  expect(await until("a line written while the page is open"), "a line written later shows without reloading");
+  const took = Date.now() - wrote;
+  console.log(`       (it showed after ${took} ms)`);
+  const before = await asked();
+  await sleep(3500);
+  const during = (await asked()) - before;
+  expect(during <= 1, `a quiet log is not asked for over and over (${during} requests in 3.5 s; polling made 2 or more)`);
   expect((await text()).includes("Roll back") || (await text()).includes("Deployments"), "service page lists deployments");
   await ev(`(()=>{const k=document.querySelector('input[placeholder=KEY]');k.value='XSS';document.querySelector('input[placeholder=value]').value='<img src=x onerror=window.__pwned=1>';k.form.requestSubmit()})()`);
   expect(await until("<img src=x"), "a variable holding markup is shown as text");

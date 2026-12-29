@@ -251,6 +251,24 @@ passing it on. Not measured: the number of requests a quiet follower
 makes (by design one every 20 seconds, where it was two a second), and
 Linux.
 
+### How soon a log line shows in the dashboard (2026-12-29)
+
+The service page asked for more of the log every 1.5 seconds. It now uses
+the request the server holds open, as `freeway logs -f` does.
+
+Measured by the dashboard check (headless browser, process runtime, Windows
+11): a line is appended to the deployment's log file and the page is read
+every 100 ms until it shows. Three runs each.
+
+| | Line shows after | Log requests in 3.5 quiet seconds |
+|---|---|---|
+| Before (poll every 1.5 s) | 1455, 1462, 1540 ms | 2, 2, 2 |
+| After (held request) | 108, 111, 125 ms | 0, 0, 0 |
+
+The "after" times include up to 100 ms of the check's own reading interval.
+The check that counts requests fails on the old page, so polling cannot
+come back unnoticed. Not measured: a browser on another machine.
+
 ### A deployment with several copies (2026-12-28)
 
 Copies were started one after the other, each waited on until healthy.

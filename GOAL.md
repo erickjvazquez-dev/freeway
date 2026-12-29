@@ -71,7 +71,7 @@ From my knowledge of Railway, not checked against its current documentation. "Ye
 | Volumes | Yes (no backups) |
 | Health checks, restart on crash | Yes |
 | Rollback | Yes (last three builds) |
-| Deploy logs | Yes: followed live from the CLI across deployments; the dashboard polls; no search |
+| Deploy logs | Yes: followed live from the CLI across deployments and in the dashboard; no search |
 | Private networking between services | Yes on docker (network alias) |
 | Config in the repository (railway.toml) | Partly: health check only |
 | Database templates | Partly: postgres, redis |
@@ -101,7 +101,7 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [ ] Deploy on git push, next steps: a per-service switch to turn it off; other environments than production.
 - [x] Resource limits per service (memory, CPU) on the docker runtime.
 - [ ] Build cache limits (the engine's build cache is never pruned).
-- [x] Logs without polling: `freeway logs -f` holds one request open until there is something new (a line shows after a median 46 ms where it took 337 ms, see docs/quality.md) and goes on into the deployment that replaces the one it follows. The dashboard still polls. Runtime logs are bounded by `--max-log-mb`.
+- [x] Logs without polling: `freeway logs -f` holds one request open until there is something new (a line shows after a median 46 ms where it took 337 ms, see docs/quality.md) and goes on into the deployment that replaces the one it follows. The dashboard follows the same way since 2026-12-29: a line shows after 108 to 125 ms where polling took 1455 to 1540 ms, and a quiet log costs no requests.
 - [x] Health check for non-HTTP container services: a connection that must be kept open, no request sent (REAL-19).
 - [ ] More templates: mysql, mongodb, minio.
 - [x] Roles: read-only and deploy-only tokens (`freeway token create NAME --role read|deploy`). The check is one function over method and path that refuses what it does not know; the last token that may do everything cannot be revoked.

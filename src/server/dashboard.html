@@ -57,7 +57,7 @@
 "use strict";
 const view = document.getElementById("view"), crumbs = document.getElementById("crumbs"), errorBox = document.getElementById("error");
 let token = sessionStorage.getItem("freeway-token") || "";
-let timer = null, envName = "production";
+let timer = null, watching = 0, envName = "production";
 
 // Build an element. Text is always set as text, never parsed as HTML.
 function el(tag, props, ...kids) {
@@ -161,7 +161,7 @@ function usageCard(points) {
   ];
 }
 function when(ts) { return ts ? new Date(ts * 1000).toLocaleString() : ""; }
-function stopTimer() { if (timer) { clearInterval(timer); timer = null; } }
+function stopTimer() { watching++; if (timer) { clearInterval(timer); timer = null; } }
 function signOut() { token = ""; sessionStorage.removeItem("freeway-token"); location.hash = ""; route(); }
 document.getElementById("signout").addEventListener("click", signOut);
 
@@ -282,17 +282,34 @@ async function serviceView(id) {
     el("h2", null, shown ? "Log of " + shown.id : "Log"), logBox);
 
   if (!shown) return;
+  // The log is followed with one request held open by the server until there
+  // is something new, so a line shows as it is written. Leaving the page (or
+  // drawing it again) changes `watching`, which ends this follower.
+  const mine = ++watching;
   let offset = 0, last = shown.status;
-  const poll = async () => {
-    try {
-      const chunk = await api("GET", "/deployments/" + shown.id + "/logs?offset=" + offset);
-      if (chunk.data) { const stick = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 20; logBox.append(chunk.data); if (stick) logBox.scrollTop = logBox.scrollHeight; }
-      offset = chunk.next_offset;
-      if (chunk.status !== last) { stopTimer(); route(); }
-    } catch (e) { stopTimer(); }
+  const read = async (wait) => {
+    const held = wait ? "&wait=" + wait + "&seen=" + encodeURIComponent(last) : "";
+    const chunk = await api("GET", "/deployments/" + shown.id + "/logs?offset=" + offset + held);
+    if (mine !== watching) return false;
+    if (chunk.data) { const stick = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 20; logBox.append(chunk.data); if (stick) logBox.scrollTop = logBox.scrollHeight; }
+    offset = chunk.next_offset;
+    if (chunk.status !== last) { route(); return false; }
+    // A deployment that is over writes nothing more.
+    return !["failed", "removed", "crashed"].includes(chunk.status);
   };
-  await poll();
-  timer = setInterval(poll, 1500);
+  try {
+    if (!(await read(0))) return;
+    (async () => {
+      try {
+        for (;;) {
+          const began = Date.now();
+          if (!(await read(20))) return;
+          // A server that does not hold the request is asked no faster than before.
+          if (Date.now() - began < 400) await new Promise((r) => setTimeout(r, 1500));
+        }
+      } catch (e) { /* signed out or the server went away: stop following */ }
+    })();
+  } catch (e) { /* the page still shows what it has */ }
 }
 
 async function route() {
