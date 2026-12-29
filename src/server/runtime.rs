@@ -148,6 +148,11 @@ pub struct Launch {
 /// Add a launch's volume, limits and variables to an engine command. Returns
 /// the private file the variables were written to, to remove afterwards.
 fn with_settings(c: &mut Command, l: &Launch) -> Result<PathBuf, String> {
+    if built_here(&l.artifact) {
+        // Never fetched: a registry could hold somebody else's image under
+        // the name of a build that is no longer on this machine.
+        c.args(["--pull", "never"]);
+    }
     if let Some((volume, mount)) = &l.volume {
         c.args(["-v", &format!("{volume}:{mount}")]);
     }
@@ -288,6 +293,16 @@ fn pump(
 }
 
 /// Send a command's output through pipes instead of straight to a file.
+/// True for the name of an image freeway built itself
+/// (`freeway/<service>:<deployment>`), as opposed to one a service asks for.
+pub fn built_here(artifact: &str) -> bool {
+    let id = |s: &str| s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    artifact
+        .strip_prefix("freeway/")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(service, deployment)| id(service) && id(deployment))
+}
+
 /// What is typed into a running command, a piece at a time.
 pub type Typed = tokio::sync::mpsc::Receiver<Vec<u8>>;
 
@@ -627,6 +642,30 @@ impl Runtime {
         }
     }
 
+    /// Refuse, in plain words, a build of freeway's own whose image is no
+    /// longer on this machine (removed from outside, or by a clean-up).
+    async fn build_is_here(&self, artifact: &str) -> Result<(), String> {
+        if !built_here(artifact) {
+            return Ok(());
+        }
+        let found = Command::new(&self.cli)
+            .args(["image", "inspect", artifact])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        match found {
+            Ok(status) if !status.success() => Err(
+                "the build of this deployment is no longer on this machine (its image was \
+                 removed); deploy the service again to build it"
+                    .into(),
+            ),
+            // Found, or the engine could not be asked: starting it will tell.
+            _ => Ok(()),
+        }
+    }
+
     /// Run one command to its end in the service's build, with the service's
     /// variables, volume, network and limits, and its output in `l.log`.
     /// Nothing is published and nothing is restarted.
@@ -679,6 +718,7 @@ impl Runtime {
             .stderr(Stdio::null())
             .status()
             .await;
+        self.build_is_here(&l.artifact).await?;
         let name = format!("freeway-run-{}", l.dep_id);
         let mut c = Command::new(&self.cli);
         c.args(["run", "--rm", "--name", &name, "--label", "freeway=1"]);
@@ -717,6 +757,7 @@ impl Runtime {
             .status()
             .await;
 
+        self.build_is_here(&l.artifact).await?;
         let mut c = Command::new(&self.cli);
         c.args([
             "run",
@@ -1227,6 +1268,24 @@ mod tests {
             [pair("PATH", "/one\n/two"), pair("https_proxy", "a\nb")]
         );
         assert_eq!(ContainerEnv::plan(&[]), ContainerEnv::default());
+    }
+
+    #[test]
+    fn only_freeways_own_builds_are_kept_from_being_fetched() {
+        assert!(built_here("freeway/01b1448474ac:e320b72299a2"));
+        // Images a service asks for, even ones that look alike.
+        for asked in [
+            "redis:7",
+            "postgres:16",
+            "freeway/app:latest",
+            "freeway/01b1448474ac",
+            "freeway/01b1448474ac:latest",
+            "ghcr.io/freeway/01b1448474ac:e320b72299a2",
+            "freeway/01b1448474aZ:e320b72299a2",
+            "",
+        ] {
+            assert!(!built_here(asked), "{asked}");
+        }
     }
 
     #[test]
