@@ -8,6 +8,10 @@ export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")/../.."
 ROOT="$(pwd)"
+# Everything printed is also kept, with the server's log beside it, so a check
+# that fails once can still be read after a caller has filtered the output.
+mkdir -p "$ROOT/target"
+exec > >(tee "$ROOT/target/qa-last.log") 2>&1
 
 # The dashboard check needs no container engine, so it always runs first.
 ./.ccf/hooks/dashboard.sh || exit 1
@@ -48,6 +52,7 @@ cleanup() {
   kill "$SERVER" 2>/dev/null
   wait "$SERVER" 2>/dev/null
   sleep 1
+  cp "$WORK/server.log" "$ROOT/target/qa-last-server.log" 2>/dev/null
   rm -rf "$WORK"
 }
 trap cleanup EXIT
