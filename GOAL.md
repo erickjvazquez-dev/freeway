@@ -72,7 +72,7 @@ From my knowledge of Railway, not checked against its current documentation. "Ye
 | Volumes | Yes (no backups) |
 | Health checks, restart on crash | Yes |
 | Rollback | Yes (last three builds) |
-| Deploy logs | Yes: followed live from the CLI across deployments and in the dashboard; no search |
+| Deploy logs | Yes: followed live from the CLI across deployments and in the dashboard; `freeway logs --grep TEXT [-i]` shows only the lines with a text (plain text, one deployment at a time; no search in the dashboard) |
 | Private networking between services | Yes on docker (network alias) |
 | Config in the repository (railway.toml) | Partly: health check only |
 | Database templates | Partly: postgres, redis |

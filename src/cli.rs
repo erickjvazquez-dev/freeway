@@ -300,8 +300,73 @@ pub fn pack(dir: &Path) -> Result<Vec<u8>> {
     Ok(tarball.into_inner()?.finish()?)
 }
 
+/// Keeps the log lines that contain a text. Logs arrive in pieces that can
+/// end inside a line, so an unfinished line is held until the rest of it comes.
+pub struct LineFilter {
+    needle: Option<String>,
+    ignore_case: bool,
+    partial: String,
+}
+
+impl LineFilter {
+    pub fn new(grep: Option<String>, ignore_case: bool) -> Self {
+        LineFilter {
+            needle: grep.map(|g| if ignore_case { g.to_lowercase() } else { g }),
+            ignore_case,
+            partial: String::new(),
+        }
+    }
+
+    /// What of the log so far is to be shown, now that `chunk` has arrived.
+    pub fn feed(&mut self, chunk: &str) -> String {
+        if self.needle.is_none() {
+            return chunk.to_string();
+        }
+        self.partial.push_str(chunk);
+        let Some(end) = self.partial.rfind('\n') else {
+            return String::new();
+        };
+        let whole: String = self.partial.drain(..=end).collect();
+        whole
+            .split_inclusive('\n')
+            .filter(|line| self.matches(line.strip_suffix('\n').unwrap_or(line)))
+            .collect()
+    }
+
+    /// The unfinished last line of a log that has ended, if it is to be shown.
+    pub fn finish(&mut self) -> String {
+        let mut line = std::mem::take(&mut self.partial);
+        if line.is_empty() || !self.matches(&line) {
+            return String::new();
+        }
+        line.push('\n');
+        line
+    }
+
+    fn matches(&self, line: &str) -> bool {
+        match &self.needle {
+            None => true,
+            Some(needle) if self.ignore_case => line.to_lowercase().contains(needle),
+            Some(needle) => line.contains(needle),
+        }
+    }
+}
+
+/// Print log text, if there is any to print.
+fn show_log(text: String) {
+    if !text.is_empty() {
+        print!("{text}");
+        std::io::stdout().flush().ok();
+    }
+}
+
 /// Print a deployment's log as it grows. Returns the status it ended with.
-fn follow(client: &Client, dep_id: &str, until_live: bool) -> Result<String> {
+fn follow(
+    client: &Client,
+    dep_id: &str,
+    until_live: bool,
+    filter: &mut LineFilter,
+) -> Result<String> {
     let mut offset = 0u64;
     // Once the deployment is where the caller wants it, only what is left of
     // its log is fetched: there is nothing to wait for.
@@ -315,8 +380,7 @@ fn follow(client: &Client, dep_id: &str, until_live: bool) -> Result<String> {
         ))?;
         seen = format!("&seen={}", chunk.status);
         let waited = asked.elapsed() >= Duration::from_millis(400);
-        print!("{}", chunk.data);
-        std::io::stdout().flush().ok();
+        show_log(filter.feed(&chunk.data));
         offset = chunk.next_offset;
         let over = match chunk.status.as_str() {
             "failed" | "removed" | "crashed" => true,
@@ -347,7 +411,12 @@ fn watch(ctx: &Ctx, dep: &Deployment, detach: bool) -> Result<()> {
         );
         return Ok(());
     }
-    let status = follow(&ctx.client, &dep.id, true)?;
+    let status = follow(
+        &ctx.client,
+        &dep.id,
+        true,
+        &mut LineFilter::new(None, false),
+    )?;
     if status != "active" {
         let dep: Deployment = ctx.client.get(&format!("/deployments/{}", dep.id))?;
         bail!(
@@ -597,7 +666,14 @@ pub fn deploy(ctx: &Ctx, deployment: Option<String>, detach: bool) -> Result<()>
     watch(ctx, &dep, detach)
 }
 
-pub fn logs(ctx: &Ctx, follow_log: bool, deployment: Option<String>) -> Result<()> {
+pub fn logs(
+    ctx: &Ctx,
+    follow_log: bool,
+    deployment: Option<String>,
+    grep: Option<String>,
+    ignore_case: bool,
+) -> Result<()> {
+    let mut filter = LineFilter::new(grep, ignore_case);
     let pinned = deployment.is_some();
     let id = match deployment {
         Some(id) => id,
@@ -614,7 +690,8 @@ pub fn logs(ctx: &Ctx, follow_log: bool, deployment: Option<String>) -> Result<(
     if follow_log {
         let mut id = id;
         loop {
-            let ended = follow(&ctx.client, &id, false)?;
+            let ended = follow(&ctx.client, &id, false, &mut filter)?;
+            show_log(filter.finish());
             // Replaced by a newer deployment: go on with that one, unless
             // this one was asked for by name.
             if ended != "removed" || pinned {
@@ -640,9 +717,10 @@ pub fn logs(ctx: &Ctx, follow_log: bool, deployment: Option<String>) -> Result<(
             if chunk.data.is_empty() {
                 break;
             }
-            print!("{}", chunk.data);
+            show_log(filter.feed(&chunk.data));
             offset = chunk.next_offset;
         }
+        show_log(filter.finish());
     }
     Ok(())
 }
@@ -1523,6 +1601,40 @@ mod tests {
             false
         });
         assert_eq!(tries, 1);
+    }
+
+    #[test]
+    fn log_lines_are_filtered_whole_even_when_they_arrive_in_pieces() {
+        // Nothing to look for: pieces pass through as they are.
+        let mut all = LineFilter::new(None, false);
+        assert_eq!(all.feed("one\ntw"), "one\ntw");
+        assert_eq!(all.feed("o"), "o");
+        assert_eq!(all.finish(), "");
+
+        let mut some = LineFilter::new(Some("error".into()), false);
+        // A line, and the text looked for, split between two pieces.
+        assert_eq!(some.feed("an err"), "");
+        assert_eq!(some.feed("or here\n"), "an error here\n");
+        assert_eq!(
+            some.feed("error 1\nfine\nERROR 2\nerror 3\nlast"),
+            "error 1\nerror 3\n"
+        );
+        // The unfinished line does not match, and is dropped for good.
+        assert_eq!(some.finish(), "");
+        assert_eq!(some.feed("an error"), "");
+        assert_eq!(some.finish(), "an error\n");
+        assert_eq!(some.finish(), "");
+
+        let mut any_case = LineFilter::new(Some("Error".into()), true);
+        assert_eq!(
+            any_case.feed("ERROR a\nfine\nerror b\n"),
+            "ERROR a\nerror b\n"
+        );
+
+        let mut accented = LineFilter::new(Some("é".into()), true);
+        assert_eq!(accented.feed("caf"), "");
+        assert_eq!(accented.feed("é\ntea\nCAFÉ"), "café\n");
+        assert_eq!(accented.finish(), "CAFÉ\n");
     }
 
     #[test]

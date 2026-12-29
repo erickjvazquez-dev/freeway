@@ -1708,6 +1708,22 @@ fn a_pre_deploy_command_runs_before_the_new_version_and_can_stop_it() {
         assert!(out.status.success(), "{text}");
         assert!(text.contains("it is shell-kept"), "{text}");
     }
+    // Searching the log: only the lines with the text, whole.
+    let all = s.ok(&app, &["logs"]);
+    // (The latest deployment here is the one its pre-deploy command stopped.)
+    let found = s.ok(&app, &["logs", "--grep", "pre-deploy command"]);
+    assert!(all.lines().count() > found.lines().count(), "{all}");
+    assert!(found.lines().count() >= 2, "{all}");
+    assert!(
+        found.lines().all(|l| l.contains("pre-deploy command")),
+        "{found}"
+    );
+    assert_eq!(s.ok(&app, &["logs", "--grep", "PRE-deploy COMMAND"]), "");
+    assert_eq!(
+        s.ok(&app, &["logs", "--grep", "PRE-deploy COMMAND", "-i"]),
+        found
+    );
+    assert!(!s.cli(&app, &["logs", "-i"]).status.success());
     // A shell inside the running container needs containers; this server
     // runs apps as processes and says so.
     let out = s.cli(&app, &["shell", "--running"]);

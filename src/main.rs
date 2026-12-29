@@ -261,6 +261,12 @@ enum Cmd {
         follow: bool,
         #[arg(long)]
         deployment: Option<String>,
+        /// Show only the lines that contain this text (plain text, not a pattern)
+        #[arg(long, value_name = "TEXT")]
+        grep: Option<String>,
+        /// With --grep: match whatever the case
+        #[arg(short = 'i', long, requires = "grep")]
+        ignore_case: bool,
     },
     /// Show or change the linked service's variables.
     Variables {
@@ -396,7 +402,12 @@ fn main() {
         Cmd::Deploy { deployment, detach } => {
             ctx().and_then(|c| cli::deploy(&c, deployment, detach))
         }
-        Cmd::Logs { follow, deployment } => ctx().and_then(|c| cli::logs(&c, follow, deployment)),
+        Cmd::Logs {
+            follow,
+            deployment,
+            grep,
+            ignore_case,
+        } => ctx().and_then(|c| cli::logs(&c, follow, deployment, grep, ignore_case)),
         Cmd::Variables { cmd } => ctx().and_then(|c| match cmd {
             None => cli::variables(&c, vec![], vec![]),
             Some(VarCmd::Set { pairs }) => cli::variables(&c, pairs, vec![]),
