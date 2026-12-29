@@ -202,11 +202,15 @@ async fn finish(order: &mut instant_acme::Order) -> Result<(String, String), Str
 /// The names being served that should have a certificate and lack a fresh one.
 pub fn names_due(st: &AppState, now: SystemTime) -> Vec<String> {
     let certs = st.cfg.data_dir.join("certs");
+    // A sleeping service keeps its certificate fresh: the request that
+    // wakes it must not be met with an expired one.
+    let asleep: Vec<String> = st.sleeping.read().unwrap().keys().cloned().collect();
     let mut hosts: Vec<String> = st
         .routes
         .read()
         .unwrap()
         .keys()
+        .chain(asleep.iter())
         .filter(|host| wants_certificate(host))
         .filter(|host| due(&certs.join(format!("{host}.crt")), now))
         .cloned()

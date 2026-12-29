@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS domains(
   host TEXT NOT NULL UNIQUE);
 ";
 
-const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas,tcp_port";
+const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas,tcp_port,sleep_after";
 const DEP: &str =
     "id,service_id,environment_id,status,source,artifact,host_port,error,created_at,finished_at";
 
@@ -127,6 +127,7 @@ fn service_row(r: &Row) -> R<Service> {
         cpu_milli: r.get(13)?,
         replicas: r.get(14)?,
         tcp_port: r.get(15)?,
+        sleep_after: r.get(16)?,
         created_at: r.get(11)?,
     })
 }
@@ -212,7 +213,13 @@ impl Db {
             conn.execute_batch("ALTER TABLE tokens ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'")?;
         }
         // Databases made before resource limits lack their columns.
-        for column in ["memory_mb", "cpu_milli", "replicas", "tcp_port"] {
+        for column in [
+            "memory_mb",
+            "cpu_milli",
+            "replicas",
+            "tcp_port",
+            "sleep_after",
+        ] {
             let has = conn
                 .prepare("SELECT 1 FROM pragma_table_info('services') WHERE name=?")?
                 .exists([column])?;
@@ -439,7 +446,7 @@ impl Db {
     pub fn insert_service(&self, s: &Service) -> R<()> {
         self.c()
             .execute(
-                &format!("INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+                &format!("INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
                 params![
                     s.id,
                     s.project_id,
@@ -456,7 +463,8 @@ impl Db {
                     s.memory_mb,
                     s.cpu_milli,
                     s.replicas,
-                    s.tcp_port
+                    s.tcp_port,
+                    s.sleep_after
                 ],
             )
             .map(|_| ())
@@ -466,7 +474,7 @@ impl Db {
         self.c()
             .execute(
                 "UPDATE services SET name=?,image=?,repo=?,branch=?,start_command=?,build_command=?,
-                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=?,replicas=?,tcp_port=? WHERE id=?",
+                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=?,replicas=?,tcp_port=?,sleep_after=? WHERE id=?",
                 params![
                     s.name,
                     s.image,
@@ -481,6 +489,7 @@ impl Db {
                     s.cpu_milli,
                     s.replicas,
                     s.tcp_port,
+                    s.sleep_after,
                     s.id
                 ],
             )
@@ -623,7 +632,7 @@ impl Db {
     pub fn active_for_service(&self, service_id: &str, env_id: Option<&str>) -> R<Vec<Deployment>> {
         self.list(
             &format!(
-                "SELECT {DEP} FROM deployments WHERE service_id=?1 AND status='active'
+                "SELECT {DEP} FROM deployments WHERE service_id=?1 AND status IN ('active','asleep')
                  AND (?2 IS NULL OR environment_id=?2)"
             ),
             params![service_id, env_id],
@@ -1099,6 +1108,7 @@ mod tests {
             cpu_milli: None,
             replicas: None,
             tcp_port: None,
+            sleep_after: None,
             created_at: now(),
         };
         db.insert_service(&svc).unwrap();

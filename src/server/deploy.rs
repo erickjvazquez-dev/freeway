@@ -488,7 +488,8 @@ pub fn plan_run(
     let recent = st.db.deployments(&svc.id, &env.id, 20).map_err(es)?;
     let live = recent
         .iter()
-        .find(|d| d.status == "active")
+        // A one-off container needs the build, not the running app.
+        .find(|d| d.status == "active" || d.status == "asleep")
         .ok_or("the service is not running; deploy it first")?;
     let artifact = live
         .artifact
@@ -733,7 +734,7 @@ async fn tcp_open(port: u16) -> bool {
 /// connections before the app inside is listening, so a container must answer
 /// an HTTP request, or (for services that do not speak HTTP, such as a
 /// database) stay up for 15 seconds.
-async fn wait_healthy(
+pub async fn wait_healthy(
     st: &AppState,
     dep_id: &str,
     port: u16,
@@ -1530,6 +1531,7 @@ mod tests {
             cpu_milli: None,
             replicas: None,
             tcp_port: None,
+            sleep_after: None,
             created_at: 0,
         }
     }

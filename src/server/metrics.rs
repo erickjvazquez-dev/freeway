@@ -80,6 +80,7 @@ mod tests {
             cpu_milli: None,
             replicas: None,
             tcp_port: None,
+            sleep_after: None,
         };
         st.db.insert_service(&svc).unwrap();
         let dep = st

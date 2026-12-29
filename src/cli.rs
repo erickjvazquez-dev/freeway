@@ -748,10 +748,11 @@ pub fn status(ctx: &Ctx) -> Result<()> {
 
 pub fn set(ctx: &Ctx, input: ServiceInput) -> Result<()> {
     let sent = serde_json::to_value(&input)?;
-    // A public port is opened and closed at once; the rest waits for a deploy.
-    let only_the_port = sent
-        .as_object()
-        .is_some_and(|o| o.iter().all(|(k, v)| v.is_null() || k == "tcp_port"));
+    // A public port and sleeping when idle apply at once; the rest waits for a deploy.
+    let only_the_port = sent.as_object().is_some_and(|o| {
+        o.iter()
+            .all(|(k, v)| v.is_null() || k == "tcp_port" || k == "sleep_after")
+    });
     let svc: Service = ctx
         .client
         .patch(&format!("/services/{}", ctx.service()?), &sent)?;
@@ -764,7 +765,16 @@ pub fn set(ctx: &Ctx, input: ServiceInput) -> Result<()> {
         (Some(_), None) => println!("The public port of {} is closed.", svc.name),
         _ => {}
     }
-    if input.tcp_port.is_some() && only_the_port {
+    match (input.sleep_after, svc.sleep_after) {
+        (Some(_), Some(minutes)) => println!(
+            "{} now sleeps after {minutes} min without a request. The next request wakes it \
+             and waits while it starts.",
+            svc.name
+        ),
+        (Some(_), None) => println!("{} now stays awake.", svc.name),
+        _ => {}
+    }
+    if (input.tcp_port.is_some() || input.sleep_after.is_some()) && only_the_port {
         return Ok(());
     }
     println!(

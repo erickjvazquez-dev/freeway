@@ -32,6 +32,9 @@ pub struct Runtime {
     exits: UnboundedSender<String>,
     /// The most output stored for one deployment.
     max_log_bytes: u64,
+    /// Containers this server stopped to put a service to sleep: their
+    /// stopping is neither a crash nor somebody else's doing.
+    paused: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 /// A running app of the process runtime. The server does not run the app
@@ -391,6 +394,7 @@ impl Runtime {
             procs: Arc::default(),
             exits,
             max_log_bytes,
+            paused: Arc::default(),
         }
     }
 
@@ -503,6 +507,7 @@ impl Runtime {
             self.max_log_bytes,
         );
         let (exits, dep_id) = (self.exits.clone(), dep_id.to_string());
+        let paused = self.paused.clone();
         tokio::spawn(async move {
             let mut flaps = Flaps::default();
             // The copy ends whenever the container stops. The engine starts a
@@ -523,6 +528,11 @@ impl Runtime {
                 capture(&mut child, &log, limit);
                 let started = std::time::Instant::now();
                 let _ = child.wait().await;
+                // Put to sleep by this server: nothing to say, and whoever
+                // wakes it copies its output again.
+                if paused.lock().unwrap().remove(&name) {
+                    return;
+                }
                 let short_lived = flaps.stopped(started.elapsed());
                 since = Some(now_stamp());
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -904,7 +914,21 @@ impl Runtime {
     }
 
     /// Docker only: start a container that exists but is stopped.
+    /// Stop a container and keep it, so it can be started again as it was.
+    pub async fn pause(&self, dep_id: &str) {
+        self.paused.lock().unwrap().insert(container_name(dep_id));
+        let _ = Command::new(&self.cli)
+            .args(["stop", &container_name(dep_id)])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+
     pub async fn restart_existing(&self, dep_id: &str) -> bool {
+        // No longer asleep: from here on a stop is reported as before.
+        self.paused.lock().unwrap().remove(&container_name(dep_id));
         let _ = Command::new(&self.cli)
             .args(["start", &container_name(dep_id)])
             .stdin(Stdio::null())

@@ -216,7 +216,11 @@ fn status_of(
     Ok(ServiceStatus {
         url: st.public_url(&st.default_host(&svc, proj, env)),
         environment: env.name.clone(),
-        active: recent.iter().find(|d| d.status == "active").cloned(),
+        // A sleeping deployment is still the one in service.
+        active: recent
+            .iter()
+            .find(|d| d.status == "active" || d.status == "asleep")
+            .cloned(),
         latest: recent.first().cloned(),
         domains: domains_of(st, &svc.id, &env.id)?,
         service: svc,
@@ -516,6 +520,19 @@ fn apply(svc: &mut Service, input: ServiceInput, docker: bool) -> Result<(), Api
         }
         svc.tcp_port = (port != 0).then_some(port);
     }
+    if let Some(minutes) = input.sleep_after {
+        if minutes != 0 && !docker {
+            return Err(bad(
+                "sleep when idle needs the docker runtime: this server runs apps as processes",
+            ));
+        }
+        if minutes > 7 * 24 * 60 {
+            return Err(bad(
+                "sleep after at most 10080 minutes (a week), or 0 to stay awake",
+            ));
+        }
+        svc.sleep_after = (minutes != 0).then_some(minutes);
+    }
     if let Some(n) = input.replicas {
         if n > 16 {
             return Err(bad("a service runs at most 16 copies"));
@@ -588,6 +605,7 @@ async fn create_service(
         cpu_milli: None,
         replicas: None,
         tcp_port: None,
+        sleep_after: None,
         created_at: db::now(),
     };
     apply(&mut svc, input, st.runtime.is_docker())?;
@@ -1939,6 +1957,7 @@ mod tests {
             cpu_milli: None,
             replicas: None,
             tcp_port: None,
+            sleep_after: None,
         };
         st.db.insert_service(&svc).unwrap();
         let now = db::now();
@@ -2025,6 +2044,7 @@ mod tests {
             cpu_milli: None,
             replicas: None,
             tcp_port: None,
+            sleep_after: None,
         };
         let set = |svc: &mut Service, input: ServiceInput, docker: bool| {
             apply(svc, input, docker).map_err(|e| e.1)
@@ -2032,8 +2052,31 @@ mod tests {
         let copies = |n| ServiceInput {
             replicas: Some(n),
             tcp_port: None,
+            sleep_after: None,
             ..Default::default()
         };
+        // Sleep when idle: minutes, zero for never, and only with containers.
+        let sleep = |minutes| ServiceInput {
+            sleep_after: Some(minutes),
+            ..Default::default()
+        };
+        let mut svc = blank();
+        set(&mut svc, sleep(15), true).unwrap();
+        assert_eq!(svc.sleep_after, Some(15));
+        set(&mut svc, ServiceInput::default(), true).unwrap();
+        assert_eq!(svc.sleep_after, Some(15), "other settings leave it alone");
+        set(&mut svc, sleep(10080), true).unwrap();
+        assert!(set(&mut svc, sleep(10081), true)
+            .unwrap_err()
+            .contains("at most 10080"));
+        set(&mut svc, sleep(0), true).unwrap();
+        assert_eq!(svc.sleep_after, None);
+        assert!(set(&mut blank(), sleep(5), false)
+            .unwrap_err()
+            .contains("needs the docker runtime"));
+        // Turning it off is always allowed.
+        set(&mut blank(), sleep(0), false).unwrap();
+
         let mut svc = blank();
         set(&mut svc, copies(3), true).unwrap();
         assert_eq!(svc.replicas, Some(3));
@@ -2093,6 +2136,7 @@ mod tests {
                 cpu_milli: None,
                 replicas: None,
                 tcp_port: None,
+                sleep_after: None,
                 created_at: db::now(),
             };
             st.db.insert_service(&svc).unwrap();

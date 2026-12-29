@@ -11,6 +11,7 @@ pub mod metrics;
 pub mod proxy;
 pub mod runtime;
 pub mod secrets;
+pub mod sleep;
 pub mod tcp;
 pub mod tls;
 
@@ -87,6 +88,11 @@ pub struct AppState {
     pub logins: api::LoginLimiter,
     /// Open shells by their session: where what is typed into each goes.
     pub shells: Mutex<HashMap<String, tokio::sync::mpsc::Sender<Vec<u8>>>>,
+    /// Hostname to the deployment that is asleep behind it. Changed only
+    /// while `routes` is held.
+    pub sleeping: RwLock<HashMap<String, String>>,
+    /// When each deployment last had a request.
+    pub activity: Arc<sleep::Activity>,
     /// One lock per service and environment, so its deployments run one at a time.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -117,6 +123,8 @@ impl AppState {
                 .build()?,
             locks: Mutex::default(),
             shells: Mutex::default(),
+            sleeping: RwLock::default(),
+            activity: Arc::default(),
             challenges: Mutex::default(),
             tls: std::sync::OnceLock::new(),
             upstream: proxy::upstream_client(),
@@ -210,9 +218,10 @@ impl AppState {
     }
 
     fn set_routes(&self, routes: &mut HashMap<String, u16>) {
-        let (table, pools) = self.route_table();
+        let (table, pools, sleeping) = self.route_table();
         *routes = table;
         *self.pools.write().unwrap() = pools;
+        *self.sleeping.write().unwrap() = sleeping;
     }
 
     /// Make a deployment the active one and retire the ones it replaces, as a
@@ -233,12 +242,20 @@ impl AppState {
         changed
     }
 
-    fn route_table(&self) -> (HashMap<String, u16>, HashMap<u16, Arc<Pool>>) {
+    #[allow(clippy::type_complexity)]
+    fn route_table(
+        &self,
+    ) -> (
+        HashMap<String, u16>,
+        HashMap<u16, Arc<Pool>>,
+        HashMap<String, String>,
+    ) {
         let mut table = HashMap::new();
         let mut pools = HashMap::new();
+        let mut sleeping = HashMap::new();
         for dep in self
             .db
-            .deployments_with_status(&["active"])
+            .deployments_with_status(&["active", "asleep"])
             .unwrap_or_default()
         {
             let Some(port) = dep.host_port else { continue };
@@ -251,6 +268,14 @@ impl AppState {
             let Ok(Some(env)) = self.db.environment_by_id(&dep.environment_id) else {
                 continue;
             };
+            if dep.status == "asleep" {
+                // Its addresses are remembered: a request to one wakes it.
+                sleeping.insert(self.default_host(&svc, &proj, &env), dep.id.clone());
+                for d in self.db.domains(&svc.id, &env.id).unwrap_or_default() {
+                    sleeping.insert(d.host, dep.id.clone());
+                }
+                continue;
+            }
             let copies = self.db.copies(&dep.id).unwrap_or_default();
             // The first port may also be a copy's, once that copy has taken
             // over from a first one that kept stopping; counted once.
@@ -268,7 +293,7 @@ impl AppState {
                 table.insert(d.host, port);
             }
         }
-        (table, pools)
+        (table, pools, sleeping)
     }
 }
 
@@ -443,6 +468,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     tokio::spawn(cron::run_forever(st.clone()));
     tokio::spawn(metrics::run_forever(st.clone()));
     tokio::spawn(tcp::run_forever(st.clone()));
+    tokio::spawn(sleep::run_forever(st.clone()));
 
     // An app that dies on its own is started again; one that keeps dying
     // is taken out of rotation.
@@ -551,6 +577,31 @@ pub mod testing {
         }
     }
 
+    /// A service with nothing set, stored in the state's database.
+    pub fn service(st: &AppState, project_id: &str, name: &str) -> crate::model::Service {
+        let svc = crate::model::Service {
+            id: db::new_id(),
+            project_id: project_id.into(),
+            name: name.into(),
+            image: None,
+            repo: None,
+            branch: None,
+            start_command: None,
+            build_command: None,
+            port: None,
+            healthcheck_path: None,
+            volume_path: None,
+            memory_mb: None,
+            cpu_milli: None,
+            replicas: None,
+            tcp_port: None,
+            sleep_after: None,
+            created_at: db::now(),
+        };
+        st.db.insert_service(&svc).unwrap();
+        svc
+    }
+
     pub fn state_from(cfg: Config) -> Arc<AppState> {
         let db = Db::open(
             &cfg.data_dir.join("freeway.db"),
@@ -585,6 +636,7 @@ pub mod testing {
             cpu_milli: None,
             replicas: None,
             tcp_port: None,
+            sleep_after: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();
@@ -697,6 +749,7 @@ pub mod testing {
             cpu_milli: None,
             replicas: None,
             tcp_port: None,
+            sleep_after: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();

@@ -150,6 +150,30 @@ done
 (cd "$WORK/api" && "$FREEWAY" set --tcp-port 0 >/dev/null 2>&1) || true
 sleep 4
 curl -s -o /dev/null -m 3 http://127.0.0.1:17391/ && { echo "  FAIL the public port stayed open after it was closed"; fails=$((fails + 1)); } || echo "  ok   a closed public port refuses connections"
+# Sleep when idle: stopped after a minute without a request, kept, and
+# started again by the next request, which is answered.
+(cd "$WORK/api" && "$FREEWAY" set --sleep-after 1 >/dev/null 2>&1) || { echo "  FAIL sleep when idle could not be set"; fails=$((fails + 1)); }
+slept=""
+for _ in $(seq 1 110); do
+  sleep 1
+  (cd "$WORK/api" && "$FREEWAY" status 2>/dev/null | grep -qE "api +asleep") && { slept=yes; break; }
+done
+[ -n "$slept" ] && echo "  ok   a service nobody asks for goes to sleep" || { echo "  FAIL the idle service did not go to sleep"; fails=$((fails + 1)); }
+# An app that does not act on the stop signal is given ten seconds by the engine.
+for _ in $(seq 1 20); do
+  state="$(docker inspect "$api_container" --format '{{.State.Running}}' 2>/dev/null)"
+  [ "$state" = "false" ] && break
+  sleep 1
+done
+[ "$state" = "false" ] && echo "  ok   its container is stopped and kept" || { echo "  FAIL the sleeping service's container: running='$state'"; fails=$((fails + 1)); }
+woke_at=$(date +%s)
+check "a request wakes it and is answered" api.qa.localhost / "greeting=hola"
+echo "       (the waking request took about $(( $(date +%s) - woke_at )) s)"
+state="$(docker inspect "$api_container" --format '{{.State.Running}}' 2>/dev/null)"
+[ "$state" = "true" ] && echo "  ok   the same container runs again" || { echo "  FAIL after waking, the container: running='$state'"; fails=$((fails + 1)); }
+(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null | grep -q "Awake in") && echo "  ok   the log says when it slept and woke" || { echo "  FAIL no word of waking in the log"; fails=$((fails + 1)); }
+(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null | grep -qE "keeps stopping|stopped from outside|The engine starts it again") && { echo "  FAIL going to sleep was reported as a crash"; fails=$((fails + 1)); } || echo "  ok   going to sleep is not taken for a crash"
+(cd "$WORK/api" && "$FREEWAY" set --sleep-after 0 >/dev/null 2>&1) || true
 # The schedule added above may be having its turn at this very moment (it
 # runs through the same path), so a container seen here gets time to finish.
 for _ in $(seq 1 40); do
@@ -162,6 +186,8 @@ left_env="$(find "$WORK/data/logs" -name '*.env' | wc -l | tr -d ' ')"
 [ "$left_env" = "0" ] && echo "  ok   no variables file is left on disk" || { echo "  FAIL $left_env variables file(s) left on disk"; fails=$((fails + 1)); }
 
 echo "QA: a container that crashes"
+# It has started more than once already: waking from sleep is a start too.
+boots_before="$(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null | grep -c "^boot ")"
 curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/crash" >/dev/null
 back=0
 for _ in $(seq 1 60); do
@@ -171,7 +197,7 @@ done
 [ "$back" = "1" ] && echo "  ok   the engine started it again" || { echo "  FAIL the crashed container did not come back"; fails=$((fails + 1)); }
 sleep 3
 boots="$(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null | grep -c "^boot ")"
-[ "$boots" = "2" ] && echo "  ok   output after the restart is in the logs" || { echo "  FAIL wanted 2 boot lines in the logs, found $boots"; (cd "$WORK/api" && "$FREEWAY" logs | tail -8); fails=$((fails + 1)); }
+[ "$boots" = "$((boots_before + 1))" ] && echo "  ok   output after the restart is in the logs" || { echo "  FAIL wanted $((boots_before + 1)) boot lines in the logs, found $boots"; (cd "$WORK/api" && "$FREEWAY" logs | tail -8); fails=$((fails + 1)); }
 
 echo "QA: a container that keeps crashing"
 mkdir -p "$WORK/flappy"

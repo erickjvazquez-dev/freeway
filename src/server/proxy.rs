@@ -67,6 +67,7 @@ async fn forward(
     headers: HeaderMap,
     length: Option<axum::http::HeaderValue>,
     body: Body,
+    busy: super::sleep::Busy,
 ) -> Response {
     let bad_gateway = || {
         page(
@@ -91,7 +92,10 @@ async fn forward(
             for name in HOP_BY_HOP {
                 parts.headers.remove(name);
             }
-            Response::from_parts(parts, Body::new(IdleLimit::new(body, idle)))
+            let mut body = IdleLimit::new(body, idle);
+            // The service is not idle until the whole answer has been sent.
+            body.held = Some(busy);
+            Response::from_parts(parts, Body::new(body))
         }
         Ok(Err(e)) if e.is_connect() => {
             let mut answer = bad_gateway();
@@ -109,6 +113,7 @@ struct IdleLimit<B> {
     inner: B,
     idle: std::time::Duration,
     deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    held: Option<super::sleep::Busy>,
 }
 
 impl<B> IdleLimit<B> {
@@ -117,6 +122,7 @@ impl<B> IdleLimit<B> {
             inner,
             idle,
             deadline: Box::pin(tokio::time::sleep(idle)),
+            held: None,
         }
     }
 }
@@ -229,7 +235,25 @@ async fn handle(
             }
         }
     }
-    let port = st.routes.read().unwrap().get(&host).copied();
+    let mut port = st.routes.read().unwrap().get(&host).copied();
+    if port.is_none() {
+        // Asleep behind this address: start it, and send the request on once
+        // it answers.
+        let asleep = st.sleeping.read().unwrap().get(&host).cloned();
+        if let Some(dep_id) = asleep {
+            let woken = super::sleep::wake(&st, &dep_id).await;
+            // Looked up again either way: a deployment that finished in the
+            // meantime has replaced the sleeping one.
+            port = st.routes.read().unwrap().get(&host).copied();
+            if let (None, Err(e)) = (port, woken) {
+                return page(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The app did not wake",
+                    &format!("This service was asleep and could not be started again: {e}."),
+                );
+            }
+        }
+    }
     let Some(port) = port else {
         return page(
             StatusCode::NOT_FOUND,
@@ -238,6 +262,8 @@ async fn handle(
         );
     };
 
+    // Counted against sleeping when idle, for as long as it is being answered.
+    let busy = st.activity.begin(port);
     // A service running as several copies: each takes a turn, and a copy
     // that is not accepting connections is passed over.
     let pool = st.pools.read().unwrap().get(&port).cloned();
@@ -319,6 +345,7 @@ async fn handle(
             headers,
             length,
             if has_body { body } else { Body::empty() },
+            st.activity.begin(port),
         )
         .await;
         let Some(pool) = &pool else {
@@ -336,7 +363,8 @@ async fn handle(
             return answer;
         }
         let url = format!("http://127.0.0.1:{other}{path}");
-        return forward(&st, method, &url, headers, length, Body::empty()).await;
+        let busy = st.activity.begin(other);
+        return forward(&st, method, &url, headers, length, Body::empty(), busy).await;
     }
     let mut out = st.http.request(parts.method, url).headers(headers);
     if let Some(protocol) = &upgrade {
@@ -377,6 +405,8 @@ async fn handle(
                 }
             }
             tokio::spawn(async move {
+                // An open connection keeps the service awake.
+                let _busy = busy;
                 if let (Ok(client), Ok(mut app)) = (client_side.await, upstream.upgrade().await) {
                     let mut client = hyper_util::rt::TokioIo::new(client);
                     let _ = tokio::io::copy_bidirectional(&mut client, &mut app).await;
@@ -1113,6 +1143,70 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert!(body.contains("did not respond"));
+    }
+
+    #[tokio::test]
+    async fn a_request_to_a_sleeping_service_wakes_it_or_says_it_could_not() {
+        use crate::server::testing;
+        let dir = tempfile::tempdir().unwrap();
+        let st = testing::state(dir.path());
+        let ask = |host: &'static str| {
+            let st = st.clone();
+            async move {
+                through(
+                    &st,
+                    Request::get("/")
+                        .header("host", host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+            }
+        };
+        // Asleep behind this address, but the deployment is gone.
+        st.sleeping
+            .write()
+            .unwrap()
+            .insert("nap.test".into(), "nosuchdep".into());
+        let (status, _, body) = ask("nap.test").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("did not wake"), "{body}");
+
+        // Something else woke it while this request waited: it is sent on.
+        let proj = st.db.create_project("shop").unwrap();
+        let env = st.db.environment(&proj.id, "production").unwrap().unwrap();
+        let svc = testing::service(&st, &proj.id, "web");
+        let dep = st
+            .db
+            .create_deployment(&svc.id, &env.id, "upload", None)
+            .unwrap();
+        let app = upstream().await;
+        st.db.set_port(&dep.id, app).unwrap();
+        st.db.set_status(&dep.id, "active", None).unwrap();
+        st.rebuild_routes();
+        st.routes.write().unwrap().clear();
+        st.sleeping
+            .write()
+            .unwrap()
+            .insert("web.shop.localhost".into(), dep.id.clone());
+        // The routes are read again after the wake; put them back as the
+        // waker would have.
+        let st2 = st.clone();
+        let again = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            st2.rebuild_routes();
+        });
+        let lock = st.deploy_lock(&svc.id, &env.id);
+        let held = lock.lock().await;
+        let waiting = tokio::spawn(ask("web.shop.localhost"));
+        again.await.unwrap();
+        drop(held);
+        let (status, headers, _) = waiting.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("x-app").unwrap(), "yes");
+        // The request was counted, and is over.
+        let idle = st.activity.idle_for(app, std::time::Instant::now());
+        assert!(idle.is_some_and(|d| d < std::time::Duration::from_secs(5)));
     }
 
     #[test]

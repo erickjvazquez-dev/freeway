@@ -48,6 +48,10 @@ pub struct Service {
     /// TCP, for a service that does not speak HTTP.
     #[serde(default)]
     pub tcp_port: Option<u16>,
+    /// Minutes without a request after which the service is put to sleep;
+    /// the next request wakes it.
+    #[serde(default)]
+    pub sleep_after: Option<u32>,
 }
 
 /// A command run in a service on a schedule.
@@ -132,6 +136,10 @@ pub struct ServiceInput {
     /// 0 closes the port.
     #[serde(default)]
     pub tcp_port: Option<u16>,
+    /// Minutes without a request after which the service is put to sleep;
+    /// the next request wakes it.
+    #[serde(default)]
+    pub sleep_after: Option<u32>,
 }
 
 /// Deployment statuses, in the order a healthy deployment passes through them:

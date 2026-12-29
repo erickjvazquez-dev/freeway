@@ -127,6 +127,11 @@ struct ServiceFlags {
     /// it). Takes effect within seconds, without a deploy.
     #[arg(long)]
     tcp_port: Option<u16>,
+    /// Stop the service after this many minutes without a request, and
+    /// start it again on the next one, which waits while it starts (0 keeps
+    /// it awake). Docker runtime only. Takes effect without a deploy.
+    #[arg(long, value_name = "MINUTES")]
+    sleep_after: Option<u32>,
 }
 
 impl From<ServiceFlags> for ServiceInput {
@@ -143,6 +148,7 @@ impl From<ServiceFlags> for ServiceInput {
             volume_path: f.volume,
             replicas: f.replicas,
             tcp_port: f.tcp_port,
+            sleep_after: f.sleep_after,
             memory_mb: f.memory,
             cpu_milli: f
                 .cpus
