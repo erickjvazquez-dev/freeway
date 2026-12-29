@@ -251,6 +251,22 @@ passing it on. Not measured: the number of requests a quiet follower
 makes (by design one every 20 seconds, where it was two a second), and
 Linux.
 
+### A deployment with several copies (2026-12-28)
+
+Copies were started one after the other, each waited on until healthy.
+They are now started together, four at a time, and waited on together.
+
+Measured with `freeway deploy` on a real app built from its repository
+(two copies, a slow-starting Python service; Docker Desktop on Windows 11),
+wall time of the command, which includes about 8 s of cloning and building:
+
+| Measure | Before (one run) | After (two runs) |
+|---|---|---|
+| Deploy until live | 59.8 s | 22.5 s, 23.2 s |
+
+Not measured: more than two copies, and a machine where the copies starting
+together compete for too little memory or processor.
+
 ## Dependency audit
 
 `cargo audit` against the RustSec advisory database.

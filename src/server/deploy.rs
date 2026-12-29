@@ -1086,13 +1086,36 @@ async fn pipeline(
             .healthcheck_timeout
             .unwrap_or(st.cfg.health_timeout_secs),
     );
+    // Copies start together, a few at a time, so a deployment with several
+    // takes about as long as one copy does. None takes requests until all
+    // are healthy and the deployment goes live.
+    let wanted = svc.replicas.unwrap_or(1);
+    let healthy = |id: String, port: u16| {
+        let path = path.clone();
+        async move { wait_healthy(st, &id, port, path.as_deref(), limit).await }
+    };
+    let mut others: Vec<(String, u16)> = Vec::new();
     let mut tries = 0;
     loop {
         let said_before = std::fs::metadata(&log).map_or(0, |m| m.len());
         let port = launch(st, dep, &svc, &proj, &env, &artifact).await?;
         st.db.set_port(&dep.id, port).map_err(es)?;
-        match wait_healthy(st, &dep.id, port, path.as_deref(), limit).await {
-            Ok(()) => break,
+        if tries == 0 {
+            for n in 2..=wanted.min(COPIES_TOGETHER) {
+                others.push(start_copy(st, dep, &svc, &proj, &env, &artifact, &log, n).await?);
+            }
+        }
+        // A copy already found healthy answers again at once.
+        let (first, rest) = futures_util::future::join(
+            healthy(dep.id.clone(), port),
+            futures_util::future::join_all(others.iter().cloned().map(|(id, p)| healthy(id, p))),
+        )
+        .await;
+        match first {
+            Ok(()) => {
+                rest.into_iter().collect::<Result<Vec<()>, String>>()?;
+                break;
+            }
             // The port was free when it was picked, and another program took
             // it before the app did. That is nobody's fault: once more, on
             // another port.
@@ -1112,19 +1135,19 @@ async fn pipeline(
     }
     still_wanted(st, &dep.id)?;
 
-    // The other copies, each checked like the first. None takes requests
-    // until all are healthy and the deployment goes live.
-    for n in 2..=svc.replicas.unwrap_or(1) {
-        logline(&log, &format!("==> Starting copy {n}"));
-        let mut plan = plan_launch(st, dep, &svc, &proj, &env, &artifact)?;
-        plan.dep_id = copy_id(&dep.id, n);
-        let copy_port = plan.host_port;
-        // Noted first, so a failure from here on still stops this copy.
-        st.db.add_copy(&dep.id, n, copy_port).map_err(es)?;
-        let id = plan.dep_id.clone();
-        st.runtime.launch(plan).await?;
-        wait_healthy(st, &id, copy_port, path.as_deref(), limit).await?;
+    let mut n = wanted.min(COPIES_TOGETHER) + 1;
+    while n <= wanted {
+        let last = (n + COPIES_TOGETHER - 1).min(wanted);
+        let mut group = Vec::new();
+        for k in n..=last {
+            group.push(start_copy(st, dep, &svc, &proj, &env, &artifact, &log, k).await?);
+        }
+        futures_util::future::join_all(group.into_iter().map(|(id, p)| healthy(id, p)))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<()>, String>>()?;
         still_wanted(st, &dep.id)?;
+        n = last + 1;
     }
 
     // Healthy: send traffic to it, then stop what it replaces.
@@ -1150,6 +1173,32 @@ async fn pipeline(
     }
     prune_builds(st, &svc.id);
     Ok(())
+}
+
+/// How many copies of a deployment are started at the same time.
+const COPIES_TOGETHER: u32 = 4;
+
+/// Start one more copy of a deployment. Returns its name and local port.
+#[allow(clippy::too_many_arguments)]
+async fn start_copy(
+    st: &AppState,
+    dep: &Deployment,
+    svc: &Service,
+    proj: &Project,
+    env: &Environment,
+    artifact: &str,
+    log: &Path,
+    n: u32,
+) -> Result<(String, u16), String> {
+    logline(log, &format!("==> Starting copy {n}"));
+    let mut plan = plan_launch(st, dep, svc, proj, env, artifact)?;
+    plan.dep_id = copy_id(&dep.id, n);
+    let port = plan.host_port;
+    // Noted first, so a failure from here on still stops this copy.
+    st.db.add_copy(&dep.id, n, port).map_err(es)?;
+    let id = plan.dep_id.clone();
+    st.runtime.launch(plan).await?;
+    Ok((id, port))
 }
 
 /// Run one deployment to the end. Never panics the server: a failure is
