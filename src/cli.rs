@@ -1165,16 +1165,30 @@ pub fn down(ctx: &Ctx) -> Result<()> {
 pub fn token_list() -> Result<()> {
     let tokens: Vec<TokenInfo> = Client::load()?.get("/tokens")?;
     for t in tokens {
-        println!("{}  {:<7} {}", t.id, t.role, t.name);
+        let only = t.project.map(|p| format!("  (project {p} only)"));
+        println!(
+            "{}  {:<7} {}{}",
+            t.id,
+            t.role,
+            t.name,
+            only.unwrap_or_default()
+        );
     }
     Ok(())
 }
 
-pub fn token_create(name: String, role: String) -> Result<()> {
-    let made: NewToken = Client::load()?.post("/tokens", &json!({ "name": name, "role": role }))?;
+pub fn token_create(name: String, role: String, project: Option<String>) -> Result<()> {
+    let made: NewToken = Client::load()?.post(
+        "/tokens",
+        &json!({ "name": name, "role": role, "project": project }),
+    )?;
+    let only = made.project.map(|p| format!(", project {p} only"));
     println!(
-        "Created token {} ({}, {}). It is shown only this once:",
-        made.name, made.id, made.role
+        "Created token {} ({}, {}{}). It is shown only this once:",
+        made.name,
+        made.id,
+        made.role,
+        only.unwrap_or_default()
     );
     println!("{}", made.token);
     Ok(())

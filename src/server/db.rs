@@ -212,6 +212,15 @@ impl Db {
         if !has {
             conn.execute_batch("ALTER TABLE tokens ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'")?;
         }
+        // And before a token could be for one project: those are for all.
+        let has = conn
+            .prepare("SELECT 1 FROM pragma_table_info('tokens') WHERE name='project_id'")?
+            .exists([])?;
+        if !has {
+            conn.execute_batch(
+                "ALTER TABLE tokens ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE CASCADE",
+            )?;
+        }
         // Databases made before resource limits lack their columns.
         for column in [
             "memory_mb",
@@ -301,17 +310,29 @@ impl Db {
     }
 
     pub fn insert_token_as(&self, name: &str, hash: &str, role: &str) -> R<String> {
+        self.insert_token_for(name, hash, role, None)
+    }
+
+    /// A token with a role, for one project only when `project_id` is given.
+    pub fn insert_token_for(
+        &self,
+        name: &str,
+        hash: &str,
+        role: &str,
+        project_id: Option<&str>,
+    ) -> R<String> {
         let id = new_id();
         self.c().execute(
-            "INSERT INTO tokens(id,name,hash,created_at,role) VALUES(?,?,?,?,?)",
-            params![id, name, hash, now(), role],
+            "INSERT INTO tokens(id,name,hash,created_at,role,project_id) VALUES(?,?,?,?,?,?)",
+            params![id, name, hash, now(), role, project_id],
         )?;
         Ok(id)
     }
 
     pub fn tokens(&self) -> R<Vec<TokenInfo>> {
         self.list(
-            "SELECT id, name, created_at, role FROM tokens ORDER BY created_at, id",
+            "SELECT t.id, t.name, t.created_at, t.role, p.name FROM tokens t
+             LEFT JOIN projects p ON p.id = t.project_id ORDER BY t.created_at, t.id",
             [],
             |r| {
                 Ok(TokenInfo {
@@ -319,6 +340,7 @@ impl Db {
                     name: r.get(1)?,
                     created_at: r.get(2)?,
                     role: r.get(3)?,
+                    project: r.get(4)?,
                 })
             },
         )
@@ -337,10 +359,10 @@ impl Db {
         }
         // One statement, so two revocations at once cannot remove the last two.
         // What must be left is a token that may do everything: one that can
-        // only read could never make another.
+        // only read, or is for one project, could never make another.
         let removed = c.execute(
-            "DELETE FROM tokens WHERE id=? AND (role != 'admin'
-               OR (SELECT COUNT(*) FROM tokens WHERE role = 'admin') > 1)",
+            "DELETE FROM tokens WHERE id=? AND (role != 'admin' OR project_id IS NOT NULL
+               OR (SELECT COUNT(*) FROM tokens WHERE role = 'admin' AND project_id IS NULL) > 1)",
             [id],
         )?;
         Ok(Some(removed == 1))
@@ -348,6 +370,40 @@ impl Db {
 
     pub fn token_valid(&self, hash: &str) -> bool {
         self.token_role(hash).is_some()
+    }
+
+    /// The role of the token with this hash and the project it is limited
+    /// to, if there is such a token.
+    pub fn token_grant(&self, hash: &str) -> Option<(String, Option<String>)> {
+        self.c()
+            .query_row(
+                "SELECT role, project_id FROM tokens WHERE hash=?",
+                [hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// The project a custom domain or a schedule belongs to.
+    pub fn project_of(&self, table: &str, id: &str) -> Option<String> {
+        let table = match table {
+            "domains" => "domains",
+            "crons" => "crons",
+            _ => return None,
+        };
+        self.c()
+            .query_row(
+                &format!(
+                    "SELECT s.project_id FROM {table} x JOIN services s ON s.id = x.service_id WHERE x.id=?"
+                ),
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
     }
 
     /// What the token with this hash may do, if there is such a token.
@@ -1163,6 +1219,28 @@ mod tests {
         assert_eq!(db.revoke_token(&second).unwrap(), Some(false));
         assert_eq!(db.revoke_token(&reader).unwrap(), Some(true));
         assert_eq!(db.revoke_token("nosuch").unwrap(), None);
+        // A token for one project: it is no way in to the whole server, so
+        // it does not count as the last one, and it goes with its project.
+        let proj = db.create_project("shop").unwrap();
+        let scoped = db
+            .insert_token_for("shop-admin", "hash-shop", "admin", Some(&proj.id))
+            .unwrap();
+        assert_eq!(
+            db.token_grant("hash-shop"),
+            Some(("admin".into(), Some(proj.id.clone())))
+        );
+        assert_eq!(db.token_grant("hash-two"), Some(("admin".into(), None)));
+        assert_eq!(db.token_grant("hash-nobody"), None);
+        let listed = db.tokens().unwrap();
+        let shown = listed.iter().find(|t| t.id == scoped).unwrap();
+        assert_eq!(shown.project.as_deref(), Some("shop"));
+        assert_eq!(db.revoke_token(&second).unwrap(), Some(false));
+        db.delete_project(&proj.id).unwrap();
+        assert_eq!(db.token_grant("hash-shop"), None);
+        let again = db
+            .insert_token_for("shop-admin", "hash-shop", "admin", None)
+            .unwrap();
+        assert_eq!(db.revoke_token(&again).unwrap(), Some(true));
         // Opened again: the column is there and is not added twice.
         drop(db);
         let db = Db::open(&path, cipher(1)).unwrap();

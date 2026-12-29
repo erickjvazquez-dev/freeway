@@ -1089,6 +1089,75 @@ fn tokens_can_be_created_listed_and_revoked() {
         ),
         400
     );
+    // A token for one project: everything in it, nothing outside it.
+    let name = json!({ "name": "elsewhere" });
+    assert_eq!(ask(&laptop, "POST", "/projects", Some(name)), 200);
+    let res = s
+        .http
+        .post(format!("{}/api/v1/projects/elsewhere/services", s.api))
+        .bearer_auth(&laptop)
+        .json(&json!({ "name": "web" }))
+        .send()
+        .unwrap();
+    let other_svc = res.json::<Value>().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let res = s
+        .http
+        .post(format!("{}/api/v1/tokens", s.api))
+        .bearer_auth(&laptop)
+        .json(&json!({ "name": "roles-only", "role": "admin", "project": "roles" }))
+        .send()
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let v: Value = res.json().unwrap();
+    assert_eq!(v["project"], "roles");
+    let scoped = v["token"].as_str().unwrap().to_string();
+    let scoped_id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(ask(&scoped, "GET", &format!("/services/{svc}"), None), 200);
+    assert_eq!(ask(&scoped, "GET", &vars, None), 200);
+    assert_eq!(ask(&scoped, "GET", "/projects/roles", None), 200);
+    for (method, path) in [
+        ("GET", "/projects/elsewhere".to_string()),
+        ("GET", "/projects/elsewher%65".to_string()),
+        ("DELETE", "/projects/elsewhere".to_string()),
+        ("GET", format!("/services/{other_svc}")),
+        ("GET", format!("/services/{other_svc}/variables")),
+        ("DELETE", format!("/services/{other_svc}")),
+        ("GET", "/tokens".to_string()),
+        ("DELETE", format!("/tokens/{scoped_id}")),
+    ] {
+        assert_eq!(ask(&scoped, method, &path, None), 403, "{method} {path}");
+    }
+    let more = json!({ "name": "more" });
+    assert_eq!(ask(&scoped, "POST", "/projects", Some(more.clone())), 403);
+    assert_eq!(ask(&scoped, "POST", "/tokens", Some(more)), 403);
+    // It sees its own project in the list and no other.
+    let listed: Value = s
+        .http
+        .get(format!("{}/api/v1/projects", s.api))
+        .bearer_auth(&scoped)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let names: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["roles"]);
+    // A token cannot be made for a project that is not there.
+    let nowhere = json!({ "name": "x", "project": "nosuch" });
+    assert_eq!(ask(&laptop, "POST", "/tokens", Some(nowhere)), 404);
+    // It may do everything in its project, deleting it included; and it
+    // goes with the project.
+    assert_eq!(ask(&scoped, "DELETE", "/projects/roles", None), 200);
+    assert_eq!(ask(&scoped, "GET", "/projects", None), 401);
+    assert_eq!(ask(&laptop, "DELETE", "/projects/elsewhere", None), 200);
+
     // The last token that may do everything cannot go, however many others there are.
     let laptop_id = {
         let res = s

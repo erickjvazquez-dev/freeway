@@ -88,7 +88,7 @@ From my knowledge of Railway, not checked against its current documentation. "Ye
 | Replicas, more than one machine, regions | Partly: `--replicas N` on one machine (docker runtime); no second machine, no regions |
 | TCP proxy for non-HTTP services from outside | Yes: `freeway set --tcp-port N` opens a port on the server for the service (production only; you choose the port, Railway assigns one) |
 | Sleep when idle | Yes on the docker runtime: `freeway set --sleep-after MINUTES`; the container is stopped and kept, and the next request starts it and waits. Not on the process runtime, and not for a service with a public TCP port |
-| Teams and roles | Partly: tokens with a role (`admin`, `deploy` for CI, `read`); neither of the last two can read variables. No users, no per-project scope |
+| Teams and roles | Partly: tokens with a role (`admin`, `deploy` for CI, `read`); neither of the last two can read variables; a token can be for one project only (`--project`). No users |
 | Hosted for you, billing | Not a goal: Freeway is self-hosted |
 
 Where Freeway is already ahead: one binary with no account, runs on your own machine at no cost, a process runtime that needs no container engine, and it reads a Railway project as it is.
@@ -105,7 +105,7 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [x] Health check for non-HTTP container services: a connection that must be kept open, no request sent (REAL-19).
 - [ ] More templates: mysql, mongodb, minio.
 - [x] Roles: read-only and deploy-only tokens (`freeway token create NAME --role read|deploy`). The check is one function over method and path that refuses what it does not know; the last token that may do everything cannot be revoked.
-- [ ] Tokens scoped to one project.
+- [x] Tokens scoped to one project: `freeway token create NAME --project P [--role R]`. Such a token sees and changes only that project, cannot make projects or manage tokens, and goes when the project is deleted. Paths with percent-encoding are refused to every limited token, so a name cannot read one way to the check and another way to the handler.
 - [ ] Metrics per service (requests, status codes, CPU, memory) in the dashboard.
 - [x] Cron services and one-off commands (`freeway run`, `freeway cron`).
 - [x] Previews of pull requests: signed `pull_request` webhook events create `pr-<number>` (production's variables copied), build the request's branch, redeploy on push, and remove everything on close; forks, bad branch names and more than 20 previews per project are refused. Tested with a real local git repository and the HTTP route. Not done: delivery from GitHub itself not seen; other services of the project are not deployed into the preview; no comment back on the pull request; GitLab.

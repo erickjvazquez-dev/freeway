@@ -131,13 +131,24 @@ async fn auth(State(st): St, req: Request, next: Next) -> Response {
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "));
     // Tokens are looked up by hash, so the comparison leaks nothing about a near miss.
-    match token.and_then(|t| st.db.token_role(&hash_token(t))) {
-        Some(role) if may(&role, req.method(), req.uri().path()) => next.run(req).await,
-        Some(role) => ApiError(
+    match token.and_then(|t| st.db.token_grant(&hash_token(t))) {
+        Some((role, _)) if !may(&role, req.method(), req.uri().path()) => ApiError(
             StatusCode::FORBIDDEN,
             format!("this token ({role}) may not do that; it takes a token that may do everything"),
         )
         .into_response(),
+        Some((_, Some(project))) if !within(&st, &project, req.method(), req.uri().path()) => {
+            ApiError(
+                StatusCode::FORBIDDEN,
+                "this token is for one project only, and that is outside it".into(),
+            )
+            .into_response()
+        }
+        Some((_, project)) => {
+            let mut req = req;
+            req.extensions_mut().insert(Scope(project));
+            next.run(req).await
+        }
         None => {
             if let Some(ip) = ip {
                 st.logins.failed(ip, now);
@@ -161,6 +172,11 @@ pub fn may(role: &str, method: &axum::http::Method, path: &str) -> bool {
     if role == "admin" {
         return true;
     }
+    // Names and ids never need encoding. A path that uses it could read
+    // differently here than where the request is carried out.
+    if path.contains('%') {
+        return false;
+    }
     let path = path.strip_prefix("/api/v1").unwrap_or(path);
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     let looks =
@@ -175,6 +191,43 @@ pub fn may(role: &str, method: &axum::http::Method, path: &str) -> bool {
         "deploy" => looks || deploys,
         _ => false,
     }
+}
+
+/// The one project the token of this request is for, if it is limited to one.
+#[derive(Clone)]
+pub struct Scope(pub Option<String>);
+
+/// Whether a request is inside the one project a token is for. Everything
+/// that belongs to no project (tokens, new projects) is outside, and so is
+/// anything this function does not know.
+pub fn within(st: &AppState, project_id: &str, method: &axum::http::Method, path: &str) -> bool {
+    // As in `may`: an encoded path could name another project to the handler.
+    if path.contains('%') {
+        return false;
+    }
+    let path = path.strip_prefix("/api/v1").unwrap_or(path);
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let owner = match parts[..] {
+        // The list is cut down to the one project by its handler.
+        ["projects"] => return *method == axum::http::Method::GET,
+        ["projects", key, ..] => st.db.project(key).ok().flatten().map(|p| p.id),
+        ["services", id, ..] => st.db.service(id).ok().flatten().map(|s| s.project_id),
+        ["deployments", id, ..] => st
+            .db
+            .deployment(id)
+            .ok()
+            .flatten()
+            .and_then(|d| st.db.service(&d.service_id).ok().flatten())
+            .map(|s| s.project_id),
+        ["domains", id] => st.db.project_of("domains", id),
+        ["crons", id] => st.db.project_of("crons", id),
+        // A shell's session is a secret handed out when the shell was
+        // opened, and opening it was checked.
+        ["shells", _, "input"] => return true,
+        _ => return false,
+    };
+    // Something that does not exist is answered the same for every token.
+    owner.is_none_or(|owner| owner == project_id)
 }
 
 // Lookups shared by the handlers.
@@ -343,8 +396,12 @@ pub(super) fn start_deployment(
 
 // Projects and environments.
 
-async fn list_projects(State(st): St) -> Res<Vec<Project>> {
-    Ok(Json(st.db.projects()?))
+async fn list_projects(State(st): St, scope: Option<axum::Extension<Scope>>) -> Res<Vec<Project>> {
+    let mut all = st.db.projects()?;
+    if let Some(axum::Extension(Scope(Some(only)))) = scope {
+        all.retain(|p| p.id == only);
+    }
+    Ok(Json(all))
 }
 
 // Tokens.
@@ -358,6 +415,8 @@ struct TokenInput {
     name: String,
     /// `admin` when left out.
     role: Option<String>,
+    /// The one project the token is for, by name or id; all when left out.
+    project: Option<String>,
 }
 
 async fn create_token(State(st): St, Json(input): Json<TokenInput>) -> Res<NewToken> {
@@ -366,15 +425,23 @@ async fn create_token(State(st): St, Json(input): Json<TokenInput>) -> Res<NewTo
     if !ROLES.contains(&role.as_str()) {
         return Err(bad("a token's role is admin, deploy or read"));
     }
+    let only = match input.project.as_deref().filter(|p| !p.is_empty()) {
+        Some(key) => Some(project(&st, key)?),
+        None => None,
+    };
     let token = super::new_token();
-    let id = st
-        .db
-        .insert_token_as(&input.name, &hash_token(&token), &role)?;
+    let id = st.db.insert_token_for(
+        &input.name,
+        &hash_token(&token),
+        &role,
+        only.as_ref().map(|p| p.id.as_str()),
+    )?;
     Ok(Json(NewToken {
         id,
         name: input.name,
         token,
         role,
+        project: only.map(|p| p.name),
     }))
 }
 
@@ -1518,6 +1585,90 @@ pub fn router(st: Arc<AppState>) -> Router {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_token_for_one_project_reaches_nothing_outside_it() {
+        use super::within;
+        use axum::http::Method;
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::server::testing::state(dir.path());
+        let mine = st.db.create_project("mine").unwrap();
+        let other = st.db.create_project("other").unwrap();
+        let env =
+            |p: &crate::model::Project| st.db.environment(&p.id, "production").unwrap().unwrap();
+        let web = crate::server::testing::service(&st, &mine.id, "web");
+        let theirs = crate::server::testing::service(&st, &other.id, "web");
+        let dep = |s: &crate::model::Service, p: &crate::model::Project| {
+            st.db
+                .create_deployment(&s.id, &env(p).id, "upload", None)
+                .unwrap()
+                .id
+        };
+        let (my_dep, their_dep) = (dep(&web, &mine), dep(&theirs, &other));
+        let my_domain = st
+            .db
+            .add_domain(&web.id, &env(&mine).id, "a.example.com")
+            .unwrap()
+            .id;
+        let their_domain = st
+            .db
+            .add_domain(&theirs.id, &env(&other).id, "b.example.com")
+            .unwrap()
+            .id;
+        let their_cron = st
+            .db
+            .add_cron(&theirs.id, &env(&other).id, "* * * * *", "true")
+            .unwrap()
+            .id;
+        let ok = |method: Method, path: String| within(&st, &mine.id, &method, &path);
+
+        // Inside: by name or id, with or without the API prefix.
+        for path in [
+            "/projects/mine".to_string(),
+            format!("/api/v1/projects/{}", mine.id),
+            "/projects/mine/services".into(),
+            format!("/services/{}", web.id),
+            format!("/api/v1/services/{}/variables", web.id),
+            format!("/deployments/{my_dep}/logs"),
+            format!("/domains/{my_domain}"),
+            "/shells/anysession/input".into(),
+        ] {
+            assert!(ok(Method::POST, path.clone()), "{path}");
+        }
+        // The list of projects may be read (its handler cuts it down), not added to.
+        assert!(ok(Method::GET, "/projects".into()));
+        assert!(!ok(Method::POST, "/projects".into()));
+        // Outside: another project and everything in it, tokens, anything unknown.
+        for path in [
+            "/projects/other".to_string(),
+            format!("/projects/{}/services", other.id),
+            format!("/services/{}", theirs.id),
+            format!("/services/{}/shell", theirs.id),
+            format!("/deployments/{their_dep}/redeploy"),
+            format!("/domains/{their_domain}"),
+            format!("/crons/{their_cron}"),
+            "/tokens".into(),
+            "/tokens/abc".into(),
+            "/".into(),
+            "/somethingnew/abc".into(),
+            // Encoded, so that it would read as "other" where it is carried out.
+            "/projects/oth%65r".into(),
+            format!("/services/{}%2Fvariables", theirs.id),
+        ] {
+            assert!(!ok(Method::GET, path.clone()), "{path}");
+            assert!(!ok(Method::DELETE, path.clone()), "{path}");
+        }
+        // What does not exist is left to the handler, which says so to everyone.
+        assert!(ok(Method::GET, "/projects/nosuch".into()));
+        assert!(ok(Method::GET, "/services/nosuch".into()));
+        assert!(ok(Method::GET, "/deployments/nosuch".into()));
+        assert!(ok(Method::DELETE, "/domains/nosuch".into()));
+        assert!(ok(Method::DELETE, "/crons/nosuch".into()));
+        assert_eq!(st.db.project_of("tokens", "x"), None);
+        // An encoded path is refused to a role that is not admin as well.
+        assert!(!super::may("deploy", &Method::GET, "/projects/oth%65r"));
+        assert!(!super::may("read", &Method::GET, "/services/x%2Fvariables"));
+    }
+
     #[test]
     fn what_each_role_may_do() {
         use super::may;

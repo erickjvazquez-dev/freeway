@@ -190,6 +190,10 @@ enum TokenCmd {
         /// last two can read variables)
         #[arg(long, default_value = "admin", value_parser = ["admin", "deploy", "read"])]
         role: String,
+        /// Limit the token to this one project. It cannot see the others,
+        /// make projects, or manage tokens.
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Revoke a token by its id
     Revoke { id: String },
@@ -409,7 +413,11 @@ fn main() {
         Cmd::Environment { name } => cli::environment(name),
         Cmd::Token { cmd } => match cmd {
             TokenCmd::List => cli::token_list(),
-            TokenCmd::Create { name, role } => cli::token_create(name, role),
+            TokenCmd::Create {
+                name,
+                role,
+                project,
+            } => cli::token_create(name, role, project),
             TokenCmd::Revoke { id } => cli::token_revoke(id),
         },
         Cmd::Delete { project, yes } => ctx().and_then(|c| cli::delete(&c, project, yes)),

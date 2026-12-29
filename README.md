@@ -92,7 +92,7 @@ freeway shell                      a shell in a new container of the live build:
 freeway cron [add "0 3 * * *" -- CMD | remove ID]   commands on a schedule (UTC)
 freeway domain [host] [--remove]   show addresses, attach or detach a custom domain
 freeway environment [name]         list environments, or switch (creates it if new)
-freeway token list|create|revoke   manage API tokens (a new token is shown once); --role deploy for CI (look, deploy, roll back), --role read to look only; neither reads variables
+freeway token list|create|revoke   manage API tokens (a new token is shown once); --role deploy for CI (look, deploy, roll back), --role read to look only; neither reads variables; --project P limits a token to one project
 freeway webhook [--remove]         address and secret for deploys on push
 freeway status | list | down | delete [--project] --yes
 ```

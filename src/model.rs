@@ -213,6 +213,9 @@ pub struct TokenInfo {
     /// `admin`, `deploy` or `read`.
     #[serde(default = "admin")]
     pub role: String,
+    /// The name of the one project the token is for; none means all of them.
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 fn admin() -> String {
@@ -227,6 +230,8 @@ pub struct NewToken {
     pub token: String,
     #[serde(default = "admin")]
     pub role: String,
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
