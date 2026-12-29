@@ -142,6 +142,12 @@ inside="$(cd "$WORK/api" && printf 'echo "inside $(hostname) sees $GREETING"\n' 
 echo "$inside" | grep -q "inside $served_from sees hola" && [ -n "$served_from" ] && echo "  ok   a shell with --running is inside the container that serves the app" || { echo "  FAIL shell --running: app on '$served_from', shell said: $inside"; fails=$((fails + 1)); }
 beside="$(cd "$WORK/api" && printf 'echo "beside $(hostname)"\n' | "$FREEWAY" shell 2>&1)"
 echo "$beside" | grep -q "beside $served_from" && { echo "  FAIL a plain shell ran in the serving container"; fails=$((fails + 1)); } || echo "  ok   a plain shell is a container of its own"
+# What such a shell leaves running is stopped with it: nothing stays beside the app.
+left_by_shell() { docker exec "$api_container" sh -c 'n=0; for p in /proc/[0-9]*; do tr "\0" " " < $p/cmdline 2>/dev/null | grep -q "^sleep 311" && n=$((n+1)); done; echo $n'; }
+(cd "$WORK/api" && printf 'sleep 311 &\necho started\n' | "$FREEWAY" shell --running >/dev/null 2>&1) || true
+sleep 2
+lingering="$(left_by_shell)"
+[ "$lingering" = "0" ] && echo "  ok   what a shell in the running container started ends with the shell" || { echo "  FAIL $lingering command(s) left running in the app's container after the shell"; fails=$((fails + 1)); }
 running_before="$(docker inspect "$api_container" --format '{{.State.Running}} {{.RestartCount}}' 2>/dev/null)"
 [ "$running_before" = "true 0" ] && echo "  ok   the app kept running through both" || { echo "  FAIL after the shells, the app's container: '$running_before'"; fails=$((fails + 1)); }
 sleep 2

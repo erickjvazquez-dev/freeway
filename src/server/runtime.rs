@@ -151,6 +151,15 @@ pub struct Launch {
     pub inside: Option<String>,
 }
 
+/// A shell script that stops every process whose environment holds `mark`.
+/// It reads `/proc`, so it needs no `ps` in the image.
+fn sweep(mark: &str) -> String {
+    format!(
+        "for p in /proc/[0-9]*; do tr '\\0' '\\n' < $p/environ 2>/dev/null | grep -qx '{mark}' \
+         && kill -9 ${{p#/proc/}}; done; true"
+    )
+}
+
 /// Add a launch's volume, limits and variables to an engine command. Returns
 /// the private file the variables were written to, to remove afterwards.
 fn with_settings(c: &mut Command, l: &Launch) -> Result<PathBuf, String> {
@@ -734,15 +743,30 @@ impl Runtime {
         if let Some(target) = &l.inside {
             // In the running container itself: its files, its processes, and
             // the variables it was started with.
+            let mark = format!("FREEWAY_SHELL={}", l.dep_id);
             let mut c = Command::new(&self.cli);
             c.arg("exec");
             if input.is_some() {
                 c.arg("-i");
             }
+            // Everything started here carries this mark in its environment.
+            c.args(["-e", &mark]);
             c.args([container_name(target).as_str(), "sh", "-c", command]);
-            return self
+            let ran = self
                 .run_fed_until(c, &l.log, "the command", limit, stop, input)
                 .await;
+            // Ending the client does not end what it started in the
+            // container: whatever still carries the mark is stopped, so a
+            // shell that was cut off leaves nothing running beside the app.
+            let _ = Command::new(&self.cli)
+                .args(["exec", container_name(target).as_str(), "sh", "-c"])
+                .arg(sweep(&mark))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            return ran;
         }
         self.build_is_here(&l.artifact).await?;
         let name = format!("freeway-run-{}", l.dep_id);
@@ -1308,6 +1332,20 @@ mod tests {
             [pair("PATH", "/one\n/two"), pair("https_proxy", "a\nb")]
         );
         assert_eq!(ContainerEnv::plan(&[]), ContainerEnv::default());
+    }
+
+    #[test]
+    fn what_a_shell_left_running_is_found_by_its_mark() {
+        let script = sweep("FREEWAY_SHELL=abc123");
+        // The whole variable must match, not a part of one.
+        assert!(
+            script.contains("grep -qx 'FREEWAY_SHELL=abc123'"),
+            "{script}"
+        );
+        assert!(script.contains("/proc/[0-9]*") && script.contains("$p/environ"));
+        assert!(script.contains("kill -9 ${p#/proc/}"), "{script}");
+        // Finding nothing is not a failure.
+        assert!(script.ends_with("true"));
     }
 
     #[test]
