@@ -3,21 +3,49 @@
 
 use super::{deploy, requests, AppState};
 use crate::model::UsagePoint;
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 /// How long samples are kept.
 pub const KEPT_SECS: i64 = 24 * 3600;
 const EVERY: Duration = Duration::from_secs(60);
+/// So many samples in a row close to the memory limit are worth a warning;
+/// a short peak is not.
+pub const HIGH_FOR: u32 = 5;
+
+/// For each live deployment, how many samples in a row were close to its
+/// memory limit.
+#[derive(Default)]
+pub struct Pressure(HashMap<String, u32>);
+
+impl Pressure {
+    /// Take in a sample. True when it is time to warn, which is once: not
+    /// again until the use has been clearly lower, under four fifths.
+    fn note(&mut self, dep_id: &str, used: u64, limit: u64) -> bool {
+        let n = self.0.entry(dep_id.to_string()).or_default();
+        let share = used as f64 / limit.max(1) as f64;
+        if share >= 0.9 {
+            *n = n.saturating_add(1);
+            return *n == HIGH_FOR;
+        }
+        if share < 0.8 || *n < HIGH_FOR {
+            *n = 0;
+        }
+        false
+    }
+}
 
 /// Record what every live service is using at `now`, and forget samples
 /// older than a day. Returns how many services were recorded.
-pub async fn sample(st: &AppState, now: i64) -> usize {
+pub async fn sample(st: &AppState, now: i64, pressure: &mut Pressure) -> usize {
     let mut recorded = 0;
-    for dep in st
+    let live = st
         .db
         .deployments_with_status(&["active"])
-        .unwrap_or_default()
-    {
+        .unwrap_or_default();
+    pressure
+        .0
+        .retain(|id, _| live.iter().any(|dep| dep.id == *id));
+    for dep in live {
         let Some(usage) = deploy::usage_of(st, &dep.id).await else {
             continue;
         };
@@ -38,12 +66,20 @@ pub async fn sample(st: &AppState, now: i64) -> usize {
         {
             recorded += 1;
         }
+        // Without a limit of its own a service is measured against the whole
+        // machine, which says nothing about the service.
+        let limited =
+            matches!(st.db.service(&dep.service_id), Ok(Some(svc)) if svc.memory_mb.is_some());
+        if limited && pressure.note(&dep.id, usage.memory_bytes, usage.memory_limit_bytes) {
+            st.db.report_memory(&dep.id);
+        }
     }
     let _ = st.db.prune_usage(now - KEPT_SECS);
     recorded
 }
 
 pub async fn run_forever(st: Arc<AppState>) {
+    let mut pressure = Pressure::default();
     loop {
         tokio::time::sleep(EVERY).await;
         let now = crate::server::db::now();
@@ -51,7 +87,7 @@ pub async fn run_forever(st: Arc<AppState>) {
         requests::store(&st, now);
         // Only containers report what they use.
         if st.runtime.is_docker() {
-            sample(&st, now).await;
+            sample(&st, now, &mut pressure).await;
         }
     }
 }
@@ -59,6 +95,26 @@ pub async fn run_forever(st: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_close_to_the_limit_is_told_once_when_it_lasts() {
+        let mut p = Pressure::default();
+        let mut told =
+            |shares: &[u64]| -> Vec<bool> { shares.iter().map(|s| p.note("d", *s, 100)).collect() };
+        // A peak that passes starts the count again.
+        assert_eq!(told(&[95, 95, 95, 95, 85]), [false; 5]);
+        assert_eq!(told(&[90, 91, 99, 95]), [false; 4]);
+        assert_eq!(told(&[90]), [true]);
+        // Hovering around the mark is not told again and again...
+        assert_eq!(told(&[95, 85, 95, 95, 95, 95, 95, 95]), [false; 8]);
+        // ...but a new rise after a real drop is.
+        assert_eq!(
+            told(&[79, 95, 95, 95, 95, 95]),
+            [false, false, false, false, false, true]
+        );
+        assert!(!p.note("other", 95, 100), "each is counted by itself");
+        assert!(!p.note("none", 0, 0));
+    }
 
     #[tokio::test]
     async fn a_service_without_usage_is_skipped_and_old_samples_go() {
@@ -112,7 +168,7 @@ mod tests {
         st.db.add_usage(&svc.id, &env.id, &point(now - 60)).unwrap();
 
         // The test server runs plain processes, which report no usage.
-        assert_eq!(sample(&st, now).await, 0);
+        assert_eq!(sample(&st, now, &mut Pressure::default()).await, 0);
         let kept = st.db.usage_since(&svc.id, &env.id, 0).unwrap();
         assert_eq!(
             kept,

@@ -17,8 +17,12 @@ pub struct Db(Mutex<Connection>, Cipher, StatusEvents);
 /// The status of an event about a backup.
 pub const BACKUP_FAILED: &str = "backup failed";
 
+/// The status of an event about a live deployment close to its memory limit.
+pub const MEMORY_HIGH: &str = "memory high";
+
 /// A deployment that has just failed or crashed: its id and the new status.
-/// Or a backup that failed: its id and `BACKUP_FAILED`.
+/// Or a backup that failed: its id and `BACKUP_FAILED`. Or a deployment that
+/// is running out of memory: its id and `MEMORY_HIGH`.
 pub type StatusEvent = (String, String);
 
 /// Where those are sent. The receiving end waits here until someone takes it,
@@ -1159,6 +1163,11 @@ impl Db {
             "DELETE FROM backup_schedules WHERE service_id=? AND environment_id=?",
             [service_id, env_id],
         )
+    }
+
+    /// Have an alert sent about a live deployment close to its memory limit.
+    pub fn report_memory(&self, id: &str) {
+        let _ = self.2.tx.send((id.to_string(), MEMORY_HIGH.to_string()));
     }
 
     /// Have an alert sent about a backup that failed.

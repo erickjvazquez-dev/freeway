@@ -1,8 +1,9 @@
 //! Tells a web address of a project's when one of its deployments fails, a
-//! running service crashes or a scheduled backup fails.
+//! running service crashes or is about to run out of memory, or a scheduled
+//! backup fails.
 
 use super::{
-    db::{StatusEvent, BACKUP_FAILED},
+    db::{StatusEvent, BACKUP_FAILED, MEMORY_HIGH},
     AppState,
 };
 use serde_json::{json, Value};
@@ -102,6 +103,8 @@ fn about(
         format!("{who} crashed")
     } else if status == BACKUP_FAILED {
         format!("{who}: the scheduled backup failed")
+    } else if status == MEMORY_HIGH {
+        format!("{who} is running out of memory")
     } else {
         format!(
             "{who}: deployment {} failed",
@@ -193,6 +196,21 @@ async fn deliver(
     }
 }
 
+/// How close a deployment is to its limit, from its newest sample.
+fn memory_line(st: &AppState, dep: &crate::model::Deployment) -> Option<String> {
+    let since = super::db::now() - 600;
+    let samples = st
+        .db
+        .usage_since(&dep.service_id, &dep.environment_id, since);
+    let last = samples.ok()?.pop()?;
+    Some(format!(
+        "{} of its {} MiB used, and over 90% for {} minutes. At the limit the app is killed",
+        last.memory_bytes >> 20,
+        last.memory_limit_bytes >> 20,
+        super::metrics::HIGH_FOR
+    ))
+}
+
 /// The address and message for an event, if its project has an address. Looked
 /// up as the event arrives, before anything can be deleted.
 fn prepare(st: &AppState, (id, status): &StatusEvent) -> Option<(String, String, Value)> {
@@ -201,7 +219,12 @@ fn prepare(st: &AppState, (id, status): &StatusEvent) -> Option<(String, String,
         (b.service_id, b.environment_id, None, b.error)
     } else {
         let d = st.db.deployment(id).ok()??;
-        (d.service_id, d.environment_id, Some(d.id), d.error)
+        let error = if status == MEMORY_HIGH {
+            memory_line(st, &d)
+        } else {
+            d.error
+        };
+        (d.service_id, d.environment_id, Some(d.id), error)
     };
     let svc = st.db.service(&service_id).ok()??;
     let env = st.db.environment_by_id(&env_id).ok()??;
@@ -312,6 +335,11 @@ mod tests {
                 "status": "crashed",
                 "error": "the app exited again and again; see its logs",
             })
+        );
+        let memory = about("shop", "production", "web", Some("d1"), MEMORY_HIGH, "x");
+        assert_eq!(
+            memory["content"],
+            "shop/web (production) is running out of memory: x"
         );
         let backup = about("shop", "production", "db", None, BACKUP_FAILED, "disk full");
         assert_eq!(
