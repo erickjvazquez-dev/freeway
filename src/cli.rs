@@ -1393,6 +1393,30 @@ pub fn backup_remove(ctx: &Ctx, id: String) -> Result<()> {
     Ok(())
 }
 
+pub fn backup_upload(ctx: &Ctx, file: PathBuf) -> Result<()> {
+    let from =
+        std::fs::File::open(&file).with_context(|| format!("could not open {}", file.display()))?;
+    let made: crate::model::Backup = ctx.client.send(
+        ctx.client
+            .http
+            .post(format!(
+                "{}/services/{}/backups/upload{}",
+                ctx.client.base,
+                ctx.service()?,
+                ctx.q()
+            ))
+            .timeout(Duration::from_secs(24 * 3600))
+            .body(from),
+    )?;
+    say!(
+        "Uploaded as backup {} ({}). Nothing is restored yet: freeway backup restore {}",
+        made.id,
+        amount(made.size),
+        made.id
+    );
+    Ok(())
+}
+
 pub fn backup_download(ctx: &Ctx, id: String, file: PathBuf) -> Result<()> {
     let mut to = std::fs::OpenOptions::new()
         .write(true)

@@ -263,6 +263,8 @@ enum BackupCmd {
     Restore { id: String },
     /// Save a backup to a file (.tar.gz)
     Download { id: String, file: PathBuf },
+    /// Take a downloaded backup in, from this server or another
+    Upload { file: PathBuf },
     /// Delete a backup
     Remove { id: String },
 }
@@ -545,6 +547,7 @@ fn main() {
             Some(BackupCmd::List) => cli::backup_list(&c),
             Some(BackupCmd::Restore { id }) => cli::backup_restore(&c, id),
             Some(BackupCmd::Download { id, file }) => cli::backup_download(&c, id, file),
+            Some(BackupCmd::Upload { file }) => cli::backup_upload(&c, file),
             Some(BackupCmd::Remove { id }) => cli::backup_remove(&c, id),
         }),
         Cmd::Alerts { cmd } => ctx().and_then(|c| match cmd {

@@ -1500,6 +1500,14 @@ pub async fn stop_service(st: &AppState, service_id: &str, env_id: Option<&str>)
 /// After a server restart: fail deployments that were cut off mid-way and
 /// bring back the ones that were live.
 pub async fn reconcile(st: &Arc<AppState>) {
+    // Uploads that were cut off with the server.
+    if let Ok(left) = std::fs::read_dir(st.cfg.data_dir.join("builds")) {
+        for path in left.flatten().map(|entry| entry.path()) {
+            if path.extension().is_some_and(|e| e == "part") {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
     for dep in st
         .db
         .deployments_with_status(&["queued", "building", "deploying"])

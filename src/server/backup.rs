@@ -23,6 +23,7 @@ const MAX_FAILED: usize = 3;
 static AT_ONCE: Semaphore = Semaphore::const_new(2);
 
 const BY_HAND: &str = "by hand";
+const UPLOADED: &str = "uploaded";
 const ON_SCHEDULE: &str = "on schedule";
 const BEFORE_RESTORE: &str = "before restoring";
 
@@ -83,6 +84,49 @@ pub fn start_due(st: &Arc<AppState>, now: i64) {
     }
 }
 
+fn room_for_one(kept: &[Backup]) -> Result<(), String> {
+    let asked_for = kept
+        .iter()
+        .filter(|b| matches!(b.kind.as_str(), BY_HAND | UPLOADED) && b.state != "failed")
+        .count();
+    if asked_for < MAX_KEPT {
+        return Ok(());
+    }
+    Err(format!(
+        "this service has {MAX_KEPT} backups made by hand or uploaded, which is the most that are kept: remove one first"
+    ))
+}
+
+/// Whether a backup can be uploaded for a service, asked before its data is
+/// sent.
+pub fn check_upload(st: &AppState, svc: &Service, env: &Environment) -> Result<(), String> {
+    check_schedule(st, svc)?;
+    room_for_one(&st.db.backups(&svc.id, &env.id).map_err(es)?)
+}
+
+/// Take a file that was uploaded in as a backup. Nothing is restored yet.
+pub fn take_in(
+    st: &AppState,
+    svc: &Service,
+    env: &Environment,
+    part: &std::path::Path,
+) -> Result<Backup, String> {
+    let size = std::fs::metadata(part).map_err(es)?.len();
+    std::fs::create_dir_all(folder(st, &svc.id)).map_err(es)?;
+    let backup = st
+        .db
+        .add_backup(&svc.id, &env.id, UPLOADED, "running")
+        .map_err(es)?;
+    if let Err(e) = std::fs::rename(part, file(st, &backup)) {
+        forget(st, &backup);
+        return Err(es(e));
+    }
+    st.db.set_backup_size(&backup.id, size).map_err(es)?;
+    finish(st, &backup, "ready", None);
+    let kept = st.db.backup(&backup.id).map_err(es)?;
+    kept.ok_or_else(|| "the service was deleted".into())
+}
+
 /// Start a backup that someone asked for.
 pub fn begin_by_hand(
     st: &Arc<AppState>,
@@ -103,14 +147,8 @@ fn begin(
     if let Some(why) = refusal(st.runtime.is_docker(), svc, &kept) {
         return Err(why.into());
     }
-    let by_hand = kept
-        .iter()
-        .filter(|b| b.kind == BY_HAND && b.state != "failed")
-        .count();
-    if kind == BY_HAND && by_hand >= MAX_KEPT {
-        return Err(format!(
-            "this service has {MAX_KEPT} backups made by hand, which is the most that are kept: remove one first"
-        ));
+    if kind == BY_HAND {
+        room_for_one(&kept)?;
     }
     let backup = st
         .db
@@ -187,7 +225,7 @@ async fn restore(
     let unchanged = |e: String| format!("nothing was changed: {e}");
     let archive = file(st, backup);
     let checked = archive.clone();
-    tokio::task::spawn_blocking(move || runtime::check_archive(&checked))
+    tokio::task::spawn_blocking(move || runtime::check_archive(&checked, false))
         .await
         .map_err(es)?
         .map_err(unchanged)?;
@@ -766,6 +804,41 @@ mod tests {
             .is_empty());
         assert_eq!(st.db.delete_backup_schedule(&svc.id, &env.id).unwrap(), 1);
         assert!(st.db.backup_schedules(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_uploaded_file_becomes_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = testing::state(dir.path());
+        let (svc, env) = with_volume(&st);
+        let part = dir.path().join("u.part");
+        std::fs::write(&part, "12345").unwrap();
+        let made = take_in(&st, &svc, &env, &part).unwrap();
+        assert_eq!(
+            (made.kind.as_str(), made.state.as_str(), made.size),
+            (UPLOADED, "ready", 5)
+        );
+        assert_eq!(std::fs::read(file(&st, &made)).unwrap(), b"12345");
+        assert!(!part.exists());
+        assert!(take_in(&st, &svc, &env, &part).is_err(), "no such file");
+        assert_eq!(st.db.backups(&svc.id, &env.id).unwrap(), [made]);
+
+        // They count with those made by hand, and a failed one does not.
+        let kept = |kind: &str, state: &str, n: usize| -> Vec<Backup> {
+            let one = |_| st.db.add_backup(&svc.id, &env.id, kind, state).unwrap();
+            (0..n).map(one).collect()
+        };
+        let mut all = kept(UPLOADED, "ready", 10);
+        all.extend(kept(BY_HAND, "ready", 9));
+        all.extend(kept(BY_HAND, "failed", 3));
+        all.extend(kept(ON_SCHEDULE, "ready", 30));
+        assert!(room_for_one(&all).is_ok());
+        all.extend(kept(BY_HAND, "ready", 1));
+        assert!(room_for_one(&all).unwrap_err().contains("remove one"));
+        // This server runs apps as processes.
+        assert!(check_upload(&st, &svc, &env)
+            .unwrap_err()
+            .contains("docker"));
     }
 
     #[test]

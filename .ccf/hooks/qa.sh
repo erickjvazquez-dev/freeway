@@ -164,6 +164,14 @@ said="$(kept "get v") $(kept "exists later")"
 (cd "$WORK/store" && "$FREEWAY" backup restore "$backup" && "$FREEWAY" backup download "$backup" b.tar.gz) >"$WORK/restore3.log" 2>&1
 said="$(cd "$WORK/store" && tar -tzf b.tar.gz 2>&1)"
 grep -q dump.rdb <<<"$said" && echo "  ok   a backup can be downloaded" || { echo "  FAIL the download: $said"; cat "$WORK/restore3.log"; fails=$((fails + 1)); }
+kept "set v 9" >/dev/null
+said="$(cd "$WORK/store" && "$FREEWAY" backup upload b.tar.gz 2>&1)"
+backup="$(sed -n 's/^Uploaded as backup \([0-9a-f]*\).*/\1/p' <<<"$said")"
+(cd "$WORK/store" && "$FREEWAY" backup restore "${backup:-none}") >"$WORK/restore4.log" 2>&1
+[ "$(kept "get v")" = 42 ] && echo "  ok   and uploaded and restored" || { echo "  FAIL the upload: $said"; cat "$WORK/restore4.log"; fails=$((fails + 1)); }
+(cd "$WORK/store" && mkdir -p etc && echo x >etc/passwd && tar -czf bad.tar.gz etc)
+said="$(cd "$WORK/store" && "$FREEWAY" backup upload bad.tar.gz 2>&1)"
+grep -q "not a backup made by freeway" <<<"$said" && echo "  ok   any other archive is refused" || { echo "  FAIL a foreign archive: $said"; fails=$((fails + 1)); }
 (cd "$WORK/store" && "$FREEWAY" set --start 'exit 7' >/dev/null && "$FREEWAY" deploy >"$WORK/store3.log" 2>&1; echo $? >"$WORK/store3.exit") &
 broken=$!
 

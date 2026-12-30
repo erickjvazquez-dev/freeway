@@ -319,6 +319,33 @@ fn queue_has_room(st: &AppState, svc: &Service, env: &Environment) -> Result<(),
     Ok(())
 }
 
+/// The file an upload is stored in while it arrives. It is removed unless it
+/// is kept, also when the client goes away and the request is dropped.
+struct Part(Option<PathBuf>);
+
+impl Part {
+    fn new(st: &AppState) -> Self {
+        let name = format!("{}.part", db::new_id());
+        Part(Some(st.cfg.data_dir.join("builds").join(name)))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.0.as_deref().unwrap_or(std::path::Path::new(""))
+    }
+
+    fn keep(mut self) -> PathBuf {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Write an upload to disk as it arrives, so its size never sits in memory.
 /// Refuses anything over `limit` bytes or that is not a gzip stream.
 async fn store_upload(body: Body, part: &std::path::Path, limit: u64) -> Result<(), ApiError> {
@@ -1390,23 +1417,16 @@ async fn upload_service(
     }
     // Refused before the body is read, so a full queue costs nothing.
     queue_has_room(&st, &svc, &env)?;
-    let part = st
-        .cfg
-        .data_dir
-        .join("builds")
-        .join(format!("{}.part", db::new_id()));
+    let part = Part::new(&st);
     let limit = (st.cfg.max_upload_mb as u64) * 1024 * 1024;
-    if let Err(refused) = store_upload(body, &part, limit).await {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(refused);
-    }
+    store_upload(body, part.path(), limit).await?;
     Ok(Json(start_deployment(
         &st,
         &svc,
         &env,
         "upload",
         None,
-        Some(part),
+        Some(part.keep()),
     )?))
 }
 
@@ -1693,6 +1713,30 @@ fn known_backup(st: &AppState, id: &str) -> Result<Backup, ApiError> {
     st.db.backup(id)?.ok_or_else(|| missing("backup"))
 }
 
+/// Take in a backup that was downloaded, from this server or another. There
+/// is no limit on its size: a volume can be of any size, and only an admin
+/// token gets here.
+async fn upload_backup(
+    State(st): St,
+    Path(id): Path<String>,
+    Query(q): Query<EnvQuery>,
+    body: Body,
+) -> Res<Backup> {
+    let svc = service(&st, &id)?;
+    let env = environment(&st, &svc.project_id, &q)?;
+    let conflict = |e| ApiError(StatusCode::CONFLICT, e);
+    backup::check_upload(&st, &svc, &env).map_err(conflict)?;
+    let part = Part::new(&st);
+    store_upload(body, part.path(), u64::MAX).await?;
+    let path = part.path().to_path_buf();
+    tokio::task::spawn_blocking(move || runtime::check_archive(&path, true))
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .map_err(bad)?;
+    let made = backup::take_in(&st, &svc, &env, part.path());
+    Ok(Json(made.map_err(conflict)?))
+}
+
 async fn restore_backup(State(st): St, Path(id): Path<String>) -> Res<Value> {
     let kept = known_backup(&st, &id)?;
     backup::begin_restore(&st, &kept).map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
@@ -1813,6 +1857,7 @@ pub fn router(st: Arc<AppState>) -> Router {
                 .put(set_backup_schedule)
                 .delete(delete_backup_schedule),
         )
+        .route("/services/{id}/backups/upload", post(upload_backup))
         .route("/backups/{id}", delete(delete_backup))
         .route("/backups/{id}/restore", post(restore_backup))
         .route("/backups/{id}/download", get(download_backup))

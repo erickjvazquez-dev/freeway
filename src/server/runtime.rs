@@ -1335,18 +1335,48 @@ fn read_archive(path: &Path) -> std::io::Result<impl std::io::Read> {
 }
 
 /// Read an archive to its end, which finds one that is cut off or damaged.
-pub fn check_archive(path: &Path) -> Result<(), String> {
+/// One that was not made on this server is looked at more closely.
+pub fn check_archive(path: &Path, foreign: bool) -> Result<(), String> {
     let bad = |e: std::io::Error| format!("the backup's file cannot be read: {e}");
     let mut files = tar::Archive::new(read_archive(path).map_err(bad)?);
     let mut any = false;
     for entry in files.entries().map_err(bad)? {
-        std::io::copy(&mut entry.map_err(bad)?, &mut std::io::sink()).map_err(bad)?;
+        let mut entry = entry.map_err(bad)?;
+        if foreign {
+            check_entry(&entry)?;
+        }
+        std::io::copy(&mut entry, &mut std::io::sink()).map_err(bad)?;
         any = true;
     }
     // The checksum is after the last file.
     std::io::copy(&mut files.into_inner(), &mut std::io::sink()).map_err(bad)?;
     any.then_some(())
         .ok_or_else(|| "the backup's file is empty".into())
+}
+
+/// Whether something in an archive belongs in a volume: under its folder, and
+/// not a device. A link may point anywhere, as it means nothing outside the
+/// app's container.
+fn check_entry(entry: &tar::Entry<impl std::io::Read>) -> Result<(), String> {
+    let kind = entry.header().entry_type();
+    if kind.is_pax_global_extensions() {
+        return Ok(());
+    }
+    let folder = VOLUME_AT.trim_start_matches('/').as_bytes();
+    let inside = |path: &[u8]| {
+        let mut parts = path.split(|b| *b == b'/');
+        parts.next() == Some(folder) && parts.all(|part| part != b"..")
+    };
+    let path = entry.path_bytes();
+    let is_folder_itself = path.strip_suffix(b"/").unwrap_or(&path) == folder;
+    let linked = entry.link_name_bytes().filter(|_| kind.is_hard_link());
+    let fits = inside(&path)
+        && linked.is_none_or(|to| inside(&to))
+        && !kind.is_block_special()
+        && !kind.is_character_special()
+        && (!is_folder_itself || kind.is_dir());
+    fits.then_some(())
+        .ok_or_else(|| "this is not a backup made by freeway".into())
 }
 
 fn copy_in(cli: &str, container: &str, from: &Path) -> Result<(), String> {
@@ -1562,7 +1592,7 @@ mod tests {
         let size = write_archive(&mut packed.as_slice(), &at("good")).unwrap();
         let good = std::fs::read(at("good")).unwrap();
         assert_eq!(good.len() as u64, size);
-        check_archive(&at("good")).unwrap();
+        check_archive(&at("good"), true).unwrap();
         // An existing backup is never written over.
         assert!(write_archive(&mut packed.as_slice(), &at("good")).is_err());
 
@@ -1575,8 +1605,56 @@ mod tests {
         std::fs::write(at("text"), "not an archive").unwrap();
         write_archive(&mut [0u8; 1024].as_slice(), &at("empty")).unwrap();
         for bad in ["cut", "half", "flipped", "text", "empty", "missing"] {
-            assert!(check_archive(&at(bad)).is_err(), "{bad}");
+            assert!(check_archive(&at(bad), false).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_foreign_archive_holds_only_what_belongs_in_a_volume() {
+        use tar::EntryType as T;
+        let dir = tempfile::tempdir().unwrap();
+        let check = |kind: T, name: &str, link: &str, foreign: bool| {
+            let mut head = tar::Header::new_gnu();
+            head.set_entry_type(kind);
+            // Written as is: the library refuses to make a bad path.
+            head.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+            head.as_mut_bytes()[157..157 + link.len()].copy_from_slice(link.as_bytes());
+            head.set_size(0);
+            head.set_mode(0o600);
+            head.set_cksum();
+            let mut files = tar::Builder::new(Vec::new());
+            files.append(&head, std::io::empty()).unwrap();
+            let path = dir.path().join(crate::server::db::new_id());
+            write_archive(&mut files.into_inner().unwrap().as_slice(), &path).unwrap();
+            check_archive(&path, foreign)
+        };
+        for (kind, name, link) in [
+            (T::Directory, "freeway-volume/", ""),
+            (T::Directory, "freeway-volume", ""),
+            (T::Regular, "freeway-volume/a..b", ""),
+            (T::Symlink, "freeway-volume/l", "/etc/passwd"),
+            (T::Link, "freeway-volume/h", "freeway-volume/a"),
+            (T::Fifo, "freeway-volume/p", ""),
+        ] {
+            assert_eq!(check(kind, name, link, true), Ok(()), "{name}");
+        }
+        for (kind, name, link) in [
+            (T::Regular, "etc/passwd", ""),
+            (T::Regular, "/freeway-volume/a", ""),
+            (T::Regular, "freeway-volume/../etc/passwd", ""),
+            (T::Regular, "freeway-volume/a/..", ""),
+            (T::Regular, "freeway-volumes/a", ""),
+            (T::Symlink, "freeway-volume", "/etc"),
+            (T::Regular, "freeway-volume", ""),
+            (T::Link, "freeway-volume/h", "etc/shadow"),
+            (T::Link, "freeway-volume/h", "freeway-volume/../etc/shadow"),
+            (T::Block, "freeway-volume/d", ""),
+            (T::Char, "freeway-volume/d", ""),
+        ] {
+            assert!(check(kind, name, link, true).is_err(), "{name} {link}");
+        }
+        // What this server saved itself it can always put back.
+        assert_eq!(check(T::Char, "freeway-volume/d", "", false), Ok(()));
     }
 
     #[test]

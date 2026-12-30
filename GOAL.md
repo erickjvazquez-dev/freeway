@@ -129,7 +129,8 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [x] Alerts: `freeway alerts set URL` (one address a project) is POSTed to when a deployment fails or a service crashes for good. Tested with receivers on this machine: unit tests (once per change, message shape, three tries, no redirect, sealed, permissions) and end to end (a failed deploy and a crash on server restart give one message each; a successful deploy and a removed address give none). A message waiting for its next try holds up no other, and what is being deleted raises no alert (unit tests; the deletion was not reproduced on a running server). The crash after repeated exits is tested through `app_exited` in a unit test, not end to end. On real containers (2026-12-30): a good deploy gave no message, a failed one and an app that kept exiting one each, the last 7 s after it broke. Not tested: Slack or Discord themselves, an HTTPS receiver, the waits of 5 and 30 s at their real length. Messages waiting to be retried are lost if the server stops.
 - [x] Volume backups: `freeway backup`, `list`, `restore`, `download`, `remove`. Tried on postgres, mysql, mongodb and redis.
 - [x] Volume backups on a schedule, with a number to keep, catching up after the server was off, and an alert when one fails.
-- [ ] Volume backups, next steps: restoring a downloaded file; a page in the dashboard; the process runtime.
+- [x] A downloaded backup can be uploaded and restored, also on another server.
+- [ ] Volume backups, next steps: a page in the dashboard; the process runtime.
 - [ ] More than one machine.
 - [ ] Release binaries and an install script.
 
