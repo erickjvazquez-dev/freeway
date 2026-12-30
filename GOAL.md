@@ -130,7 +130,8 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [x] Volume backups: `freeway backup`, `list`, `restore`, `download`, `remove`. Tried on postgres, mysql, mongodb and redis.
 - [x] Volume backups on a schedule, with a number to keep, catching up after the server was off, and an alert when one fails.
 - [x] A downloaded backup can be uploaded and restored, also on another server.
-- [ ] Volume backups, next steps: a page in the dashboard; the process runtime.
+- [x] Backups in the dashboard: make, restore, download, upload, delete and schedule.
+- [ ] Volume backups, next steps: the process runtime.
 - [ ] More than one machine.
 - [ ] Release binaries and an install script.
 

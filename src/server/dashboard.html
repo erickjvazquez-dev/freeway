@@ -35,10 +35,15 @@
   button.btn.quiet { background:transparent; color:var(--ink); border:1px solid var(--line); }
   button:disabled { opacity:.5; cursor:default; }
   .pill { font-size:.78rem; padding:.1rem .5rem; border-radius:99px; border:1px solid currentColor; white-space:nowrap; }
-  .active { color:var(--ok); } .failed, .crashed { color:var(--bad); } .building, .deploying, .queued { color:var(--warn); } .removed, .none { color:var(--dim); }
+  .active, .ready { color:var(--ok); } .running, .restoring, .starting { color:var(--warn); } .failed, .crashed { color:var(--bad); } .building, .deploying, .queued { color:var(--warn); } .removed, .none { color:var(--dim); }
   pre { background:#12110f; color:#e6e3dc; padding:.8rem; border-radius:8px; overflow:auto; max-height:26rem; font:12.5px/1.45 ui-monospace, Consolas, monospace; white-space:pre-wrap; word-break:break-word; margin:.5rem 0 0; }
   table { width:100%; border-collapse:collapse; }
   td { padding:.3rem .4rem .3rem 0; border-top:1px solid var(--line); vertical-align:middle; word-break:break-all; }
+  /* On a narrow screen a row's cells go below each other instead of being squeezed. */
+  @media (max-width: 40rem) {
+    .lines tr { display:flex; flex-wrap:wrap; column-gap:.8rem; border-top:1px solid var(--line); padding:.35rem 0; }
+    .lines td { border:0; padding:.1rem 0; word-break:normal; overflow-wrap:anywhere; } .lines td:empty { display:none; }
+  }
   code { font:13px ui-monospace, Consolas, monospace; }
   #error { color:var(--bad); min-height:1.3em; margin:.4rem 0; }
 </style>
@@ -70,16 +75,18 @@ function el(tag, props, ...kids) {
 }
 function show(...kids) { view.replaceChildren(...kids.flat().filter(k => k != null && k !== false)); }
 function fail(e) { errorBox.textContent = e ? String(e.message || e) : ""; }
-async function api(method, path, body) {
+// A file is sent as it is, anything else as JSON.
+async function ask(method, path, body) {
+  const file = body instanceof Blob;
   const res = await fetch("/api/v1" + path, {
-    method, headers: { Authorization: "Bearer " + token, ...(body ? { "Content-Type": "application/json" } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
+    method, headers: { Authorization: "Bearer " + token, ...(body && !file ? { "Content-Type": "application/json" } : {}) },
+    body: body && !file ? JSON.stringify(body) : body,
   });
   if (res.status === 401) { signOut(); throw new Error("That token was not accepted."); }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || "Request failed (" + res.status + ")");
-  return data;
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "Request failed (" + res.status + ")");
+  return res;
 }
+async function api(method, path, body) { return (await ask(method, path, body)).json().catch(() => ({})); }
 const q = () => "?environment=" + encodeURIComponent(envName);
 function act(fn) { return async (ev) => { ev && ev.preventDefault && ev.preventDefault(); fail(); try { await fn(ev); } catch (e) { fail(e); } }; }
 function pill(status) { return el("span", { class: "pill " + (status || "none") }, status || "not deployed"); }
@@ -187,6 +194,64 @@ function requestsCard(rows) {
         el("table", null, el("tr", null, el("th", null, "Time"), el("th", null, "Requests"), el("th", null, "4xx"), el("th", null, "5xx"), el("th", null, "Average")),
           busy.map((p) => el("tr", null, el("td", null, clock(p.at)), el("td", null, String(p.requests)), el("td", null, String(p.client)), el("td", null, String(p.server)), el("td", null, ms(mean(p)))))))),
   ];
+}
+// The backups of a service's volume. The card looks after itself: it is
+// drawn again while one is being made or restored, and the page is not.
+function backupsCard(id) {
+  const at = "/services/" + id + "/backups", box = el("div", { class: "card", id: "backups" });
+  const cron = el("input", { placeholder: "0 3 * * *", "aria-label": "Backup schedule" });
+  const keep = el("input", { type: "number", min: 1, max: 60, value: 7, style: "width:5rem", "aria-label": "Backups to keep" });
+  const file = el("input", { type: "file", accept: ".gz", hidden: true, "aria-label": "Backup file", onchange: act(async () => {
+    const chosen = file.files[0]; file.value = "";
+    if (!chosen) return;
+    said.textContent = "Uploading " + chosen.name + "…";
+    try { await api("POST", at + "/upload" + q(), chosen); } finally { said.textContent = ""; }
+    await draw();
+  }) });
+  const said = el("span", { class: "dim", role: "status" }), list = el("div"), plan = el("div", { class: "row", style: "margin-top:.6rem" });
+  const link = (label, about, fn) => el("button", { class: "link", style: "margin-left:.8rem", "aria-label": label + " " + about, onclick: act(async (ev) => {
+    const b = ev.currentTarget; b.disabled = true;
+    try { await fn(); } finally { b.disabled = false; }
+  }) }, label);
+  const save = async (b) => {
+    const url = URL.createObjectURL(await (await ask("GET", "/backups/" + b.id + "/download")).blob());
+    el("a", { href: url, download: b.id + ".tar.gz" }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  };
+  let due = null;
+  const draw = async () => {
+    const [kept, set] = await Promise.all([api("GET", at + q()), api("GET", at + "/schedule" + q())]);
+    const busy = kept.some((b) => ["running", "restoring", "starting"].includes(b.state));
+    make.disabled = busy;
+    plan.replaceChildren(...(set ? [
+      el("span", { class: "grow" }, "On schedule: ", el("code", null, set.schedule), " (UTC), keeping " + set.keep),
+      el("button", { class: "btn quiet", onclick: act(async () => { await api("DELETE", at + "/schedule" + q()); await draw(); }) }, "Turn off"),
+    ] : [el("form", { class: "row", onsubmit: act(async () => {
+      await api("PUT", at + "/schedule" + q(), { schedule: cron.value.trim(), keep: Number(keep.value) }); await draw();
+    }) }, el("span", { class: "dim" }, "Schedule (UTC)"), cron, el("span", { class: "dim" }, "keep"), keep, el("button", { class: "btn quiet" }, "Set"))]));
+    list.replaceChildren(kept.length ? el("table", { class: "lines" }, kept.map((b) => el("tr", null,
+      el("td", null, when(b.created_at)), el("td", null, pill(b.state)), el("td", { class: "dim" }, b.state === "failed" ? "" : amount(b.size)),
+      el("td", { class: "dim" }, b.kind + (b.error ? ": " + b.error : "")),
+      el("td", { style: "text-align:right;white-space:nowrap" }, busy ? null : [
+        b.state === "ready" ? link("Restore", b.id, async () => {
+          if (!confirm("Put back the data of " + when(b.created_at) + "? What is there now is backed up first, and the service is restarted.")) return;
+          await api("POST", "/backups/" + b.id + "/restore"); await draw();
+        }) : null,
+        b.state === "ready" ? link("Download", b.id, () => save(b)) : null,
+        link("Delete", b.id, async () => {
+          if (!confirm("Delete the backup of " + when(b.created_at) + "? This cannot be undone.")) return;
+          await api("DELETE", "/backups/" + b.id); await draw();
+        })].filter(Boolean))))) : el("span", { class: "dim" }, "None yet."));
+    clearTimeout(due);
+    if (busy) due = setTimeout(() => { if (box.isConnected) draw().catch(fail); }, 1000);
+  };
+  const make = el("button", { class: "btn", onclick: act(async () => { await api("POST", at + q()); await draw(); }) }, "Back up now");
+  box.append(
+    el("div", { class: "row" }, make, el("button", { class: "btn quiet", onclick: () => file.click() }, "Upload a backup"), file, said),
+    el("p", { class: "dim" }, "The service is stopped while its volume is copied; requests wait. Backups are on the server's own disk: download the ones you cannot lose."),
+    list, plan);
+  draw().catch(fail);
+  return [el("h2", null, "Backups"), box];
 }
 function when(ts) { return ts ? new Date(ts * 1000).toLocaleString() : ""; }
 function stopTimer() { watching++; if (timer) { clearInterval(timer); timer = null; } }
@@ -318,9 +383,10 @@ async function serviceView(id) {
       setting("Port", "port", svc.port, "8080 (containers)"),
       setting("Health check path", "healthcheck_path", svc.healthcheck_path, "/health"),
       setting("Volume path", "volume_path", svc.volume_path, "/data")),
+    svc.volume_path ? backupsCard(id) : null,
     el("h2", null, "Deployments"),
     el("div", { class: "card" },
-      deps.length ? el("table", null, deps.slice(0, 10).map(d => el("tr", null,
+      deps.length ? el("table", { class: "lines" }, deps.slice(0, 10).map(d => el("tr", null,
         el("td", null, el("code", null, d.id)), el("td", null, pill(d.status)), el("td", { class: "dim" }, when(d.created_at)),
         el("td", { class: "dim" }, d.error || ""),
         el("td", { style: "text-align:right" }, d.artifact && d.status !== "active" ? el("button", { class: "link", onclick: act(async () => { await api("POST", "/deployments/" + d.id + "/redeploy"); route(); }) }, "Roll back to this") : null)))) :

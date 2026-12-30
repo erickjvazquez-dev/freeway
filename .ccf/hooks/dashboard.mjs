@@ -2,7 +2,7 @@
 // data, raises no script errors, and shows hostile text as text.
 // Usage: node dashboard.mjs <browser.exe> <api-url> <token> <scratch-dir>
 import { spawn } from "node:child_process";
-import { appendFileSync, openSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 const [exe, base, token, scratch] = process.argv.slice(2);
 const port = 9300 + Math.floor(Math.random() * 500);
 const flags = ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${scratch}/browser-profile`, "--window-size=1100,1400"];
@@ -142,6 +142,62 @@ try {
     const rows = (await ev("[...document.querySelectorAll('#requests details tr')].map((r) => [...r.cells].slice(1).map((c) => c.textContent).join('|'))")) || [];
     expect(JSON.stringify(rows) === JSON.stringify(["Requests|4xx|5xx|Average", "10|2|1|5.0 ms", "20|1|0|10 ms", "5|0|0|4.0 ms"]), "the same minutes are available as a table");
   }
+  // Backups. This server runs plain processes and makes none, so they are
+  // written into its database and folder.
+  if (sqlite) {
+    expect(!(await text()).includes("Backups"), "a service without a volume has no backups card");
+    const db = new sqlite.DatabaseSync(`${scratch}/data/freeway.db`);
+    const svc = db.prepare("SELECT id FROM services").get().id, env = db.prepare("SELECT id FROM environments").get().id;
+    db.prepare("UPDATE services SET volume_path='/data'").run();
+    const add = db.prepare("INSERT INTO backups(id,service_id,environment_id,created_at,size,kind,state,error) VALUES(?,?,?,?,?,?,?,?)");
+    const now = Math.floor(Date.now() / 1000);
+    add.run("aaaaaaaaaaaa", svc, env, now - 200, 1234567, "by hand", "ready", null);
+    add.run("bbbbbbbbbbbb", svc, env, now - 100, 0, "on schedule", "failed", "<b>disk full</b>");
+    add.run("cccccccccccc", svc, env, now, 0, "by hand", "running", null);
+    mkdirSync(`${scratch}/data/backups/${svc}`, { recursive: true });
+    writeFileSync(`${scratch}/data/backups/${svc}/aaaaaaaaaaaa.tar.gz`, "a backup's data");
+    await ev("route()");
+    expect(await until("1.2 MB"), "a service with a volume lists its backups");
+    const card = () => ev("document.querySelector('#backups')?.innerText || ''");
+    expect((await card()).includes("on schedule: <b>disk full</b>"), "with why one failed, markup as text");
+    const buttons = () => ev("[...document.querySelectorAll('#backups table button')].map((b) => b.getAttribute('aria-label')).join()");
+    expect((await buttons()) === "" && (await ev("document.querySelector('#backups .btn').disabled")), "while one is being made no other can be started");
+    db.prepare("UPDATE backups SET state='ready', size=5 WHERE id='cccccccccccc'").run();
+    for (let i = 0; i < 40 && !(await buttons()); i++) await sleep(100);
+    expect((await buttons()) === "Restore cccccccccccc,Download cccccccccccc,Delete cccccccccccc,Delete bbbbbbbbbbbb,Restore aaaaaaaaaaaa,Download aaaaaaaaaaaa,Delete aaaaaaaaaaaa", "it shows by itself when that is done, and a failed one can only be deleted");
+    const press = (label) => ev(`document.querySelector('#backups [aria-label="${label}"]').click()`);
+    await ev("window.confirm = (t) => { window.__asked = t; return false; }");
+    await press("Delete aaaaaaaaaaaa"); await press("Restore aaaaaaaaaaaa"); await sleep(300);
+    expect((await ev("window.__asked")).startsWith("Put back the data") && (await buttons()).includes("Delete aaaaaaaaaaaa"), "deleting and restoring ask first, and no means no");
+    await ev("window.__saved = null; URL.createObjectURL = (b) => { b.text().then((t) => window.__saved = t); return 'about:blank#'; }; HTMLAnchorElement.prototype.click = function () { window.__name = this.download; }");
+    await press("Download aaaaaaaaaaaa");
+    for (let i = 0; i < 30 && !(await ev("window.__saved")); i++) await sleep(100);
+    expect((await ev("window.__saved")) === "a backup's data" && (await ev("window.__name")) === "aaaaaaaaaaaa.tar.gz", "a backup is downloaded whole, under its own name");
+    await ev("window.confirm = () => true");
+    await press("Delete aaaaaaaaaaaa");
+    for (let i = 0; i < 30 && (await buttons()).includes("aaaaaaaaaaaa"); i++) await sleep(100);
+    expect(!(await buttons()).includes("aaaaaaaaaaaa") && !existsSync(`${scratch}/data/backups/${svc}/aaaaaaaaaaaa.tar.gz`), "a deleted one is gone from the list and the disk");
+    problems.length = 0;
+    await ev("document.querySelector('#backups .btn').click()");
+    let said = "";
+    for (let i = 0; i < 30 && !said; i++) { await sleep(100); said = await ev("document.querySelector('#error').textContent"); }
+    expect(said.includes("docker runtime"), "a refusal is shown in the server's words");
+    problems.length = 0; // The refusal is logged by the browser as a failed request.
+    db.prepare("INSERT INTO backup_schedules(service_id,environment_id,schedule,keep,last_run) VALUES(?,?,?,?,?)").run(svc, env, "0 3 * * *", 7, now);
+    db.close();
+    await ev("route()");
+    expect(await until("On schedule: 0 3 * * * (UTC), keeping 7"), "the schedule is shown");
+    await ev("[...document.querySelectorAll('#backups button')].find((b) => b.textContent === 'Turn off').click()");
+    for (let i = 0; i < 30 && (await card()).includes("On schedule"); i++) await sleep(100);
+    expect(!(await card()).includes("On schedule") && (await ev("!!document.querySelector('[aria-label=\"Backup schedule\"]')")), "and can be turned off, which offers to set one");
+  }
+  // On a phone: no cell so narrow that its text stands on end, and nothing to scroll sideways for.
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 800, deviceScaleFactor: 1, mobile: false });
+  await sleep(200);
+  const tall = await ev("[...document.querySelectorAll('.lines td')].filter((c) => c.offsetHeight > 60).length");
+  const cells = await ev("document.querySelectorAll('.lines td').length");
+  expect(cells > 4 && tall === 0, `the lists can be read on a narrow screen (${tall} of ${cells} cells squeezed)`);
+  expect(await ev("document.documentElement.scrollWidth <= innerWidth"), "and the page is no wider than the screen");
   expect(problems.length === 0, "no script errors" + (problems.length ? ": " + problems.join("; ") : ""));
   ws.close();
 } catch (e) {
