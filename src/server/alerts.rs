@@ -515,12 +515,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reason_never_names_the_address() {
-        // A port that was free a moment ago: nothing listens there.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let (_held, port) = crate::server::testing::silent_port();
         let url = format!("http://127.0.0.1:{port}/s3cret");
         let why = send(&client().unwrap(), &url, &json!({}))
             .await

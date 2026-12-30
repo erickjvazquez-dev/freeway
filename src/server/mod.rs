@@ -641,6 +641,15 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 pub mod testing {
     use super::*;
 
+    /// A port nothing answers on, for as long as the socket is kept. Merely
+    /// freeing one lets another test running at the same time have it.
+    pub fn silent_port() -> (tokio::net::TcpSocket, u16) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        (socket, port)
+    }
+
     /// A server state on a fresh data folder (process runtime, nothing listening).
     pub fn state(dir: &std::path::Path) -> Arc<AppState> {
         state_from(config(dir))

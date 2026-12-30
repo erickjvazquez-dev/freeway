@@ -1287,12 +1287,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::IM_A_TEAPOT);
 
-        // A route whose app is gone: bind a port, then close it.
-        let dead = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // A route whose app is gone.
+        let (_held, dead) = crate::server::testing::silent_port();
         st.routes.write().unwrap().insert("dead.test".into(), dead);
         let (status, _, body) = through(
             &st,
@@ -1408,11 +1404,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let st = crate::server::testing::state(dir.path());
         let app = deployed(&st, "web", upstream().await, "active");
-        let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let (_held, dead_port) = crate::server::testing::silent_port();
         let dead = deployed(&st, "dead", dead_port, "active");
 
         for (host, path, want) in [
