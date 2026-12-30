@@ -81,6 +81,11 @@ impl Activity {
     }
 }
 
+/// Whether a service is one that sleeps when idle.
+pub fn may_sleep(svc: &Service) -> bool {
+    svc.sleep_after.is_some_and(|minutes| minutes > 0) && svc.tcp_port.is_none()
+}
+
 /// Whether a service that has been idle this long should be asleep. A
 /// service reached on a public port is never put to sleep: a connection
 /// there is not a request the proxy sees, so nothing would wake it.
@@ -175,19 +180,36 @@ pub async fn wake(st: &Arc<AppState>, dep_id: &str) -> Result<(), String> {
         "asleep" => {}
         _ => return Err(gone()),
     }
-    let (Some(port), Ok(Some(svc))) = (dep.host_port, st.db.service(&dep.service_id)) else {
+    start_again(st, &dep, "==> Waking for a request").await
+}
+
+/// Start a stopped deployment, saying why in its log, and mark it active once
+/// it answers. The caller holds the service's lock.
+pub async fn start_again(st: &Arc<AppState>, dep: &Deployment, why: &str) -> Result<(), String> {
+    let gone = || "the service is no longer deployed here".to_string();
+    let (Some(mut port), Ok(Some(svc))) = (dep.host_port, st.db.service(&dep.service_id)) else {
         return Err(gone());
     };
     let started = Instant::now();
     let log = st.log_path(&dep.id);
-    logline(&log, "==> Waking for a request");
-    let mut copies = serving(st, &dep);
     let mut woken = Ok(());
-    for (id, _) in &copies {
-        if st.runtime.restart_existing(id).await {
-            st.runtime.follow_container(id, &log, false);
-        } else {
-            woken = Err("its container could not be started again".to_string());
+    let mut copies = Vec::new();
+    if st.runtime.is_docker() {
+        logline(&log, why);
+        copies = serving(st, dep);
+        for (id, _) in &copies {
+            if st.runtime.restart_existing(id).await {
+                st.runtime.follow_container(id, &log, false);
+            } else {
+                woken = Err("its container could not be started again".to_string());
+            }
+        }
+    } else {
+        // A plain process leaves nothing to start again: a new one, which
+        // listens on a new port.
+        woken = deploy::relaunch(st, dep, why).await;
+        if let Ok(Some(now)) = st.db.deployment(&dep.id) {
+            port = now.host_port.unwrap_or(port);
         }
     }
     if woken.is_ok() {
@@ -198,7 +220,7 @@ pub async fn wake(st: &Arc<AppState>, dep_id: &str) -> Result<(), String> {
         });
         let limit = Duration::from_secs(st.cfg.health_timeout_secs);
         if copies.is_empty() {
-            copies.push((dep_id.to_string(), port));
+            copies.push((dep.id.clone(), port));
         }
         let path = path.as_deref();
         woken = futures_util::future::join_all(
@@ -384,10 +406,10 @@ mod tests {
         let in_service = st.db.active_for_service(&svc.id, Some(&env.id)).unwrap();
         assert_eq!(in_service.len(), 1);
 
-        // This server runs apps as processes, so the container cannot be
-        // started again: the wake fails and says so, and nothing is routed.
+        // There is no build to start it from: the wake fails and says so, and
+        // nothing is routed.
         let err = wake(&st, &dep.id).await.unwrap_err();
-        assert!(err.contains("could not be started"), "{err}");
+        assert!(err.contains("no artifact"), "{err}");
         assert_eq!(status(), "crashed");
         assert!(st.sleeping.read().unwrap().is_empty());
         let log = std::fs::read_to_string(st.log_path(&dep.id)).unwrap();

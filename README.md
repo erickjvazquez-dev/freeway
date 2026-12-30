@@ -15,7 +15,10 @@ and the command-line client. It stores everything in one SQLite file.
   Node, Python, Rust, Go and static sites; a `Dockerfile` or `Procfile` overrides that.
 - **Deploy an image or a git repository** as a service (`freeway add db --image postgres:16`).
 - **No-downtime deploys.** The new version must start answering before traffic
-  moves to it. If it never does, the old version keeps serving.
+  moves to it. If it never does, the old version keeps serving. A service with
+  a volume is the exception: two versions must not have the same data open, so
+  the running one is stopped first, HTTP requests wait for the new one, and the
+  old one is started again if the new one never answers.
 - **A URL per service**: `http://<service>.<project>.<base-domain>`, plus custom domains.
 - **Variables** per service and environment, with references between services:
   `DATABASE_URL=${{postgres.DATABASE_URL}}`.
@@ -38,7 +41,7 @@ and the command-line client. It stores everything in one SQLite file.
 - **Coming from Railway**: the health check path and timeout in `railway.toml` or `railway.json`, and the port a `Dockerfile` exposes, are used unless the service sets its own. So are its `startCommand`, its `watchPatterns`, and its `preDeployCommand`, which is run in the new build before it takes over (a database migration, say): if it fails, the deployment fails and the old version keeps serving.
 - **Restarts**: on the process runtime, an app that exits on its own is started again (after 1, 2, 4, 8, 16 seconds); after five exits in a row it is marked crashed.
 - **Alerts**: `freeway alerts set URL` gives a project one web address that Freeway POSTs to when a deployment fails, or a running service is taken out of service because it keeps crashing or does not wake. A single restart is not reported, nor one copy of several stopping, nor a deployment cut short because its service is being deleted. The message is JSON with a line in `text` and `content` (what Slack-style and Discord-style receivers show) plus `project`, `environment`, `service`, `deployment`, `status` and `error`; it has not been tried with Slack or Discord themselves. It is tried three times, and messages waiting to be retried are lost if the server stops. The address is stored encrypted and only its host is shown again; because the server calls it from its own network, setting it takes an admin token that is not limited to a project.
-- **Templates**: `freeway add db --template postgres` (also `redis`).
+- **Templates**: `freeway add db --template postgres` (also `mysql`, `mongodb` and `redis`): the image, a volume for its data, generated passwords, and an address other services can refer to.
 - **A dashboard** on the API port.
 
 ## Quick start
@@ -83,7 +86,7 @@ freeway login [--server URL --token T]
 freeway init [name]                create a project, link this folder
 freeway link <project> [service]   link this folder to an existing project
 freeway up [--service name] [-d]   deploy this folder
-freeway add <name> --image IMG | --repo URL | --template postgres|redis
+freeway add <name> --image IMG | --repo URL | --template postgres|mysql|mongodb|redis
 freeway deploy [deployment]        deploy again, or roll back to an earlier deployment
 freeway logs [-f] [--grep TEXT [-i]]  log of the latest deployment; -f follows it live, and on into the next deployment; --grep shows only lines containing TEXT, -i in any case
 freeway variables [set K=V ... | unset K ...]

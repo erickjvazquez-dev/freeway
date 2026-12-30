@@ -849,9 +849,9 @@ fn the_cli_lists_links_and_adds_services() {
         .expect("no row for api");
     assert!(row.contains("not deployed"), "{row}");
 
-    let out = s.cli(&third, &["add", "x", "--template", "mysql"]);
+    let out = s.cli(&third, &["add", "x", "--template", "oracle"]);
     assert!(
-        printed(&out).contains("the templates are postgres and redis"),
+        printed(&out).contains("the templates are postgres, mysql, mongodb and redis"),
         "{}",
         printed(&out)
     );
@@ -904,7 +904,17 @@ fn the_cli_lists_links_and_adds_services() {
         &format!("/services/{}/variables", cache["id"].as_str().unwrap()),
         None,
     );
-    assert_eq!(vars["REDIS_URL"], "redis://cache:6379");
+    let password = vars["REDIS_PASSWORD"]
+        .as_str()
+        .expect("no generated password");
+    assert_eq!(password.len(), 32);
+    assert_eq!(
+        vars["REDIS_URL"],
+        format!("redis://default:{password}@cache:6379")
+    );
+    assert!(cache["start_command"]
+        .as_str()
+        .is_some_and(|c| c.contains("requirepass") && !c.contains(password)));
 
     // Environments: list, create and switch.
     assert!(s.ok(&other, &["environment"]).contains("* production"));
@@ -1500,6 +1510,106 @@ fn health_checks_volumes_and_rollback() {
 
     // Unknown ids are an error, not a crash.
     assert!(!s.cli(&app, &["deploy", "no-such-id"]).status.success());
+}
+
+/// Not a test: the app that `versions_that_share_a_volume_never_run_at_the_same_time`
+/// deploys, so that it needs no other program on the machine. It holds the
+/// port in `lock.txt` and answers every request with `version.txt`.
+#[test]
+#[ignore = "an app for another test"]
+fn app_that_locks_its_data() {
+    use std::io::{Read, Write};
+    let Ok(port) = std::env::var("PORT") else {
+        return;
+    };
+    let read = |file: &str| std::fs::read_to_string(file).unwrap();
+    let Ok(_held) = std::net::TcpListener::bind(format!("127.0.0.1:{}", read("lock.txt"))) else {
+        println!("the data is in use");
+        std::process::exit(1);
+    };
+    let version = read("version.txt");
+    if version == "broken" {
+        std::process::exit(1);
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    let listener = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+    for mut client in listener.incoming().flatten() {
+        let _ = client.read(&mut [0; 4096]);
+        let _ = write!(
+            client,
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{version}",
+            version.len()
+        );
+    }
+}
+
+/// Two versions of an app must never have the same data open: a database
+/// would refuse to start, or damage it. The port this app holds stands for
+/// the lock on its data.
+#[test]
+fn versions_that_share_a_volume_never_run_at_the_same_time() {
+    let lock = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let this = std::env::current_exe().unwrap();
+    let s = Server::start();
+    s.login();
+    let app = s.app(
+        "store",
+        &[
+            (
+                "Procfile",
+                &format!(
+                    "web: \"{}\" app_that_locks_its_data --exact --ignored --nocapture\n",
+                    this.display()
+                ),
+            ),
+            ("lock.txt", &lock.to_string()),
+            ("version.txt", "one"),
+        ],
+    );
+    s.ok(&app, &["init", "keep"]);
+    s.ok(&app, &["add", "store"]);
+    s.ok(&app, &["link", "keep", "store"]);
+    s.ok(&app, &["set", "--volume", "/data"]);
+    s.ok(&app, &["up"]);
+    assert_eq!(s.site("store.keep.localhost", "/").1, "one");
+
+    // Requests that arrive in between wait for the new version.
+    std::fs::write(app.join("version.txt"), "two").unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let answers = std::thread::scope(|scope| {
+        let asking = scope.spawn(|| {
+            let mut answers = Vec::new();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                answers.push(s.site("store.keep.localhost", "/"));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            answers
+        });
+        let out = s.cli(&app, &["up"]);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(out.status.success(), "{}", printed(&out));
+        asking.join().unwrap()
+    });
+    assert_eq!(s.site("store.keep.localhost", "/").1, "two");
+    let refused: Vec<_> = answers.iter().filter(|a| a.0 != 200).collect();
+    // One that was already on its way to the old version may be cut off.
+    assert!(
+        refused.len() <= 1,
+        "{} of {}: {refused:?}",
+        refused.len(),
+        answers.len()
+    );
+
+    // A version that does not start: the one before it comes back.
+    let before = active_id(&s, "keep", "store");
+    std::fs::write(app.join("version.txt"), "broken").unwrap();
+    assert!(!s.cli(&app, &["up"]).status.success());
+    assert_eq!(s.site("store.keep.localhost", "/").1, "two");
+    assert_eq!(active_id(&s, "keep", "store"), before);
 }
 
 /// The id of a service's active deployment.

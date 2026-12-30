@@ -1,9 +1,11 @@
 //! The deploy pipeline: fetch the source, build it, start it, wait until it
 //! answers, then switch traffic over and stop the version it replaces. The old
 //! version keeps serving until the new one is healthy, and stays if it never is.
+//! With a volume the old version is stopped first, as two must not have the
+//! same data open, and is started again if the new one never is healthy.
 
 use super::{
-    runtime::{logline, Launch},
+    runtime::{logline, same_run, Launch},
     AppState,
 };
 use crate::{
@@ -773,9 +775,9 @@ pub async fn wait_healthy(
     let started = Instant::now();
     let mut pause = Duration::from_millis(10);
     loop {
-        if !st.runtime.is_running(dep_id).await {
+        let Some(run) = st.runtime.current_run(dep_id).await else {
             return Err("the app exited while starting; see its logs".into());
-        }
+        };
         let http = |p: &str| {
             st.http
                 .get(format!("http://127.0.0.1:{port}{p}"))
@@ -788,8 +790,13 @@ pub async fn wait_healthy(
             // A container's published port accepts connections before the
             // app listens, and drops them at once. No request is sent: a
             // database or a cache is not a web server, and takes one for
-            // an attack.
-            None => tcp_held(port).await,
+            // an attack. The engine can also hold a connection to a container
+            // that has just died, so it must be the same run of it that is
+            // still up afterwards.
+            None => {
+                tcp_held(port).await
+                    && same_run(&run, st.runtime.current_run(dep_id).await.as_deref())
+            }
         };
         if healthy {
             return Ok(());
@@ -1107,6 +1114,10 @@ async fn pipeline(
             .map_err(|e| format!("the pre-deploy command failed: {e}"))?;
         still_wanted(st, &dep.id)?;
     }
+    if svc.volume_path.is_some() {
+        park(st, &svc, &env, &log).await?;
+        still_wanted(st, &dep.id)?;
+    }
     logline(&log, "==> Starting");
     // The service's own settings win over what the app's files say.
     let derived = st.derived(&artifact);
@@ -1205,6 +1216,72 @@ async fn pipeline(
     Ok(())
 }
 
+/// Stop the running version of a service before the next one starts. Two
+/// database servers on the same files refuse to start at best, and damage
+/// them at worst. It is marked asleep, so requests wait for the lock this
+/// deployment holds and then go to whichever version is up.
+async fn park(st: &AppState, svc: &Service, env: &Environment, log: &Path) -> Result<(), String> {
+    let running: Vec<Deployment> = st
+        .db
+        .active_for_service(&svc.id, Some(&env.id))
+        .map_err(es)?
+        .into_iter()
+        .filter(|d| d.status == "active")
+        .collect();
+    if running.is_empty() {
+        return Ok(());
+    }
+    logline(
+        log,
+        "==> Stopping the running version first: this service has a volume, and two versions must not have the same data open. Requests wait.",
+    );
+    for old in &running {
+        st.db.set_status(&old.id, "asleep", None).map_err(es)?;
+    }
+    st.rebuild_routes();
+    for old in &running {
+        halt(st, &old.id).await;
+    }
+    Ok(())
+}
+
+/// Ask a deployment's copies to end and give them the time to write what
+/// they hold in memory.
+async fn halt(st: &AppState, dep_id: &str) {
+    for id in copy_ids(st, dep_id) {
+        st.runtime.pause(&id).await;
+    }
+}
+
+/// After a deployment that failed: start what `park` stopped. A service that
+/// sleeps when idle is left to its next request.
+async fn unpark(st: &Arc<AppState>, dep: &Deployment) {
+    let Ok(Some(svc)) = st.db.service(&dep.service_id) else {
+        return;
+    };
+    if super::sleep::may_sleep(&svc) {
+        return;
+    }
+    let parked = st
+        .db
+        .active_for_service(&svc.id, Some(&dep.environment_id))
+        .unwrap_or_default();
+    for old in parked.iter().filter(|d| d.status == "asleep") {
+        let why = "==> Starting again: the version that was to replace this one failed";
+        if let Err(e) = super::sleep::start_again(st, old, why).await {
+            logline(
+                &st.log_path(&dep.id),
+                &format!("==> The version before this one did not start again: {e}"),
+            );
+        }
+    }
+}
+
+/// Whether a service keeps data that its app may still have to write out.
+fn keeps_data(st: &AppState, service_id: &str) -> bool {
+    matches!(st.db.service(service_id), Ok(Some(s)) if s.volume_path.is_some())
+}
+
 /// How many copies of a deployment are started at the same time.
 const COPIES_TOGETHER: u32 = 4;
 
@@ -1241,7 +1318,14 @@ pub async fn run(st: Arc<AppState>, dep: Deployment, tarball: Option<PathBuf>) {
             &st.log_path(&dep.id),
             &format!("==> Deployment failed: {error}"),
         );
+        let data = keeps_data(&st, &dep.service_id);
+        if data {
+            halt(&st, &dep.id).await;
+        }
         stop_copies(&st, &dep.id).await;
+        if data {
+            unpark(&st, &dep).await;
+        }
         let _ = st.db.set_status(&dep.id, "failed", Some(&error));
         // It may have gone live an instant before failing.
         st.rebuild_routes();
@@ -1266,6 +1350,13 @@ pub async fn stop_service(st: &AppState, service_id: &str, env_id: Option<&str>)
     {
         let _ = st.db.set_status(&dep.id, "removed", None);
         st.rebuild_routes();
+        // Data that is being deleted needs no saving.
+        if keeps_data(st, service_id)
+            && !st.is_leaving(service_id)
+            && !st.is_leaving(&dep.environment_id)
+        {
+            halt(st, &dep.id).await;
+        }
         stop_copies(st, &dep.id).await;
         logline(&st.log_path(&dep.id), "==> Stopped");
     }
@@ -1286,6 +1377,16 @@ pub async fn reconcile(st: &Arc<AppState>) {
             "failed",
             Some("the server restarted during this deployment"),
         );
+    }
+    // Stopped for a deployment that was cut off, and not because it was idle.
+    for dep in st
+        .db
+        .deployments_with_status(&["asleep"])
+        .unwrap_or_default()
+    {
+        if matches!(st.db.service(&dep.service_id), Ok(Some(s)) if !super::sleep::may_sleep(&s)) {
+            let _ = st.db.set_status(&dep.id, "active", None);
+        }
     }
     for dep in st
         .db
@@ -1495,7 +1596,11 @@ pub fn app_exited(st: &Arc<AppState>, restarts: &mut Restarts, dep_id: String) {
     });
 }
 
-async fn relaunch(st: &Arc<AppState>, dep: &Deployment, why: &str) -> Result<(), String> {
+pub(super) async fn relaunch(
+    st: &Arc<AppState>,
+    dep: &Deployment,
+    why: &str,
+) -> Result<(), String> {
     let svc = st
         .db
         .service(&dep.service_id)
@@ -1660,6 +1765,33 @@ mod tests {
             "{}",
             log_of(&st, &id)
         );
+    }
+
+    /// A version stopped for a deployment that the server's own end cut off is
+    /// started again with the server; one that was idle sleeps on.
+    #[tokio::test]
+    async fn a_version_stopped_for_a_deployment_that_was_cut_off_is_started_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = super::super::testing::state(dir.path());
+        let proj = st.db.create_project("shop").unwrap();
+        let env = st.db.environment(&proj.id, "production").unwrap().unwrap();
+        let asleep = |name: &str, sleep_after: Option<u32>| {
+            let mut svc = super::super::testing::service(&st, &proj.id, name);
+            svc.sleep_after = sleep_after;
+            st.db.update_service(&svc).unwrap();
+            let dep = st
+                .db
+                .create_deployment(&svc.id, &env.id, "upload", None)
+                .unwrap();
+            st.db.set_port(&dep.id, 4321).unwrap();
+            st.db.set_status(&dep.id, "asleep", None).unwrap();
+            dep.id
+        };
+        let (stopped, idle) = (asleep("stopped", None), asleep("idle", Some(10)));
+        reconcile(&st).await;
+        // It has no build here, so what is seen is that it was tried.
+        assert_eq!(status(&st, &stopped).0, "crashed");
+        assert_eq!(status(&st, &idle).0, "asleep");
     }
 
     /// Wait until no deployment of the service is on its way, and return them all.

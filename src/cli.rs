@@ -551,6 +551,92 @@ fn random_secret() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+const TEMPLATES: &str = "postgres, mysql, mongodb and redis";
+
+/// What a template sets up.
+struct Database {
+    image: &'static str,
+    port: u16,
+    volume: &'static str,
+    start: Option<&'static str>,
+    vars: BTreeMap<String, String>,
+}
+
+/// The template of that name for a service called `host`. Each one has a
+/// password of its own: its port may be opened to the world later.
+fn database(template: &str, host: &str, secret: impl Fn() -> String) -> Option<Database> {
+    let pw = secret();
+    let (image, port, volume, start, vars) = match template {
+        "postgres" => (
+            "postgres:16",
+            5432,
+            "/var/lib/postgresql/data",
+            None,
+            vec![
+                (
+                    "DATABASE_URL",
+                    format!("postgresql://postgres:{pw}@{host}:5432/app"),
+                ),
+                ("POSTGRES_DB", "app".into()),
+                ("POSTGRES_PASSWORD", pw),
+                ("POSTGRES_USER", "postgres".into()),
+            ],
+        ),
+        "mysql" => (
+            "mysql:8.4",
+            3306,
+            "/var/lib/mysql",
+            None,
+            vec![
+                ("MYSQL_URL", format!("mysql://app:{pw}@{host}:3306/app")),
+                ("MYSQL_DATABASE", "app".into()),
+                ("MYSQL_PASSWORD", pw),
+                ("MYSQL_ROOT_PASSWORD", secret()),
+                ("MYSQL_USER", "app".into()),
+            ],
+        ),
+        "mongodb" => (
+            "mongo:8",
+            27017,
+            "/data/db",
+            None,
+            vec![
+                (
+                    "MONGO_URL",
+                    format!("mongodb://root:{pw}@{host}:27017/?authSource=admin"),
+                ),
+                ("MONGO_INITDB_ROOT_PASSWORD", pw),
+                ("MONGO_INITDB_ROOT_USERNAME", "root".into()),
+            ],
+        ),
+        "redis" => (
+            "redis:7",
+            6379,
+            "/data",
+            // The image takes no password from a variable. It goes in a file
+            // and not on the command line, which other users of the machine
+            // can read; the image's own entry point then gives up root.
+            Some(
+                "printf 'requirepass %s\\n' \"$REDIS_PASSWORD\" > /run/redis.conf \
+                 && chown redis /run/redis.conf \
+                 && exec docker-entrypoint.sh redis-server /run/redis.conf",
+            ),
+            vec![
+                ("REDIS_URL", format!("redis://default:{pw}@{host}:6379")),
+                ("REDIS_PASSWORD", pw),
+            ],
+        ),
+        _ => return None,
+    };
+    Some(Database {
+        image,
+        port,
+        volume,
+        start,
+        vars: vars.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn add(
     ctx: &Ctx,
@@ -558,30 +644,21 @@ pub fn add(
     template: Option<String>,
     mut input: ServiceInput,
 ) -> Result<()> {
-    let mut vars: BTreeMap<String, String> = BTreeMap::new();
-    match template.as_deref() {
-        None => {}
-        Some("postgres") => {
-            let password = random_secret();
-            input.image = Some("postgres:16".into());
-            input.port = Some(5432);
-            input.volume_path = Some("/var/lib/postgresql/data".into());
-            vars.insert("POSTGRES_USER".into(), "postgres".into());
-            vars.insert("POSTGRES_DB".into(), "app".into());
-            vars.insert(
-                "DATABASE_URL".into(),
-                format!("postgresql://postgres:{password}@{name}:5432/app"),
-            );
-            vars.insert("POSTGRES_PASSWORD".into(), password);
+    let vars = match template.as_deref() {
+        None => BTreeMap::new(),
+        Some(wanted) => {
+            let Some(t) = database(wanted, &name, random_secret) else {
+                bail!("unknown template {wanted:?}: the templates are {TEMPLATES}");
+            };
+            input.image = Some(t.image.into());
+            input.port = Some(t.port);
+            input.volume_path = Some(t.volume.into());
+            if let Some(start) = t.start {
+                input.start_command = Some(start.into());
+            }
+            t.vars
         }
-        Some("redis") => {
-            input.image = Some("redis:7".into());
-            input.port = Some(6379);
-            input.volume_path = Some("/data".into());
-            vars.insert("REDIS_URL".into(), format!("redis://{name}:6379"));
-        }
-        Some(other) => bail!("unknown template {other:?}: the templates are postgres and redis"),
-    }
+    };
     input.name = Some(name.clone());
     let deployable = input.image.is_some() || input.repo.is_some();
     let svc: Service = ctx.client.post(
@@ -1419,6 +1496,41 @@ pub fn delete(ctx: &Ctx, whole_project: bool, yes: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_database_template_has_a_password_and_an_address_that_uses_it() {
+        let made = std::cell::Cell::new(0);
+        let secret = || {
+            made.set(made.get() + 1);
+            format!("secret{}", made.get())
+        };
+        for name in TEMPLATES.replace(" and ", ", ").split(", ") {
+            made.set(0);
+            let t = database(name, "db", secret).unwrap_or_else(|| panic!("no {name}"));
+            let urls: Vec<&String> = t
+                .vars
+                .iter()
+                .filter(|(k, _)| k.ends_with("_URL"))
+                .map(|(_, v)| v)
+                .collect();
+            assert_eq!(urls.len(), 1, "{name}");
+            let at = format!(":secret1@db:{}", t.port);
+            assert!(urls[0].contains(&at), "{name}: {}", urls[0]);
+            assert!(
+                t.vars
+                    .iter()
+                    .any(|(k, v)| k.ends_with("PASSWORD") && v == "secret1"),
+                "{name}"
+            );
+            assert!(t.image.contains(':'), "{name} names no version");
+            assert!(t.volume.starts_with('/'), "{name} keeps nothing");
+            // Never on a command line.
+            assert!(t.start.is_none_or(|s| !s.contains("secret1")), "{name}");
+        }
+        let mysql = database("mysql", "db", random_secret).unwrap().vars;
+        assert_ne!(mysql["MYSQL_PASSWORD"], mysql["MYSQL_ROOT_PASSWORD"]);
+        assert!(database("oracle", "db", random_secret).is_none());
+    }
 
     #[test]
     fn an_hour_of_samples_is_summed_up_in_one_line() {

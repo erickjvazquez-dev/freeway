@@ -129,6 +129,23 @@ check "redeploy replaces the old version" site.qa.localhost / "static two"
 
 echo "QA: redis template"
 (cd "$WORK/site" && "$FREEWAY" add cache --template redis >"$WORK/redis.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/redis.log"; }
+said="$(cd "$WORK/site" && "$FREEWAY" -s cache run -- redis-cli -h cache ping 2>&1)"
+grep -q NOAUTH <<<"$said" && echo "  ok   redis refuses a client without the password" || { echo "  FAIL redis without the password said: $said"; fails=$((fails + 1)); }
+said="$(cd "$WORK/site" && "$FREEWAY" -s cache run -- 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli -h cache ping' 2>&1)"
+grep -q PONG <<<"$said" && echo "  ok   and answers one that has it" || { echo "  FAIL redis with the password said: $said"; fails=$((fails + 1)); }
+# A database through a redeploy and then a deploy that cannot start. That one
+# takes the whole time limit, so it runs beside the checks below and is looked
+# at under "a deploy that fails gives the data back".
+kept() { (cd "$WORK/store" && "$FREEWAY" run -- "REDISCLI_AUTH=\"\$REDIS_PASSWORD\" redis-cli -h store $1" 2>&1) | tail -1 | tr -d '\r'; }
+mkdir -p "$WORK/store"
+(cd "$WORK/site" && "$FREEWAY" add store --template redis >"$WORK/store.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/store.log"; }
+(cd "$WORK/store" && "$FREEWAY" link qa store >/dev/null)
+kept "set v 42" >/dev/null
+(cd "$WORK/store" && "$FREEWAY" deploy >"$WORK/store2.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/store2.log"; }
+said="$(kept "get v")"
+[ "$said" = 42 ] && echo "  ok   what redis held in memory is there after a redeploy" || { echo "  FAIL after a redeploy redis said: $said"; fails=$((fails + 1)); }
+(cd "$WORK/store" && "$FREEWAY" set --start 'exit 7' >/dev/null && "$FREEWAY" deploy >"$WORK/store3.log" 2>&1; echo $? >"$WORK/store3.exit") &
+broken=$!
 
 # An app that exits every 4 s. It is given its time to crash while the checks
 # below run, and looked at under "a container that keeps crashing".
@@ -150,7 +167,7 @@ echo "QA: node app with variables and a health check"
   && "$FREEWAY" variables set GREETING=hola 'REDIS_URL=${{cache.REDIS_URL}}' "MULTI=$(printf 'one\ntwo\nthree')" 'SPACED= "two  spaces" # kept ' >/dev/null \
   && "$FREEWAY" up >"$WORK/up3.log" 2>&1) || { fails=$((fails + 1)); tail -30 "$WORK/up3.log"; }
 check "node app sees its variable" api.qa.localhost / "greeting=hola"
-check "reference to another service resolves" api.qa.localhost / "redis=redis://cache:6379"
+check "reference to another service resolves" api.qa.localhost / "redis=redis://default:"
 check "a value of several lines arrives whole" api.qa.localhost / "lines=3"
 check "spaces, quotes and # arrive as typed" api.qa.localhost / 'spaced=[ "two  spaces" # kept ]'
 api_container="$(docker ps --filter label=freeway=1 --filter network-alias=api --format '{{.Names}}' | head -1)"
@@ -259,8 +276,13 @@ done
 (cd "$WORK/flappy" && "$FREEWAY" logs 2>/dev/null | grep -q "keeps stopping") && echo "  ok   the logs say why" || { echo "  FAIL no reason in the logs"; fails=$((fails + 1)); }
 
 (cd "$WORK/site" && "$FREEWAY" status)
-left="$(docker ps --filter label=freeway=1 -q | wc -l | tr -d ' ')"
-[ "$left" = "$((containers_before + 3))" ] && echo "  ok   exactly one container per service" || { echo "  FAIL expected $((containers_before + 3)) containers, found $left"; fails=$((fails + 1)); }
+# Looked at for a few seconds: the store may be between two versions.
+for _ in $(seq 1 20); do
+  left="$(docker ps --filter label=freeway=1 -q | wc -l | tr -d ' ')"
+  [ "$left" = "$((containers_before + 4))" ] && break
+  sleep 0.5
+done
+[ "$left" = "$((containers_before + 4))" ] && echo "  ok   exactly one container per service" || { echo "  FAIL expected $((containers_before + 4)) containers, found $left"; fails=$((fails + 1)); }
 
 echo "QA: several copies of a service"
 # The engine cannot filter by a name on a network, so each container is asked.
@@ -369,6 +391,12 @@ for _ in $(seq 1 40); do
   sleep 0.5
 done
 [ "$kept" = "4" ] && echo "  ok   six deploys leave four images (the live one and three to go back to)" || { echo "  FAIL wanted 4 images of the site, found $kept"; fails=$((fails + 1)); }
+
+echo "QA: a deploy that fails gives the data back"
+wait "$broken"
+[ "$(cat "$WORK/store3.exit")" != 0 ] && echo "  ok   a container that exits at once does not go live" || { echo "  FAIL a container that exits at once went live"; tail -5 "$WORK/store3.log"; fails=$((fails + 1)); }
+said="$(kept "get v")"
+[ "$said" = 42 ] && echo "  ok   and the version before it is back with its data" || { echo "  FAIL after a failed deploy redis said: $said"; tail -5 "$WORK/store3.log"; fails=$((fails + 1)); }
 
 (cd "$WORK/site" && "$FREEWAY" delete --project --yes >/dev/null 2>&1) || { echo "  FAIL the project could not be deleted"; fails=$((fails + 1)); }
 left=""

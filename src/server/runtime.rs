@@ -211,6 +211,18 @@ fn with_settings(c: &mut Command, l: &Launch) -> Result<PathBuf, String> {
     Ok(env_file)
 }
 
+/// The run an engine's `running restarting started-at` line speaks of.
+fn run_of(line: &str) -> Option<String> {
+    let line = line.trim();
+    line.starts_with("true ").then(|| line.to_string())
+}
+
+/// Whether an app was up all the time from `before` to `after`. The engine
+/// calls a container running while it waits to start it again; it is not up.
+pub fn same_run(before: &str, after: Option<&str>) -> bool {
+    after == Some(before) && !before.starts_with("true true")
+}
+
 /// The size the container engine prints, such as `788MiB` or `1.5GiB`, in bytes.
 fn size_in_bytes(text: &str) -> Option<u64> {
     let text = text.trim();
@@ -959,6 +971,27 @@ impl Runtime {
         }
     }
 
+    /// What tells one run of an app from the next: when its container last
+    /// started, and whether it is waiting to be started again. `None` if it
+    /// is not running.
+    pub async fn current_run(&self, dep_id: &str) -> Option<String> {
+        if !self.docker {
+            return self.is_running(dep_id).await.then(String::new);
+        }
+        let out = Command::new(&self.cli)
+            .args([
+                "inspect",
+                "-f",
+                "{{.State.Running}} {{.State.Restarting}} {{.State.StartedAt}}",
+                &container_name(dep_id),
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .ok()?;
+        run_of(&String::from_utf8_lossy(&out.stdout))
+    }
+
     pub async fn is_running(&self, dep_id: &str) -> bool {
         if self.docker {
             let out = Command::new(&self.cli)
@@ -977,9 +1010,12 @@ impl Runtime {
         }
     }
 
-    /// Docker only: start a container that exists but is stopped.
-    /// Stop a container and keep it, so it can be started again as it was.
+    /// Ask an app to end and wait for it. A container is kept, so it can be
+    /// started again as it was.
     pub async fn pause(&self, dep_id: &str) {
+        if !self.docker {
+            return self.stop(dep_id).await;
+        }
         self.paused.lock().unwrap().insert(container_name(dep_id));
         let _ = Command::new(&self.cli)
             .args(["stop", &container_name(dep_id)])
@@ -990,6 +1026,7 @@ impl Runtime {
             .await;
     }
 
+    /// Docker only: start a container that exists but is stopped.
     pub async fn restart_existing(&self, dep_id: &str) -> bool {
         // No longer asleep: from here on a stop is reported as before.
         self.paused.lock().unwrap().remove(&container_name(dep_id));
@@ -1200,6 +1237,23 @@ async fn end(mut proc: Proc) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_that_was_started_again_in_between_was_not_up_all_the_time() {
+        let up = run_of("true false 2026-12-30T10:00:00.1Z\n").unwrap();
+        assert!(same_run(&up, Some(&up)));
+        let again = run_of("true false 2026-12-30T10:00:00.9Z\n").unwrap();
+        assert!(!same_run(&up, Some(&again)));
+        assert!(!same_run(&up, None));
+        let waiting = run_of("true true 2026-12-30T10:00:00.1Z\n").unwrap();
+        assert!(!same_run(&up, Some(&waiting)));
+        assert!(!same_run(&waiting, Some(&waiting)));
+        for gone in ["false false 2026-12-30T10:00:00.1Z", ""] {
+            assert_eq!(run_of(gone), None);
+        }
+        // A plain process has no more to say than that it runs.
+        assert!(same_run("", Some("")));
+    }
 
     #[test]
     fn the_engine_s_usage_line_is_read_as_figures() {
