@@ -371,13 +371,15 @@ async function projectView(id) {
 
 async function serviceView(id) {
   const s = await api("GET", "/services/" + id + q());
-  const [vars, deps, proj, usage, asked] = await Promise.all([
+  const [vars, deps, proj, usage, asked, built] = await Promise.all([
     api("GET", "/services/" + id + "/variables" + q()),
     api("GET", "/services/" + id + "/deployments" + q()),
     api("GET", "/projects/" + s.service.project_id + q()),
     api("GET", "/services/" + id + "/usage/history" + q()).catch(() => []),
     api("GET", "/services/" + id + "/requests/history" + q()).catch(() => []),
+    s.service.repo ? api("GET", "/services/" + id + "/branches") : [],
   ]);
+  const from = built.find((b) => b.environment === envName);
   crumbs.replaceChildren(el("a", { href: "#/" }, "Projects"), " / ", el("a", { href: "#/p/" + proj.project.id }, proj.project.name), " / " + s.service.name + " (" + envName + ")");
   const svc = s.service, shown = deps[0];
   const logBox = el("pre", { "aria-label": "Deployment log" }, shown ? "" : "No deployments yet.");
@@ -437,8 +439,12 @@ async function serviceView(id) {
       setting("Port", "port", svc.port, "8080 (containers)"),
       setting("Health check path", "healthcheck_path", svc.healthcheck_path, "/health"),
       setting("Volume path", "volume_path", svc.volume_path, "/data"),
-      svc.repo ? el("div", { class: "row", style: "margin-top:.4rem" }, el("span", { class: "dim", style: "width:9rem" }, "Deploy on push"),
-        el("span", { class: "grow" }, svc.deploy_on_push === false ? "Off: new commits wait until you press Deploy" : "On: new commits are deployed by themselves"),
+      from ? el("form", { class: "row", style: "margin-top:.4rem", onsubmit: act(async (ev) => {
+        await api("PUT", "/services/" + id + "/branch" + q(), { branch: ev.target.querySelector("input").value.trim() }); route();
+      }) }, el("span", { class: "dim", style: "width:9rem" }, "Branch"),
+        el("input", { class: "grow", value: from.branch || "", placeholder: "the default branch", "aria-label": "Branch in " + envName }), el("button", { class: "btn quiet" }, "Save")) : null,
+      from ? el("div", { class: "row", style: "margin-top:.4rem" }, el("span", { class: "dim", style: "width:9rem" }, "Deploy on push"),
+        el("span", { class: "grow" }, svc.deploy_on_push !== false && !from.follows ? "Not in " + envName + " until it has a branch of its own" : svc.deploy_on_push === false ? "Off: new commits wait until you press Deploy" : "On: new commits are deployed by themselves"),
         el("button", { class: "btn quiet", onclick: act(async () => {
           await api("PATCH", "/services/" + id, { deploy_on_push: svc.deploy_on_push === false }); route();
         }) }, svc.deploy_on_push === false ? "Turn on" : "Turn off")) : null),

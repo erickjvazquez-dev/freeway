@@ -17,6 +17,16 @@ pub struct Environment {
     pub name: String,
 }
 
+/// The branch a service is built from in one environment.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct EnvBranch {
+    pub environment: String,
+    /// None is the repository's own default.
+    pub branch: Option<String>,
+    /// Whether a new commit on it is deployed there by itself.
+    pub follows: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Service {
     pub id: String,

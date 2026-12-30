@@ -108,7 +108,7 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 
 - [x] TLS on the proxy with automatic certificates (ACME); tested against a test authority, not Let's Encrypt itself.
 - [x] A switch per service for deploy on push: `freeway set --deploy-on-push off`, and in the dashboard.
-- [ ] Deploy on git push, next steps: other environments than production.
+- [x] Deploy on git push to other environments: `freeway branch develop` gives an environment a branch of its own to follow; one without is deployed by hand, as before.
 - [x] Resource limits per service (memory, CPU) on the docker runtime.
 - [x] Build cache limit: `--build-cache-gb`, off by default because the engine's cache is shared by the whole machine. Tried against an engine of its own in a container (`cache-qa.sh`).
 - [x] Logs without polling: `freeway logs -f` holds one request open until there is something new (a line shows after a median 46 ms where it took 337 ms, see docs/quality.md) and goes on into the deployment that replaces the one it follows. The dashboard follows the same way since 2026-12-29: a line shows after 108 to 125 ms where polling took 1455 to 1540 ms, and a quiet log costs no requests.

@@ -1067,6 +1067,43 @@ async fn create_webhook(
     })))
 }
 
+/// Which branch the service is built from in each environment.
+async fn get_branches(State(st): St, Path(id): Path<String>) -> Res<Vec<crate::model::EnvBranch>> {
+    let svc = service(&st, &id)?;
+    let all = deploy::branches(&st, &svc)?;
+    Ok(Json(all.into_iter().map(|(_, b)| b).collect()))
+}
+
+#[derive(Deserialize)]
+struct BranchInput {
+    /// Empty or null: no longer one of its own.
+    branch: Option<String>,
+}
+
+async fn put_branch(
+    State(st): St,
+    Path(id): Path<String>,
+    Query(q): Query<EnvQuery>,
+    Json(input): Json<BranchInput>,
+) -> Res<Vec<crate::model::EnvBranch>> {
+    let svc = service(&st, &id)?;
+    let env = environment(&st, &svc.project_id, &q)?;
+    if svc.repo.is_none() {
+        return Err(bad("this service is not deployed from a repository"));
+    }
+    if st.db.preview_branch(&svc.id, &env.id)?.is_some() {
+        return Err(bad(
+            "this environment is a preview, which is built from its pull request's branch",
+        ));
+    }
+    let branch = input.branch.filter(|b| !b.is_empty());
+    if let Some(branch) = &branch {
+        validate::branch(branch).map_err(bad)?;
+    }
+    deploy::set_branch(&st, &svc, &env, branch.as_deref())?;
+    get_branches(State(st), Path(id)).await
+}
+
 async fn delete_webhook(State(st): St, Path(id): Path<String>) -> Res<Value> {
     let svc = service(&st, &id)?;
     Ok(Json(json!({ "removed": st.db.remove_webhook(&svc.id)? })))
@@ -1877,6 +1914,8 @@ pub fn router(st: Arc<AppState>) -> Router {
             "/services/{id}/webhook",
             post(create_webhook).delete(delete_webhook),
         )
+        .route("/services/{id}/branches", get(get_branches))
+        .route("/services/{id}/branch", axum::routing::put(put_branch))
         .route("/services/{id}/deployments", get(list_deployments))
         .route("/services/{id}/domains", get(list_domains).post(add_domain))
         .route("/domains/{id}", delete(delete_domain))
@@ -2061,6 +2100,7 @@ mod tests {
             (Method::POST, "/shells/x/input"),
             (Method::POST, "/services/abc/stop"),
             (Method::POST, "/services/abc/webhook"),
+            (Method::PUT, "/services/abc/branch"),
             (Method::POST, "/services/abc/deploy/extra"),
             (Method::PUT, "/services/abc/variables"),
             (Method::PATCH, "/services/abc"),
@@ -2221,6 +2261,46 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        // A branch of its own for one environment.
+        let project = st.db.service(repo).unwrap().unwrap().project_id;
+        let staging = st.db.create_environment(&project, "staging").unwrap();
+        let pr = st.db.create_environment(&project, "pr-9").unwrap();
+        st.db.set_preview(repo, &pr.id, "topic", 9).unwrap();
+        let mut json_auth = auth();
+        json_auth.push(("content-type", "application/json".into()));
+        for (id, env, branch, wanted) in [
+            (repo, "staging", r#""develop""#, StatusCode::OK),
+            (
+                repo,
+                "staging",
+                r#""--upload-pack=x""#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (repo, "staging", r#""a b""#, StatusCode::BAD_REQUEST),
+            (repo, "pr-9", r#""develop""#, StatusCode::BAD_REQUEST),
+            (repo, "nowhere", r#""develop""#, StatusCode::NOT_FOUND),
+            (plain, "production", r#""develop""#, StatusCode::BAD_REQUEST),
+            ("nope", "production", r#""develop""#, StatusCode::NOT_FOUND),
+        ] {
+            let at = format!("/api/v1/services/{id}/branch?environment={env}");
+            let body = format!("{{\"branch\":{branch}}}");
+            let (status, said) = call("PUT", &at, json_auth.clone(), &body).await;
+            assert_eq!(status, wanted, "{id} {env} {branch}: {said}");
+        }
+        let at = format!("/api/v1/services/{repo}/branches");
+        let (_, said) = call("GET", &at, auth(), "").await;
+        assert_eq!(
+            said,
+            json!([
+                { "environment": "production", "branch": null, "follows": true },
+                { "environment": "staging", "branch": "develop", "follows": true },
+            ])
+        );
+        let put = format!("/api/v1/services/{repo}/branch?environment=staging");
+        let (_, said) = call("PUT", &put, json_auth, r#"{"branch":""}"#).await;
+        assert_eq!(said[1]["follows"], false, "{said}");
+        assert_eq!(st.db.env_branch(repo, &staging.id).unwrap(), None);
+
         let (status, made) = call("POST", &path, auth(), "").await;
         assert_eq!(status, StatusCode::OK, "{made}");
         let secret = made["secret"].as_str().unwrap().to_string();

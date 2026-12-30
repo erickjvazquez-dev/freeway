@@ -1002,6 +1002,36 @@ pub fn set(ctx: &Ctx, input: ServiceInput) -> Result<()> {
 
 /// Create (or replace, or remove) the address and secret a git host uses to
 /// say that the service's repository was pushed to.
+/// Show which branch each environment is built from, after changing the one
+/// of this folder's environment if asked to.
+pub fn branch(ctx: &Ctx, name: Option<String>, remove: bool) -> Result<()> {
+    let id = ctx.service()?;
+    let change = name.is_some() || remove;
+    let all: Vec<crate::model::EnvBranch> = if change {
+        let path = format!("/services/{id}/branch{}", ctx.q());
+        ctx.client.put(&path, &json!({ "branch": name }))?
+    } else {
+        ctx.client.get(&format!("/services/{id}/branches"))?
+    };
+    for b in &all {
+        say!("{}", branch_line(b));
+    }
+    if name.is_some() {
+        say!("The first deploy to an environment is yours to start: freeway deploy");
+    }
+    Ok(())
+}
+
+fn branch_line(b: &crate::model::EnvBranch) -> String {
+    let branch = b.branch.as_deref().unwrap_or("(the default branch)");
+    let when = if b.follows {
+        "new commits are deployed"
+    } else {
+        "deployed only by hand"
+    };
+    format!("{:<16} {branch:<24} {when}", b.environment)
+}
+
 pub fn webhook(ctx: &Ctx, remove: bool, previews: bool) -> Result<()> {
     let path = format!("/services/{}/webhook", ctx.service()?);
     if remove {
@@ -1830,6 +1860,22 @@ mod tests {
         assert_eq!(moved([].into_iter()), 0);
         assert_eq!(moved([5].into_iter()), 0, "one reading shows no change");
         assert_eq!(moved([5, 9, 9, 12].into_iter()), 7);
+    }
+
+    #[test]
+    fn a_branch_is_listed_with_what_a_push_to_it_does() {
+        let mut b = crate::model::EnvBranch {
+            environment: "staging".into(),
+            branch: Some("develop".into()),
+            follows: true,
+        };
+        assert_eq!(
+            branch_line(&b),
+            "staging          develop                  new commits are deployed"
+        );
+        b.branch = None;
+        b.follows = false;
+        assert!(branch_line(&b).ends_with("(the default branch)     deployed only by hand"));
     }
 
     #[test]

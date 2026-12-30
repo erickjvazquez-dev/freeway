@@ -82,6 +82,11 @@ CREATE TABLE IF NOT EXISTS repo_heads(
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
   sha TEXT NOT NULL,
   PRIMARY KEY(service_id, environment_id));
+CREATE TABLE IF NOT EXISTS env_branches(
+  service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+  environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  branch TEXT NOT NULL,
+  PRIMARY KEY(service_id, environment_id));
 CREATE TABLE IF NOT EXISTS usage(
   service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
@@ -961,6 +966,30 @@ impl Db {
         Ok(())
     }
 
+    /// The branch set for a service in one environment, other than its own.
+    pub fn env_branch(&self, service_id: &str, env_id: &str) -> R<Option<String>> {
+        self.one(
+            "SELECT branch FROM env_branches WHERE service_id=? AND environment_id=?",
+            [service_id, env_id],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn set_env_branch(&self, service_id: &str, env_id: &str, branch: Option<&str>) -> R<()> {
+        let c = self.c();
+        match branch {
+            Some(branch) => c.execute(
+                "INSERT OR REPLACE INTO env_branches VALUES(?,?,?)",
+                [service_id, env_id, branch],
+            ),
+            None => c.execute(
+                "DELETE FROM env_branches WHERE service_id=? AND environment_id=?",
+                [service_id, env_id],
+            ),
+        }
+        .map(|_| ())
+    }
+
     /// The watch patterns of the build a service was last deployed from.
     pub fn repo_watch(&self, service_id: &str, env_id: &str) -> R<Vec<String>> {
         let stored: Vec<Option<String>> = self.list(
@@ -1456,6 +1485,7 @@ impl Db {
             "deployments",
             "variables",
             "repo_heads",
+            "env_branches",
             "usage",
             "requests",
             "crons",

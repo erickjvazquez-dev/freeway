@@ -430,6 +430,14 @@ enum Cmd {
         #[command(flatten)]
         flags: ServiceFlags,
     },
+    /// Show which branch each environment is built from, or have this folder's
+    /// environment follow one: freeway branch develop
+    Branch {
+        name: Option<String>,
+        /// Undo that: build from the service's own branch, and only by hand
+        #[arg(long, conflicts_with = "name")]
+        remove: bool,
+    },
     /// Set up deploys the moment a repository is pushed to: prints the
     /// address and secret to give the git host.
     Webhook {
@@ -573,6 +581,7 @@ fn main() {
         Cmd::Domain { host, remove } => ctx().and_then(|c| cli::domain(&c, host, remove)),
         Cmd::Status => ctx().and_then(|c| cli::status(&c)),
         Cmd::Set { flags } => ctx().and_then(|c| cli::set(&c, flags.into())),
+        Cmd::Branch { name, remove } => ctx().and_then(|c| cli::branch(&c, name, remove)),
         Cmd::Webhook { remove, previews } => ctx().and_then(|c| cli::webhook(&c, remove, previews)),
         Cmd::Run { command } => ctx().and_then(|c| cli::run(&c, command)),
         Cmd::Shell { running } => ctx().and_then(|c| cli::shell(&c, running)),

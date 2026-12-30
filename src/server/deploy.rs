@@ -153,9 +153,7 @@ pub async fn poll_repos(st: &Arc<AppState>) -> usize {
     let mut started = 0;
     for proj in st.db.projects().unwrap_or_default() {
         for svc in st.db.services(&proj.id).unwrap_or_default() {
-            if check_repo(st, &proj, &svc).await {
-                started += 1;
-            }
+            started += check_repo(st, &proj, &svc).await;
         }
     }
     started
@@ -170,24 +168,81 @@ pub async fn check_service(st: &Arc<AppState>, service_id: &str) -> bool {
     let Ok(Some(proj)) = st.db.project(&svc.project_id) else {
         return false;
     };
-    check_repo(st, &proj, &svc).await
+    check_repo(st, &proj, &svc).await > 0
 }
 
-async fn check_repo(st: &Arc<AppState>, proj: &Project, svc: &Service) -> bool {
-    let envs = st.db.environments(&proj.id).unwrap_or_default();
-    let Some(env) = envs
-        .iter()
+/// The environment that follows a service's own branch.
+fn main_environment(envs: &[Environment]) -> Option<&Environment> {
+    envs.iter()
         .find(|e| e.name == "production")
         .or(envs.first())
-    else {
-        return false;
-    };
+}
+
+/// What each environment of a service is built from. Previews of pull
+/// requests are not in it: those have their own branch and their own notices.
+pub fn branches(
+    st: &AppState,
+    svc: &Service,
+) -> rusqlite::Result<Vec<(Environment, crate::model::EnvBranch)>> {
+    let envs = st.db.environments(&svc.project_id)?;
+    let main = main_environment(&envs).map(|e| e.id.clone());
+    let on = svc.repo.is_some() && svc.deploy_on_push != Some(false);
+    let mut all = Vec::new();
+    for env in envs {
+        if st.db.preview_branch(&svc.id, &env.id)?.is_some() {
+            continue;
+        }
+        let own = st.db.env_branch(&svc.id, &env.id)?;
+        let is_main = main.as_deref() == Some(env.id.as_str());
+        let said = crate::model::EnvBranch {
+            environment: env.name.clone(),
+            follows: on && (is_main || own.is_some()),
+            branch: own.or_else(|| svc.branch.clone()),
+        };
+        all.push((env, said));
+    }
+    Ok(all)
+}
+
+/// Build a service from another branch in one environment, which follows it
+/// from then on; `None` undoes that. In production it is the service's own
+/// branch that changes.
+pub fn set_branch(
+    st: &AppState,
+    svc: &Service,
+    env: &Environment,
+    branch: Option<&str>,
+) -> rusqlite::Result<()> {
+    let envs = st.db.environments(&svc.project_id)?;
+    if main_environment(&envs).is_some_and(|main| main.id == env.id) {
+        let mut svc = svc.clone();
+        svc.branch = branch.map(str::to_string);
+        return st.db.update_service(&svc);
+    }
+    st.db.set_env_branch(&svc.id, &env.id, branch)
+}
+
+/// Returns how many deployments were started.
+async fn check_repo(st: &Arc<AppState>, proj: &Project, svc: &Service) -> usize {
+    let mut started = 0;
+    for (env, from) in branches(st, svc).unwrap_or_default() {
+        if from.follows && check_branch(st, proj, svc, &env, from.branch.as_deref()).await {
+            started += 1;
+        }
+    }
+    started
+}
+
+async fn check_branch(
+    st: &Arc<AppState>,
+    proj: &Project,
+    svc: &Service,
+    env: &Environment,
+    branch: Option<&str>,
+) -> bool {
     let Some(repo) = svc.repo.as_deref() else {
         return false;
     };
-    if svc.deploy_on_push == Some(false) {
-        return false;
-    }
     let Ok(Some(deployed)) = st.db.repo_head(&svc.id, &env.id) else {
         return false;
     };
@@ -195,7 +250,7 @@ async fn check_repo(st: &Arc<AppState>, proj: &Project, svc: &Service) -> bool {
     if !matches!(st.db.in_flight(&svc.id, &env.id), Ok((0, _))) {
         return false;
     }
-    let Some(head) = remote_head(repo, svc.branch.as_deref()).await else {
+    let Some(head) = remote_head(repo, branch).await else {
         return false;
     };
     if head == deployed {
@@ -209,9 +264,10 @@ async fn check_repo(st: &Arc<AppState>, proj: &Project, svc: &Service) -> bool {
         if let Some(changed) = changed_paths(st, repo, &deployed, &head).await {
             if !crate::appconfig::touches_watched(&watch, &changed) {
                 crate::note!(
-                    "{}/{}: commit {} changes no watched path, not deployed",
+                    "{}/{} ({}): commit {} changes no watched path, not deployed",
                     proj.name,
                     svc.name,
+                    env.name,
                     &head[..12]
                 );
                 let _ = st.db.set_repo_head(&svc.id, &env.id, &head);
@@ -1035,6 +1091,8 @@ async fn pipeline(
         if !branch.is_empty() {
             svc.branch = Some(branch);
         }
+    } else if let Some(branch) = st.db.env_branch(&svc.id, &env.id).map_err(es)? {
+        svc.branch = Some(branch);
     }
     let svc = svc;
     let log = st.log_path(&dep.id);
@@ -1064,9 +1122,11 @@ async fn pipeline(
                 let _ = std::fs::remove_file(&tarball);
                 unpacked?;
             } else {
+                let branch = svc.branch.as_ref();
+                let branch = branch.map(|b| format!(" (branch {b})")).unwrap_or_default();
                 logline(
                     &log,
-                    &format!("==> Cloning {}", svc.repo.as_deref().unwrap_or("")),
+                    &format!("==> Cloning {}{branch}", svc.repo.as_deref().unwrap_or("")),
                 );
                 if let Some(commit) = clone_repo(st, &svc, &src, &log).await? {
                     logline(&log, &format!("==> Commit {}", &commit[..12]));
@@ -2707,6 +2767,71 @@ mod tests {
         st.db.update_service(&off).unwrap();
         assert_eq!(poll_repos(&st).await, 1);
         assert_eq!(settled(&st, &svc.id, &env.id).await.len(), 6);
+
+        // Another environment, built from the same branch: a push does not
+        // deploy it, also when it was deployed by hand.
+        let staging = st.db.create_environment(&project.id, "staging").unwrap();
+        crate::server::api::start_deployment(&st, &svc, &staging, "repo", None, None)
+            .map_err(|e| format!("{e:?}"))
+            .unwrap();
+        assert_eq!(settled(&st, &svc.id, &staging.id).await.len(), 1);
+        std::fs::write(repo.join("src/app.py"), "print(4)").unwrap();
+        git(&repo, &["commit", "-q", "-am", "for production"]);
+        assert_eq!(poll_repos(&st).await, 1);
+        assert_eq!(settled(&st, &svc.id, &env.id).await.len(), 7);
+        assert_eq!(settled(&st, &svc.id, &staging.id).await.len(), 1);
+
+        // With a branch of its own it follows that one, and production does
+        // not. What is on the branch already is deployed first.
+        let main = head(&repo);
+        git(&repo, &["checkout", "-q", "-b", "develop"]);
+        std::fs::write(repo.join("src/app.py"), "print(5)").unwrap();
+        git(&repo, &["commit", "-q", "-am", "for staging"]);
+        let develop = head(&repo);
+        git(&repo, &["checkout", "-q", "-"]);
+        set_branch(&st, &svc, &staging, Some("develop")).unwrap();
+        assert_eq!(poll_repos(&st).await, 1);
+        let there = settled(&st, &svc.id, &staging.id).await;
+        assert_eq!(there.len(), 2);
+        let log = std::fs::read_to_string(st.log_path(&there[0].id)).unwrap();
+        assert!(log.contains("(branch develop)"), "{log}");
+        assert_eq!(
+            st.db.repo_head(&svc.id, &staging.id).unwrap(),
+            Some(develop)
+        );
+        assert_eq!(st.db.repo_head(&svc.id, &env.id).unwrap(), Some(main));
+        assert_eq!(poll_repos(&st).await, 0);
+        // A preview has its own branch and is not among them.
+        let pr = st.db.create_environment(&project.id, "pr-1").unwrap();
+        st.db.set_preview(&svc.id, &pr.id, "topic", 1).unwrap();
+        let said = |svc: &Service| -> Vec<_> {
+            let all = branches(&st, svc).unwrap().into_iter();
+            all.map(|(_, b)| (b.environment, b.branch, b.follows))
+                .collect()
+        };
+        let develop = Some("develop".to_string());
+        assert_eq!(
+            said(&svc),
+            [
+                ("production".to_string(), None, true),
+                ("staging".to_string(), develop.clone(), true)
+            ]
+        );
+        off.deploy_on_push = Some(false);
+        assert!(said(&off).iter().all(|b| !b.2));
+
+        // In production it is the service's own branch. Undone, staging is
+        // built from that too, and follows nothing.
+        set_branch(&st, &svc, &env, develop.as_deref()).unwrap();
+        let svc = st.db.service(&svc.id).unwrap().unwrap();
+        assert_eq!(svc.branch, develop);
+        set_branch(&st, &svc, &staging, None).unwrap();
+        assert_eq!(said(&svc)[1], ("staging".to_string(), develop, false));
+
+        // Production now follows develop, so what is there is deployed to it.
+        assert_eq!(poll_repos(&st).await, 1);
+        assert_eq!(settled(&st, &svc.id, &env.id).await.len(), 8);
+        assert_eq!(settled(&st, &svc.id, &staging.id).await.len(), 2);
 
         // A service without a repository is never touched.
         let mut plain = repo_service("unused", None);

@@ -256,6 +256,20 @@ try {
   await shot("alerts-phone");
   await send("Emulation.clearDeviceMetricsOverride"); await sleep(200);
   await shot("alerts");
+  // A branch per environment. Nothing is cloned: the service is never deployed.
+  const repoSvc = await ev(`(async()=>{const p=(await api("GET","/projects"))[0].id;await api("POST","/projects/"+p+"/environments",{name:"staging"});
+    return (await api("POST","/projects/"+p+"/services",{name:"from-repo",repo:"https://repo.invalid/app.git"})).id})()`);
+  const branch = (env) => `document.querySelector('[aria-label="Branch in ${env}"]')`;
+  await ev(`envName='production';location.hash='#/s/${repoSvc}'`);
+  expect(await until("On: new commits are deployed by themselves") && (await ev(branch("production") + ".value")) === "", "production follows the repository's default branch");
+  await ev("envName='staging';route()");
+  expect(await until("Not in staging until it has a branch of its own"), "another environment does not, and the page says why");
+  await ev(`${branch("staging")}.value='develop';${branch("staging")}.form.requestSubmit()`);
+  expect(await until("On: new commits are deployed by themselves") && (await ev(branch("staging") + ".value")) === "develop", "given a branch of its own it follows that one");
+  await shot("branch");
+  await ev(`${branch("staging")}.value='';${branch("staging")}.form.requestSubmit()`);
+  expect(await until("Not in staging until it has a branch of its own"), "and emptying the field undoes that");
+  await ev("envName='production'");
   expect(problems.length === 0, "no script errors" + (problems.length ? ": " + problems.join("; ") : ""));
   ws.close();
 } catch (e) {
