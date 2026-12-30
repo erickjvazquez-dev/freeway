@@ -807,6 +807,17 @@ impl Db {
         Ok(sealed.and_then(|s| self.1.open(&format!("alerts:{project_id}"), &s).ok()))
     }
 
+    /// Every address alerts go to, each once.
+    pub fn alert_urls(&self) -> R<std::collections::BTreeSet<String>> {
+        let projects = self.list("SELECT project_id FROM alerts", [], |r| {
+            r.get::<_, String>(0)
+        })?;
+        Ok(projects
+            .iter()
+            .filter_map(|id| self.alert_url(id).ok()?)
+            .collect())
+    }
+
     pub fn set_alert_url(&self, project_id: &str, url: &str) -> R<()> {
         self.c().execute(
             "INSERT INTO alerts(project_id,url) VALUES(?,?)

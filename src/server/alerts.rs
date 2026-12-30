@@ -263,6 +263,36 @@ fn start(
     }))
 }
 
+/// Send something about the server itself to every address there is.
+pub fn tell_everyone(st: &Arc<AppState>, status: &str, line: &str) -> Vec<JoinHandle<()>> {
+    let body = message(
+        &format!("The freeway server: {line}"),
+        json!({
+            "project": null,
+            "environment": null,
+            "service": null,
+            "deployment": null,
+            "status": status,
+            "error": line,
+        }),
+    );
+    let limit = Arc::new(Semaphore::new(AT_ONCE));
+    let urls = st.db.alert_urls().unwrap_or_default();
+    urls.into_iter()
+        .map(|url| {
+            let (client, limit, body) = (st.alerts.clone(), limit.clone(), body.clone());
+            tokio::spawn(async move {
+                if let Err(why) = deliver(&client, &url, &body, &WAITS, &limit).await {
+                    crate::warn!(
+                        "warning: an alert about the server could not be delivered to {}: {why}",
+                        host_of(&url).unwrap_or_default()
+                    );
+                }
+            })
+        })
+        .collect()
+}
+
 /// Send an alert for every failure and crash, for as long as the server runs.
 pub async fn run_forever(st: Arc<AppState>) {
     let Some(mut events) = st.db.status_events() else {
@@ -509,6 +539,32 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!why.contains("s3cret"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn what_is_about_the_server_goes_to_each_address_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::server::testing::state(dir.path());
+        assert!(tell_everyone(&st, "disk low", "x").is_empty());
+        let (one, got_one) = receiver(&[]).await;
+        let (two, got_two) = receiver(&[]).await;
+        for (project, url) in [("a", &one), ("b", &one), ("c", &two)] {
+            let project = st.db.create_project(project).unwrap();
+            st.db.set_alert_url(&project.id, url).unwrap();
+        }
+        st.db.create_project("without").unwrap();
+        for sent in tell_everyone(&st, "disk low", "the disk is nearly full") {
+            sent.await.unwrap();
+        }
+        assert_eq!(got_two.lock().unwrap().len(), 1);
+        let got = got_one.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].2["content"],
+            "The freeway server: the disk is nearly full"
+        );
+        assert_eq!(got[0].2["status"], "disk low");
+        assert!(got[0].2["project"].is_null());
     }
 
     #[tokio::test]

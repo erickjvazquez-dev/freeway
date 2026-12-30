@@ -8,6 +8,7 @@ pub mod backup;
 pub mod cron;
 pub mod db;
 pub mod deploy;
+pub mod disk;
 #[cfg(windows)]
 mod job;
 pub mod listen;
@@ -552,6 +553,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     tokio::spawn(alerts::run_forever(st.clone()));
     tokio::spawn(cron::run_forever(st.clone()));
     tokio::spawn(metrics::run_forever(st.clone()));
+    tokio::spawn(disk::run_forever(st.clone()));
     tokio::spawn(tcp::run_forever(st.clone()));
     tokio::spawn(sleep::run_forever(st.clone()));
 

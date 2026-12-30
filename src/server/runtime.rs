@@ -701,6 +701,23 @@ impl Runtime {
         self.run_logged(c, log, "image build", BUILD_TIMEOUT).await
     }
 
+    /// Where the engine keeps images and volumes, if it says so.
+    #[cfg(unix)]
+    pub async fn engine_folder(&self) -> Option<std::path::PathBuf> {
+        if !self.docker {
+            return None;
+        }
+        let asked = Command::new(&self.cli)
+            .args(["info", "--format", "{{.DockerRootDir}}"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let out = tokio::time::timeout(Duration::from_secs(10), asked);
+        let out = out.await.ok()?.ok().filter(|o| o.status.success())?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        path.starts_with('/').then(|| path.into())
+    }
+
     /// Remove the oldest of the engine's build cache until it is under `gb`,
     /// and say how much went. Layers that an image still uses are not counted
     /// and not removed. One at a time: a second one waits for the first.
