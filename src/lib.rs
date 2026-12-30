@@ -9,5 +9,6 @@ pub mod model;
 pub mod schedule;
 pub mod server;
 pub mod staticserve;
+pub mod unit;
 pub mod validate;
 pub mod vars;

@@ -76,7 +76,7 @@ mounted at a path, and private networking need the `docker` runtime. Under
 ## Commands
 
 ```
-freeway server                     run the server
+freeway server [--print-unit]      run the server; --print-unit prints a systemd unit that runs it with the same settings
 freeway login [--server URL --token T]
 freeway init [name]                create a project, link this folder
 freeway link <project> [service]   link this folder to an existing project
@@ -115,16 +115,36 @@ path instead; this is the stricter and recommended setting for containers.
 freeway server --api-addr 127.0.0.1:7878 --proxy-addr 0.0.0.0:80 --base-domain apps.example.com
 ```
 
-Point a wildcard DNS record (`*.apps.example.com`) at the server. freeway does not
-terminate TLS yet: put Caddy, nginx or a Cloudflare tunnel in front of the proxy
-port for HTTPS, and keep the API port on loopback (reach it over SSH or a VPN),
-because it is plain HTTP and its token gives full control.
+Point a wildcard DNS record (`*.apps.example.com`) at the server. For HTTPS add
+`--tls-addr 0.0.0.0:443 --acme letsencrypt` (see Automatic HTTPS above), or put
+Caddy, nginx or a Cloudflare tunnel in front of the proxy port. Keep the API port
+on loopback (reach it over SSH or a VPN), because it is plain HTTP and an admin
+token gives full control.
+
+### Starting with the machine
+
+The apps' containers start again with the container engine after a restart of
+the machine, but nothing reaches them until `freeway server` runs again. On Linux
+with systemd, add `--print-unit` to the command you run the server with:
+
+```sh
+freeway server --proxy-addr 0.0.0.0:80 --base-domain apps.example.com --print-unit \
+  | sudo tee /etc/systemd/system/freeway.service
+sudo systemctl daemon-reload && sudo systemctl enable --now freeway
+```
+
+It prints a unit that runs the server as you, with the same settings (also those
+taken from `FREEWAY_*` variables), starts it again if it stops, and lets it
+listen on ports below 1024 without being root. Under the `docker` runtime your
+user must be allowed to use the container engine. There is no such command for
+Windows or macOS yet: use the system's own way to start a program at boot.
 
 ## Security model
 
 - Every API call needs a bearer token. Only a hash of each token is stored.
-- Anyone with a token can run code on the server: that is what deploying is.
-  There is one level of access for now.
+- Anyone with an admin or deploy token can run code on the server: that is what
+  deploying is. A token has a role (`admin`, `deploy`, `read`) and can be limited
+  to one project; there are no user accounts.
 - Under the `docker` runtime apps are isolated as far as containers isolate.
   Under the `process` runtime they run as the server's own user.
 - App ports are bound to loopback; the proxy is the only way in.
@@ -146,8 +166,9 @@ because it is plain HTTP and its token gives full control.
 
 ## What is missing
 
-Tracked in [GOAL.md](GOAL.md). The larger gaps: TLS and automatic certificates,
-more than one access level, deploy on git push, resource limits, metrics, and running across more than one machine.
+Tracked in [GOAL.md](GOAL.md). The larger gaps: user accounts, running across
+more than one machine, a full terminal in `freeway shell`, and log search in the
+dashboard.
 
 ## Development
 

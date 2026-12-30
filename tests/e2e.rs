@@ -1955,3 +1955,43 @@ fn a_pre_deploy_command_runs_before_the_new_version_and_can_stop_it() {
     assert!(!out.status.success());
     assert!(printed(&out).contains("not running"), "{}", printed(&out));
 }
+
+#[test]
+fn a_systemd_unit_can_be_printed_without_starting_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let print = |extra: &[&str]| {
+        Command::new(BIN)
+            .args(["server", "--proxy-addr", "0.0.0.0:80", "--data-dir"])
+            .arg(&data)
+            .args(extra)
+            .arg("--print-unit")
+            .output()
+            .unwrap()
+    };
+    let out = print(&[]);
+    if cfg!(target_os = "linux") {
+        assert!(out.status.success(), "{}", printed(&out));
+        let unit = String::from_utf8_lossy(&out.stdout).into_owned();
+        let start = unit
+            .lines()
+            .find(|l| l.starts_with("ExecStart="))
+            .expect("no ExecStart line");
+        assert!(start.contains(r#" "--proxy-addr=0.0.0.0:80""#), "{unit}");
+        assert!(start.contains(r#" "--data-dir=/"#), "{unit}");
+        for line in ["[Unit]", "Restart=always", "WantedBy=multi-user.target"] {
+            assert!(unit.lines().any(|l| l == line), "{line}: {unit}");
+        }
+
+        assert!(!print(&["--acme", "nonsense"]).status.success());
+        let out = print(&["--base-domain", "a\nUser=root"]);
+        assert!(!out.status.success(), "{}", printed(&out));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.lines().any(|l| l == "User=root"), "{stdout}");
+    } else {
+        assert!(!out.status.success(), "{}", printed(&out));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("Linux"), "{err}");
+    }
+    assert!(!data.exists(), "nothing may be started or written");
+}

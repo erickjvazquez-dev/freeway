@@ -84,6 +84,73 @@ struct ServerArgs {
     /// Shut down cleanly when standard input closes (for supervisors that hold a pipe).
     #[arg(long)]
     stop_on_stdin_close: bool,
+    /// Print a systemd unit that runs the server with these settings, and exit.
+    #[arg(long)]
+    print_unit: bool,
+}
+
+/// The flags that start a server with these settings, including the ones that
+/// came from FREEWAY_* variables.
+fn server_flags(a: &ServerArgs, data_dir: &std::path::Path) -> Vec<String> {
+    let mut flags = Vec::new();
+    // One word each, so a value that starts with a dash is not read as a flag.
+    let mut add = |name: &str, value: String| flags.push(format!("{name}={value}"));
+    add("--data-dir", data_dir.to_string_lossy().into_owned());
+    add("--api-addr", a.api_addr.clone());
+    add("--proxy-addr", a.proxy_addr.clone());
+    if let Some(addr) = &a.tls_addr {
+        add("--tls-addr", addr.clone());
+    }
+    add("--acme", a.acme.clone());
+    if let Some(email) = &a.acme_email {
+        add("--acme-email", email.clone());
+    }
+    if let Some(file) = &a.acme_ca_file {
+        add("--acme-ca-file", file.to_string_lossy().into_owned());
+    }
+    add("--base-domain", a.base_domain.clone());
+    add("--runtime", a.runtime.clone());
+    add("--container-cli", a.container_cli.clone());
+    add("--health-timeout", a.health_timeout.to_string());
+    add("--max-upload-mb", a.max_upload_mb.to_string());
+    add("--max-log-mb", a.max_log_mb.to_string());
+    add("--header-timeout", a.header_timeout.to_string());
+    add("--max-connections", a.max_connections.to_string());
+    add("--repo-poll", a.repo_poll.to_string());
+    for ip in &a.trusted_proxy {
+        add("--trusted-proxy", ip.to_string());
+    }
+    if a.keep_http {
+        flags.push("--keep-http".to_string());
+    }
+    flags
+}
+
+/// Print a systemd unit for these settings instead of starting the server.
+fn print_unit(mut a: ServerArgs) -> anyhow::Result<()> {
+    if !cfg!(target_os = "linux") {
+        anyhow::bail!(
+            "--print-unit writes a systemd unit, which is for Linux; on this system use its own way to start a program at boot"
+        );
+    }
+    // Never print a unit for settings the server would refuse.
+    server::acme::directory_url(&a.acme).map_err(anyhow::Error::msg)?;
+    let data_dir = std::path::absolute(a.data_dir.clone().unwrap_or_else(cli::default_data_dir))?;
+    if let Some(file) = &a.acme_ca_file {
+        a.acme_ca_file = Some(std::path::absolute(file)?);
+    }
+    let exe = std::env::current_exe()?;
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok();
+    let unit = freeway::unit::systemd(
+        &exe.to_string_lossy(),
+        user.as_deref(),
+        &server_flags(&a, &data_dir),
+    )
+    .map_err(anyhow::Error::msg)?;
+    print!("{unit}");
+    Ok(())
 }
 
 #[derive(Args, Default)]
@@ -347,6 +414,7 @@ fn main() {
     let service = args.service;
     let ctx = || cli::Ctx::load(env.clone()).and_then(|c| c.on_service(service.as_deref()));
     let result = match args.cmd {
+        Cmd::Server(a) if a.print_unit => print_unit(a),
         Cmd::Server(a) => runtime().and_then(|rt| {
             rt.block_on(server::run(server::Config {
                 data_dir: a.data_dir.unwrap_or_else(cli::default_data_dir),
@@ -441,5 +509,84 @@ fn main() {
     if let Err(e) = result {
         eprintln!("error: {e:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// Parse a `server` command line and rebuild its flags from what was read.
+    fn rebuilt(flags: &[String]) -> Vec<String> {
+        let line = ["freeway", "server"]
+            .into_iter()
+            .chain(flags.iter().map(String::as_str));
+        let Cmd::Server(a) = Cli::try_parse_from(line).unwrap().cmd else {
+            panic!("not the server command");
+        };
+        let data_dir = a.data_dir.clone().unwrap_or_else(cli::default_data_dir);
+        server_flags(&a, &data_dir)
+    }
+
+    #[test]
+    fn the_rebuilt_server_flags_carry_every_setting() {
+        let settings = [
+            ("--data-dir", "/srv/freeway"),
+            ("--api-addr", "127.0.0.1:1111"),
+            ("--proxy-addr", "0.0.0.0:80"),
+            ("--tls-addr", "0.0.0.0:443"),
+            ("--acme", "letsencrypt-staging"),
+            ("--acme-email", "-ops@example.com"),
+            ("--acme-ca-file", "/etc/ca.pem"),
+            ("--base-domain", "apps.example.com"),
+            ("--runtime", "process"),
+            ("--container-cli", "podman"),
+            ("--health-timeout", "7"),
+            ("--max-upload-mb", "8"),
+            ("--max-log-mb", "9"),
+            ("--header-timeout", "10"),
+            ("--max-connections", "11"),
+            ("--repo-poll", "12"),
+            ("--trusted-proxy", "10.0.0.1"),
+            ("--trusted-proxy", "::1"),
+        ];
+        let mut given: Vec<String> = settings
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        given.push("--keep-http".to_string());
+
+        let first = rebuilt(&given);
+        assert_eq!(rebuilt(&first), first);
+        for (name, value) in settings {
+            assert!(
+                first.contains(&format!("{name}={value}")),
+                "{name} {value} is missing from {first:?}"
+            );
+        }
+        assert!(first.iter().any(|f| f == "--keep-http"), "{first:?}");
+        assert_eq!(first.len(), given.len(), "{first:?}");
+    }
+
+    #[test]
+    fn switches_that_are_off_are_left_out() {
+        let Cmd::Server(a) = Cli::try_parse_from(["freeway", "server"]).unwrap().cmd else {
+            panic!("not the server command");
+        };
+        let flags = server_flags(&a, Path::new("/srv/freeway"));
+        let has = |name: &str| flags.iter().any(|f| f == name);
+        assert!(!has("--stop-on-stdin-close"), "{flags:?}");
+        assert!(!has("--print-unit"), "{flags:?}");
+        // These two can be switched on from the environment of whoever runs
+        // the tests, so they are only expected to be absent when it is silent.
+        for (name, variable) in [
+            ("--tls-addr", "FREEWAY_TLS_ADDR"),
+            ("--keep-http", "FREEWAY_KEEP_HTTP"),
+        ] {
+            if std::env::var_os(variable).is_none() {
+                assert!(!has(name), "{flags:?}");
+            }
+        }
     }
 }
