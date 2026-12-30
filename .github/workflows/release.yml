@@ -1,0 +1,148 @@
+# Builds the downloadable programs and installs them on clean systems.
+# Started by hand it stops there. Pushing a tag like v0.1.0 also publishes
+# them as a release, if the tag is the version in Cargo.toml and the ci
+# workflow passed on that commit.
+# Only GitHub's own actions are used here, and no build cache: what is built
+# is what people run.
+name: release
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  linux:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-latest }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      # An image with glibc 2.28, so the program runs on that and anything later.
+      - name: build
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src quay.io/pypa/manylinux_2_28_${{ matrix.arch }} bash -euc '
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null
+            . "$HOME/.cargo/env"
+            cargo build --release --locked
+          '
+          mkdir -p out pack
+          cp target/release/freeway LICENSE README.md pack/
+          tar -czf "out/freeway-${{ matrix.arch }}-linux.tar.gz" --owner=0 --group=0 -C pack freeway LICENSE README.md
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freeway-${{ matrix.arch }}-linux
+          path: out/*
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      # The C runtime is built in, so no Visual C++ package is needed.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+        shell: bash
+      - run: cargo build --release --locked
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          Compress-Archive -Path target/release/freeway.exe, LICENSE, README.md -DestinationPath out/freeway-x86_64-windows.zip
+          Get-ChildItem out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freeway-x86_64-windows
+          path: out/*
+          if-no-files-found: error
+
+  checksums:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: files, merge-multiple: true }
+      - run: cd files && test "$(ls | wc -l)" = 3 && sha256sum * | tee ../SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with: { name: SHA256SUMS, path: SHA256SUMS, if-no-files-found: error }
+
+  # The install script, with these files, on systems people have.
+  try-linux:
+    needs: checksums
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: files, merge-multiple: true }
+      - name: install on old and new systems
+        run: |
+          for image in debian:11-slim rockylinux/rockylinux:8 ubuntu:24.04 fedora:latest; do
+            echo "== $image"
+            docker run --rm -v "$PWD:/w:ro" -e FREEWAY_RELEASE_URL=file:///w/files "$image" sh -euc '
+              command -v curl >/dev/null || { apt-get update -qq && apt-get install -qq -y curl ca-certificates; } >/dev/null 2>&1
+              command -v tar >/dev/null || dnf -q -y install tar >/dev/null
+              sh /w/install.sh; "$HOME/.local/bin/freeway" --version'
+          done
+      - name: deploy a site with the installed program
+        run: |
+          FREEWAY_RELEASE_URL="file://$PWD/files" sh install.sh
+          export PATH="$HOME/.local/bin:$PATH"
+          freeway server --runtime docker > server.log 2>&1 &
+          for _ in $(seq 100); do curl -sf -o /dev/null http://127.0.0.1:7878/health && break; sleep 0.2; done
+          mkdir hello && echo '<h1>hello</h1>' > hello/index.html && cd hello
+          freeway login && freeway init hello && freeway up
+          curl -sf --retry 5 --retry-all-errors -H 'Host: hello.hello.localhost' http://127.0.0.1:8080/ | grep hello
+          freeway delete --project --yes
+
+  try-windows:
+    needs: checksums
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: files, merge-multiple: true }
+      # Windows PowerShell 5.1, which every Windows has.
+      - shell: powershell
+        run: |
+          $server = Start-Process python -ArgumentList '-m http.server 18679 --bind 127.0.0.1 --directory files' -PassThru -WindowStyle Hidden
+          Start-Sleep 3
+          $env:FREEWAY_RELEASE_URL = 'http://127.0.0.1:18679'
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          & "$env:LOCALAPPDATA\Programs\freeway\freeway.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Stop-Process $server.Id
+
+  publish:
+    if: github.event_name == 'push'
+    needs: [try-linux, try-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: the tag is this version, and ci passed on this commit
+        run: |
+          test "$TAG" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          test "$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success --json databaseId --jq length)" -gt 0
+      - uses: actions/download-artifact@v4
+        with: { path: files, merge-multiple: true }
+      - run: cd files && sha256sum -c SHA256SUMS && gh release create "$TAG" --verify-tag --title "Freeway $TAG" --generate-notes ./*

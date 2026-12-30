@@ -133,7 +133,7 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [x] Backups in the dashboard: make, restore, download, upload, delete and schedule.
 - [ ] Volume backups, next steps: the process runtime.
 - [ ] More than one machine.
-- [ ] Release binaries and an install script.
+- [ ] Release binaries and an install script: `install.sh`, `install.ps1` and `release.yml` are there; the first release (a `v0.1.0` tag) is the owner's to approve, and the README tells of them only after it. No macOS build: nothing here runs on macOS yet.
 
 ## Owner decisions (owner)
 
