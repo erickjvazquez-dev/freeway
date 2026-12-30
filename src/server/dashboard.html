@@ -382,7 +382,12 @@ async function serviceView(id) {
       setting("Build command", "build_command", svc.build_command, "detected automatically"),
       setting("Port", "port", svc.port, "8080 (containers)"),
       setting("Health check path", "healthcheck_path", svc.healthcheck_path, "/health"),
-      setting("Volume path", "volume_path", svc.volume_path, "/data")),
+      setting("Volume path", "volume_path", svc.volume_path, "/data"),
+      svc.repo ? el("div", { class: "row", style: "margin-top:.4rem" }, el("span", { class: "dim", style: "width:9rem" }, "Deploy on push"),
+        el("span", { class: "grow" }, svc.deploy_on_push === false ? "Off: new commits wait until you press Deploy" : "On: new commits are deployed by themselves"),
+        el("button", { class: "btn quiet", onclick: act(async () => {
+          await api("PATCH", "/services/" + id, { deploy_on_push: svc.deploy_on_push === false }); route();
+        }) }, svc.deploy_on_push === false ? "Turn on" : "Turn off")) : null),
     svc.volume_path ? backupsCard(id) : null,
     el("h2", null, "Deployments"),
     el("div", { class: "card" },

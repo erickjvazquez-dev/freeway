@@ -156,6 +156,7 @@ mod tests {
             replicas: None,
             tcp_port: None,
             sleep_after: None,
+            deploy_on_push: None,
         };
         st.db.insert_service(&svc).unwrap();
         let every = st

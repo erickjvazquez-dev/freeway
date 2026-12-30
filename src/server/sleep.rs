@@ -337,6 +337,7 @@ mod tests {
             replicas: None,
             tcp_port,
             sleep_after,
+            deploy_on_push: None,
             created_at: 0,
         }
     }

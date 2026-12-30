@@ -916,10 +916,12 @@ pub fn status(ctx: &Ctx) -> Result<()> {
 
 pub fn set(ctx: &Ctx, input: ServiceInput) -> Result<()> {
     let sent = serde_json::to_value(&input)?;
-    // A public port and sleeping when idle apply at once; the rest waits for a deploy.
-    let only_the_port = sent.as_object().is_some_and(|o| {
-        o.iter()
-            .all(|(k, v)| v.is_null() || k == "tcp_port" || k == "sleep_after")
+    // These apply at once; the rest waits for a deploy.
+    let at_once = ["tcp_port", "sleep_after", "deploy_on_push"];
+    let nothing_waits = sent.as_object().is_some_and(|o| {
+        o.values().any(|v| !v.is_null())
+            && o.iter()
+                .all(|(k, v)| v.is_null() || at_once.contains(&k.as_str()))
     });
     let svc: Service = ctx
         .client
@@ -942,7 +944,19 @@ pub fn set(ctx: &Ctx, input: ServiceInput) -> Result<()> {
         (Some(_), None) => say!("{} now stays awake.", svc.name),
         _ => {}
     }
-    if (input.tcp_port.is_some() || input.sleep_after.is_some()) && only_the_port {
+    match input.deploy_on_push {
+        Some(true) => say!(
+            "New commits in {}'s repository are deployed, starting with any that are waiting.",
+            svc.name
+        ),
+        Some(false) => say!(
+            "New commits in {}'s repository are no longer deployed by themselves. \
+             `freeway deploy` deploys the newest one.",
+            svc.name
+        ),
+        None => {}
+    }
+    if nothing_waits {
         return Ok(());
     }
     say!(

@@ -129,7 +129,7 @@ CREATE TABLE IF NOT EXISTS alerts(
   url TEXT NOT NULL);
 ";
 
-const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas,tcp_port,sleep_after";
+const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas,tcp_port,sleep_after,deploy_on_push";
 const BACKUP: &str = "id,service_id,environment_id,created_at,size,kind,state,error";
 const DEP: &str =
     "id,service_id,environment_id,status,source,artifact,host_port,error,created_at,finished_at";
@@ -168,6 +168,7 @@ fn service_row(r: &Row) -> R<Service> {
         replicas: r.get(14)?,
         tcp_port: r.get(15)?,
         sleep_after: r.get(16)?,
+        deploy_on_push: r.get(17)?,
         created_at: r.get(11)?,
     })
 }
@@ -281,6 +282,7 @@ impl Db {
             "replicas",
             "tcp_port",
             "sleep_after",
+            "deploy_on_push",
         ] {
             let has = conn
                 .prepare("SELECT 1 FROM pragma_table_info('services') WHERE name=?")?
@@ -561,7 +563,7 @@ impl Db {
     pub fn insert_service(&self, s: &Service) -> R<()> {
         self.c()
             .execute(
-                &format!("INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+                &format!("INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
                 params![
                     s.id,
                     s.project_id,
@@ -579,7 +581,8 @@ impl Db {
                     s.cpu_milli,
                     s.replicas,
                     s.tcp_port,
-                    s.sleep_after
+                    s.sleep_after,
+                    s.deploy_on_push
                 ],
             )
             .map(|_| ())
@@ -589,7 +592,7 @@ impl Db {
         self.c()
             .execute(
                 "UPDATE services SET name=?,image=?,repo=?,branch=?,start_command=?,build_command=?,
-                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=?,replicas=?,tcp_port=?,sleep_after=? WHERE id=?",
+                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=?,replicas=?,tcp_port=?,sleep_after=?,deploy_on_push=? WHERE id=?",
                 params![
                     s.name,
                     s.image,
@@ -605,6 +608,7 @@ impl Db {
                     s.replicas,
                     s.tcp_port,
                     s.sleep_after,
+                    s.deploy_on_push,
                     s.id
                 ],
             )
@@ -1485,6 +1489,7 @@ mod tests {
             replicas: None,
             tcp_port: None,
             sleep_after: None,
+            deploy_on_push: None,
             created_at: now(),
         };
         db.insert_service(&svc).unwrap();

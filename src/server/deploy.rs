@@ -185,6 +185,9 @@ async fn check_repo(st: &Arc<AppState>, proj: &Project, svc: &Service) -> bool {
     let Some(repo) = svc.repo.as_deref() else {
         return false;
     };
+    if svc.deploy_on_push == Some(false) {
+        return false;
+    }
     let Ok(Some(deployed)) = st.db.repo_head(&svc.id, &env.id) else {
         return false;
     };
@@ -1850,6 +1853,7 @@ mod tests {
             replicas: None,
             tcp_port: None,
             sleep_after: None,
+            deploy_on_push: None,
             created_at: 0,
         }
     }
@@ -2688,6 +2692,21 @@ mod tests {
         assert!(check_service(&st, &svc.id).await);
         assert_eq!(settled(&st, &svc.id, &env.id).await.len(), 5);
         assert!(!check_service(&st, "no-such-service").await);
+
+        // Turned off for this service, neither way of noticing deploys it.
+        // Turned on again, what was pushed meanwhile is deployed.
+        std::fs::write(repo.join("src/app.py"), "print(3)").unwrap();
+        git(&repo, &["commit", "-q", "-am", "while off"]);
+        let mut off = st.db.service(&svc.id).unwrap().unwrap();
+        off.deploy_on_push = Some(false);
+        st.db.update_service(&off).unwrap();
+        assert_eq!(poll_repos(&st).await, 0);
+        assert!(!check_service(&st, &svc.id).await);
+        assert_eq!(settled(&st, &svc.id, &env.id).await.len(), 5);
+        off.deploy_on_push = None;
+        st.db.update_service(&off).unwrap();
+        assert_eq!(poll_repos(&st).await, 1);
+        assert_eq!(settled(&st, &svc.id, &env.id).await.len(), 6);
 
         // A service without a repository is never touched.
         let mut plain = repo_service("unused", None);

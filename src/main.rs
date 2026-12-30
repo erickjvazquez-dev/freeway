@@ -205,6 +205,10 @@ struct ServiceFlags {
     /// it awake). Docker runtime only. Takes effect without a deploy.
     #[arg(long, value_name = "MINUTES")]
     sleep_after: Option<u32>,
+    /// Whether a new commit in the service's repository is deployed by
+    /// itself: on or off. Takes effect without a deploy.
+    #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new())]
+    deploy_on_push: Option<bool>,
 }
 
 impl From<ServiceFlags> for ServiceInput {
@@ -222,6 +226,7 @@ impl From<ServiceFlags> for ServiceInput {
             replicas: f.replicas,
             tcp_port: f.tcp_port,
             sleep_after: f.sleep_after,
+            deploy_on_push: f.deploy_on_push,
             memory_mb: f.memory,
             cpu_milli: f
                 .cpus
@@ -639,6 +644,20 @@ mod tests {
         }
         assert!(first.iter().any(|f| f == "--keep-http"), "{first:?}");
         assert_eq!(first.len(), given.len(), "{first:?}");
+    }
+
+    #[test]
+    fn deploy_on_push_is_said_as_on_or_off() {
+        let given = |word: &str| {
+            let args = ["freeway", "set", "--deploy-on-push", word];
+            match Cli::try_parse_from(args).ok()?.cmd {
+                Cmd::Set { flags } => ServiceInput::from(flags).deploy_on_push,
+                _ => None,
+            }
+        };
+        assert_eq!(given("on"), Some(true));
+        assert_eq!(given("off"), Some(false));
+        assert_eq!(given("sometimes"), None);
     }
 
     #[test]

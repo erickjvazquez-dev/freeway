@@ -675,6 +675,7 @@ pub mod testing {
             replicas: None,
             tcp_port: None,
             sleep_after: None,
+            deploy_on_push: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();
@@ -716,6 +717,7 @@ pub mod testing {
             replicas: None,
             tcp_port: None,
             sleep_after: None,
+            deploy_on_push: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();
@@ -829,6 +831,7 @@ pub mod testing {
             replicas: None,
             tcp_port: None,
             sleep_after: None,
+            deploy_on_push: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();

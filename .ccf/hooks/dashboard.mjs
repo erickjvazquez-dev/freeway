@@ -191,6 +191,22 @@ try {
     for (let i = 0; i < 30 && (await card()).includes("On schedule"); i++) await sleep(100);
     expect(!(await card()).includes("On schedule") && (await ev("!!document.querySelector('[aria-label=\"Backup schedule\"]')")), "and can be turned off, which offers to set one");
   }
+  // Deploy on push is only for a service with a repository.
+  expect(!(await text()).includes("Deploy on push"), "a service without a repository has no deploy-on-push switch");
+  if (sqlite) {
+    const db = new sqlite.DatabaseSync(`${scratch}/data/freeway.db`);
+    // An address that answers nothing, so nothing is fetched or deployed.
+    db.prepare("UPDATE services SET repo='https://127.0.0.1:9/none.git'").run();
+    await ev("route()");
+    expect(await until("On: new commits"), "one with a repository says pushes are deployed");
+    const flip = (label) => ev(`[...document.querySelectorAll('button')].filter((b) => b.textContent === '${label}').pop().click()`);
+    await flip("Turn off");
+    expect(await until("Off: new commits") && db.prepare("SELECT deploy_on_push AS v FROM services").get().v === 0, "which can be turned off");
+    await flip("Turn on");
+    expect(await until("On: new commits") && db.prepare("SELECT deploy_on_push AS v FROM services").get().v === null, "and on again");
+    db.prepare("UPDATE services SET repo=NULL").run();
+    db.close();
+  }
   // On a phone: no cell so narrow that its text stands on end, and nothing to scroll sideways for.
   await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 800, deviceScaleFactor: 1, mobile: false });
   await sleep(200);

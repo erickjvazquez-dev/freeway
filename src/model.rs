@@ -52,6 +52,10 @@ pub struct Service {
     /// the next request wakes it.
     #[serde(default)]
     pub sleep_after: Option<u32>,
+    /// `false` when new commits in the repository are not deployed by
+    /// themselves; not set when they are.
+    #[serde(default)]
+    pub deploy_on_push: Option<bool>,
 }
 
 /// A copy of a service's volume.
@@ -191,6 +195,9 @@ pub struct ServiceInput {
     /// the next request wakes it.
     #[serde(default)]
     pub sleep_after: Option<u32>,
+    /// Whether a new commit in the repository is deployed by itself.
+    #[serde(default)]
+    pub deploy_on_push: Option<bool>,
 }
 
 /// Deployment statuses, in the order a healthy deployment passes through them:

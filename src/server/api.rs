@@ -662,6 +662,14 @@ fn apply(svc: &mut Service, input: ServiceInput, docker: bool) -> Result<(), Api
             ));
         }
     }
+    if let Some(on) = input.deploy_on_push {
+        if !on && svc.repo.is_none() {
+            return Err(bad(
+                "this service has no repository, so there are no pushes to deploy",
+            ));
+        }
+        svc.deploy_on_push = (!on).then_some(false);
+    }
     if svc.image.is_some() && svc.repo.is_some() {
         return Err(bad(
             "a service runs either an image or a repository, not both",
@@ -718,6 +726,7 @@ async fn create_service(
         replicas: None,
         tcp_port: None,
         sleep_after: None,
+        deploy_on_push: None,
         created_at: db::now(),
     };
     apply(&mut svc, input, st.runtime.is_docker())?;
@@ -2498,6 +2507,7 @@ mod tests {
             replicas: None,
             tcp_port: None,
             sleep_after: None,
+            deploy_on_push: None,
         };
         st.db.insert_service(&svc).unwrap();
         let now = db::now();
@@ -2663,6 +2673,7 @@ mod tests {
             replicas: None,
             tcp_port: None,
             sleep_after: None,
+            deploy_on_push: None,
         };
         let set = |svc: &mut Service, input: ServiceInput, docker: bool| {
             apply(svc, input, docker).map_err(|e| e.1)
@@ -2671,8 +2682,24 @@ mod tests {
             replicas: Some(n),
             tcp_port: None,
             sleep_after: None,
+            deploy_on_push: None,
             ..Default::default()
         };
+        // Deploy on push: only a service with a repository has it to turn off.
+        let pushes = |on| ServiceInput {
+            deploy_on_push: Some(on),
+            ..Default::default()
+        };
+        let mut from_repo = blank();
+        assert!(set(&mut from_repo, pushes(false), true).is_err());
+        from_repo.repo = Some("https://example.com/r.git".into());
+        set(&mut from_repo, pushes(false), true).unwrap();
+        assert_eq!(from_repo.deploy_on_push, Some(false));
+        set(&mut from_repo, copies(1), true).unwrap();
+        assert_eq!(from_repo.deploy_on_push, Some(false), "left alone");
+        set(&mut from_repo, pushes(true), true).unwrap();
+        assert_eq!(from_repo.deploy_on_push, None);
+
         // Sleep when idle: minutes, zero for never, and only with containers.
         let sleep = |minutes| ServiceInput {
             sleep_after: Some(minutes),
@@ -2755,6 +2782,7 @@ mod tests {
                 replicas: None,
                 tcp_port: None,
                 sleep_after: None,
+                deploy_on_push: None,
                 created_at: db::now(),
             };
             st.db.insert_service(&svc).unwrap();
