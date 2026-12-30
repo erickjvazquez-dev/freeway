@@ -701,6 +701,28 @@ impl Runtime {
         self.run_logged(c, log, "image build", BUILD_TIMEOUT).await
     }
 
+    /// Remove the oldest of the engine's build cache until it is under `gb`,
+    /// and say how much went. Layers that an image still uses are not counted
+    /// and not removed. One at a time: a second one waits for the first.
+    pub async fn trim_build_cache(&self, gb: u64) -> Result<Option<String>, String> {
+        static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _one = ONE.lock().await;
+        let mut c = Command::new(&self.cli);
+        c.args(["builder", "prune", "--force", "--max-used-space"])
+            .arg(format!("{gb}GB"))
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(600), c.output())
+            .await
+            .map_err(|_| "it took more than ten minutes".to_string())?
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            return Err(said.lines().next().unwrap_or("no reason given").to_string());
+        }
+        Ok(freed(&String::from_utf8_lossy(&out.stdout)))
+    }
+
     /// Run one build step of the process runtime in the app's folder.
     pub async fn run_step(
         &self,
@@ -1288,6 +1310,12 @@ pub fn volume_names(service_id: &str, env: &str) -> [String; 2] {
 /// the name of the folder in an archive.
 const VOLUME_AT: &str = "/freeway-volume";
 
+/// The total at the end of what `builder prune` prints, unless it is nothing.
+fn freed(said: &str) -> Option<String> {
+    let total = said.lines().rev().find_map(|l| l.strip_prefix("Total:"))?;
+    Some(total.trim().to_string()).filter(|t| t != "0B")
+}
+
 fn opened_name(volume: &str) -> String {
     format!("{volume}-files")
 }
@@ -1573,6 +1601,27 @@ async fn end(mut proc: Proc) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_freed_is_read_from_the_last_line() {
+        let said = "ID\tRECLAIMABLE\tSIZE\nabc  true  125.9MB\nTotal:\t335.6MB\n";
+        assert_eq!(freed(said).as_deref(), Some("335.6MB"));
+        assert_eq!(freed("Total:\t0B\n"), None);
+        assert_eq!(freed(""), None);
+    }
+
+    #[tokio::test]
+    async fn a_build_cache_that_cannot_be_trimmed_is_an_error() {
+        let runtime = |cli: &str| {
+            let (exits, _) = tokio::sync::mpsc::unbounded_channel();
+            Runtime::new(true, cli.into(), exits, 1024)
+        };
+        // Programs that are not a container engine: one that is not there, and
+        // one that does not know the command. No engine is touched here.
+        assert!(runtime("no-such-engine").trim_build_cache(1).await.is_err());
+        let refused = runtime("cargo").trim_build_cache(1).await.unwrap_err();
+        assert!(refused.contains("builder"), "{refused}");
+    }
 
     #[test]
     fn a_damaged_archive_is_found_before_it_is_used() {

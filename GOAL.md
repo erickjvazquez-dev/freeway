@@ -109,7 +109,7 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [x] TLS on the proxy with automatic certificates (ACME); tested against a test authority, not Let's Encrypt itself.
 - [ ] Deploy on git push, next steps: a per-service switch to turn it off; other environments than production.
 - [x] Resource limits per service (memory, CPU) on the docker runtime.
-- [ ] Build cache limits (the engine's build cache is never pruned).
+- [x] Build cache limit: `--build-cache-gb`, off by default because the engine's cache is shared by the whole machine. Tried against an engine of its own in a container (`cache-qa.sh`).
 - [x] Logs without polling: `freeway logs -f` holds one request open until there is something new (a line shows after a median 46 ms where it took 337 ms, see docs/quality.md) and goes on into the deployment that replaces the one it follows. The dashboard follows the same way since 2026-12-29: a line shows after 108 to 125 ms where polling took 1455 to 1540 ms, and a quiet log costs no requests.
 - [x] Health check for non-HTTP container services: a connection that must be kept open, no request sent (REAL-19).
 - [x] More templates: mysql and mongodb, and redis now has a password (its port could be opened to the world with none). Each was tried with its real image: written to with the generated address, refused without the password, read back after a redeploy. Services made from the redis template before this keep having no password.

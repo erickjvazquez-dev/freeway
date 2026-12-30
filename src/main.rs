@@ -77,6 +77,11 @@ struct ServerArgs {
     /// which are deployed when found. 0 turns the checks off.
     #[arg(long, env = "FREEWAY_REPO_POLL", default_value_t = 60)]
     repo_poll: u64,
+    /// Keep the container engine's build cache under this many GB: after each
+    /// deploy the oldest of it is removed. The engine has one cache, so this
+    /// includes what other programs on this machine have built. 0 leaves it alone.
+    #[arg(long, env = "FREEWAY_BUILD_CACHE_GB", default_value_t = 0)]
+    build_cache_gb: u64,
     /// Address of a proxy in front of freeway whose X-Forwarded-For and
     /// X-Forwarded-Proto are passed on to apps. Repeat it, or separate with commas.
     #[arg(long, env = "FREEWAY_TRUSTED_PROXIES", value_delimiter = ',')]
@@ -117,6 +122,7 @@ fn server_flags(a: &ServerArgs, data_dir: &std::path::Path) -> Vec<String> {
     add("--header-timeout", a.header_timeout.to_string());
     add("--max-connections", a.max_connections.to_string());
     add("--repo-poll", a.repo_poll.to_string());
+    add("--build-cache-gb", a.build_cache_gb.to_string());
     for ip in &a.trusted_proxy {
         add("--trusted-proxy", ip.to_string());
     }
@@ -475,6 +481,7 @@ fn main() {
                 header_timeout_secs: a.header_timeout,
                 max_connections: a.max_connections,
                 repo_poll_secs: a.repo_poll,
+                build_cache_gb: a.build_cache_gb,
                 tls_addr: a.tls_addr,
                 acme: server::acme::directory_url(&a.acme).map_err(anyhow::Error::msg)?,
                 keep_http: a.keep_http,
@@ -612,6 +619,7 @@ mod tests {
             ("--header-timeout", "10"),
             ("--max-connections", "11"),
             ("--repo-poll", "12"),
+            ("--build-cache-gb", "13"),
             ("--trusted-proxy", "10.0.0.1"),
             ("--trusted-proxy", "::1"),
         ];

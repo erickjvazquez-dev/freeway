@@ -941,6 +941,25 @@ pub async fn stop_in_flight_in(st: &AppState, service_id: &str, env_id: &str) {
 /// Replaced builds kept per service, so a deployment can be rolled back.
 pub const BUILDS_KEPT: usize = 3;
 
+/// Bring the engine's build cache back under its limit, if one was set. A
+/// deployment does not wait for it, and does not fail when it does.
+pub fn trim_build_cache(st: &Arc<AppState>) {
+    let limit = st.cfg.build_cache_gb;
+    if limit == 0 || !st.runtime.is_docker() {
+        return;
+    }
+    let st = st.clone();
+    tokio::spawn(async move {
+        match st.runtime.trim_build_cache(limit).await {
+            Ok(None) => {}
+            Ok(Some(freed)) => {
+                crate::note!("Removed {freed} of the build cache to keep it under {limit} GB")
+            }
+            Err(e) => crate::note!("The build cache could not be kept under {limit} GB: {e}"),
+        }
+    });
+}
+
 fn prune_builds(st: &Arc<AppState>, service_id: &str) {
     // If the list cannot be read, remove nothing rather than everything.
     let Ok(keep) = st.db.artifacts_to_keep(service_id, BUILDS_KEPT) else {
@@ -958,7 +977,11 @@ fn prune_builds(st: &Arc<AppState>, service_id: &str) {
             .filter(|tag| !keep.contains(tag))
             .collect();
         let st = st.clone();
-        tokio::spawn(async move { st.runtime.remove("image", old).await });
+        // Only then is what those images were made of free to go.
+        tokio::spawn(async move {
+            st.runtime.remove("image", old).await;
+            trim_build_cache(&st);
+        });
         return;
     }
     let mut stuck = Vec::new();
