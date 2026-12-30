@@ -2,6 +2,7 @@
 //! serves deployed apps on another.
 
 pub mod acme;
+pub mod alerts;
 pub mod api;
 pub mod cron;
 pub mod db;
@@ -23,7 +24,7 @@ use db::Db;
 use runtime::Runtime;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
 };
@@ -80,6 +81,8 @@ pub struct AppState {
     /// in `routes`) to all of them. Changed only while `routes` is held.
     pub pools: RwLock<HashMap<u16, Arc<Pool>>>,
     pub http: reqwest::Client,
+    /// The client alerts are sent with.
+    pub alerts: reqwest::Client,
     /// The client the proxy forwards ordinary requests with.
     pub upstream: proxy::Upstream,
     /// The certificates served over HTTPS and the port they are served on,
@@ -99,8 +102,21 @@ pub struct AppState {
     /// What the proxy has counted for each service and not yet stored.
     /// Refreshed while `routes` is held.
     pub tallies: RwLock<requests::Tallies>,
+    /// Services and environments being deleted. Their deployments are cut
+    /// short on purpose, which is nothing to raise an alert about.
+    leaving: Mutex<HashSet<String>>,
     /// One lock per service and environment, so its deployments run one at a time.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// Marks a service or environment as being deleted until it is dropped.
+pub struct Leaving<'a>(&'a AppState, String);
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        let mut all = self.0.leaving.lock().unwrap_or_else(|e| e.into_inner());
+        all.remove(&self.1);
+    }
 }
 
 pub fn hash_token(token: &str) -> String {
@@ -127,6 +143,7 @@ impl AppState {
                 // (HTTP_PROXY) must never be put between freeway and them.
                 .no_proxy()
                 .build()?,
+            leaving: Mutex::default(),
             locks: Mutex::default(),
             shells: Mutex::default(),
             sleeping: RwLock::default(),
@@ -136,8 +153,20 @@ impl AppState {
             tls: std::sync::OnceLock::new(),
             upstream: proxy::upstream_client(),
             logins: api::LoginLimiter::default(),
+            alerts: alerts::client()?,
             cfg,
         })
+    }
+
+    pub fn leaving(&self, id: &str) -> Leaving<'_> {
+        let mut all = self.leaving.lock().unwrap_or_else(|e| e.into_inner());
+        all.insert(id.to_string());
+        Leaving(self, id.to_string())
+    }
+
+    pub fn is_leaving(&self, id: &str) -> bool {
+        let all = self.leaving.lock().unwrap_or_else(|e| e.into_inner());
+        all.contains(id)
     }
 
     pub fn log_path(&self, dep_id: &str) -> PathBuf {
@@ -486,6 +515,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         });
     }
 
+    tokio::spawn(alerts::run_forever(st.clone()));
     tokio::spawn(cron::run_forever(st.clone()));
     tokio::spawn(metrics::run_forever(st.clone()));
     tokio::spawn(tcp::run_forever(st.clone()));

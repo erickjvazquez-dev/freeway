@@ -1151,6 +1151,47 @@ pub fn cron_add(ctx: &Ctx, schedule: String, command: Vec<String>) -> Result<()>
     Ok(())
 }
 
+/// Where the API keeps the linked project's alerts address.
+fn alerts_path(ctx: &Ctx) -> String {
+    format!("/projects/{}/alerts", ctx.link.project)
+}
+
+pub fn alerts_show(ctx: &Ctx) -> Result<()> {
+    let set: Value = ctx.client.get(&alerts_path(ctx))?;
+    match set["host"].as_str() {
+        Some(host) => say!("Alerts go to {host}."),
+        None => say!("No alerts are set."),
+    }
+    Ok(())
+}
+
+pub fn alerts_set(ctx: &Ctx, url: String) -> Result<()> {
+    let set: Value = ctx.client.put(&alerts_path(ctx), &json!({ "url": url }))?;
+    say!(
+        "Alerts go to {}. Try it with: freeway alerts test",
+        set["host"].as_str().unwrap_or_default()
+    );
+    Ok(())
+}
+
+pub fn alerts_remove(ctx: &Ctx) -> Result<()> {
+    let _: Value = ctx.client.delete(&alerts_path(ctx))?;
+    say!("No alerts are set.");
+    Ok(())
+}
+
+pub fn alerts_test(ctx: &Ctx) -> Result<()> {
+    let sent: Value = ctx
+        .client
+        .post(&format!("{}/test", alerts_path(ctx)), &json!({}))?;
+    let detail = sent["detail"].as_str().unwrap_or_default();
+    if sent["delivered"] != true {
+        bail!("the test message was not delivered: {detail}");
+    }
+    say!("The test message was delivered ({detail}).");
+    Ok(())
+}
+
 pub fn cron_remove(ctx: &Ctx, id: String) -> Result<()> {
     let _: Value = ctx.client.delete(&format!("/crons/{id}"))?;
     say!("Removed.");

@@ -37,6 +37,7 @@ and the command-line client. It stores everything in one SQLite file.
 - **Scheduled commands**: `freeway cron add "0 3 * * *" -- npm run cleanup` runs a command in the service every night at 03:00 UTC, with its variables and volume. `freeway cron` lists them with how each last went, and the end of the output of one that failed. A command still running when its next turn comes is not started twice.
 - **Coming from Railway**: the health check path and timeout in `railway.toml` or `railway.json`, and the port a `Dockerfile` exposes, are used unless the service sets its own. So are its `startCommand`, its `watchPatterns`, and its `preDeployCommand`, which is run in the new build before it takes over (a database migration, say): if it fails, the deployment fails and the old version keeps serving.
 - **Restarts**: on the process runtime, an app that exits on its own is started again (after 1, 2, 4, 8, 16 seconds); after five exits in a row it is marked crashed.
+- **Alerts**: `freeway alerts set URL` gives a project one web address that Freeway POSTs to when a deployment fails, or a running service is taken out of service because it keeps crashing or does not wake. A single restart is not reported, nor one copy of several stopping, nor a deployment cut short because its service is being deleted. The message is JSON with a line in `text` and `content` (what Slack-style and Discord-style receivers show) plus `project`, `environment`, `service`, `deployment`, `status` and `error`; it has not been tried with Slack or Discord themselves. It is tried three times, and messages waiting to be retried are lost if the server stops. The address is stored encrypted and only its host is shown again; because the server calls it from its own network, setting it takes an admin token that is not limited to a project.
 - **Templates**: `freeway add db --template postgres` (also `redis`).
 - **A dashboard** on the API port.
 
@@ -91,6 +92,7 @@ freeway stats                      requests in the last hour; processor, memory,
 freeway run -- CMD                 run one command in the live build, with its variables and volume; output shows as it is printed
 freeway shell [--running]          a shell in a new container of the live build, or with --running inside the running container: lines you type run there, one after the other
 freeway cron [add "0 3 * * *" -- CMD | remove ID]   commands on a schedule (UTC)
+freeway alerts [set URL | remove | test]   where failed deployments and crashes are reported
 freeway domain [host] [--remove]   show addresses, attach or detach a custom domain
 freeway environment [name]         list environments, or switch (creates it if new)
 freeway token list|create|revoke   manage API tokens (a new token is shown once); --role deploy for CI (look, deploy, roll back), --role read to look only; neither reads variables; --project P limits a token to one project

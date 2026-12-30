@@ -8,10 +8,21 @@ use std::{
     path::Path,
     sync::{Mutex, MutexGuard},
 };
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 type R<T> = rusqlite::Result<T>;
 
-pub struct Db(Mutex<Connection>, Cipher);
+pub struct Db(Mutex<Connection>, Cipher, StatusEvents);
+
+/// A deployment that has just failed or crashed: its id and the new status.
+pub type StatusEvent = (String, String);
+
+/// Where those are sent. The receiving end waits here until someone takes it,
+/// so what happens while the server is still starting is not lost.
+struct StatusEvents {
+    tx: UnboundedSender<StatusEvent>,
+    rx: Mutex<Option<UnboundedReceiver<StatusEvent>>>,
+}
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -94,6 +105,9 @@ CREATE TABLE IF NOT EXISTS domains(
   service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
   host TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS alerts(
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  url TEXT NOT NULL);
 ";
 
 const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas,tcp_port,sleep_after";
@@ -249,7 +263,12 @@ impl Db {
         if !has_watch {
             conn.execute_batch("ALTER TABLE repo_heads ADD COLUMN watch TEXT")?;
         }
-        let db = Db(Mutex::new(conn), cipher);
+        let (tx, rx) = unbounded_channel();
+        let events = StatusEvents {
+            tx,
+            rx: Mutex::new(Some(rx)),
+        };
+        let db = Db(Mutex::new(conn), cipher, events);
         db.encrypt_plain_variables()?;
         Ok(db)
     }
@@ -702,14 +721,67 @@ impl Db {
         )
     }
 
+    /// Every change of status goes through here, so this is also where a
+    /// failure or a crash is noticed.
     pub fn set_status(&self, id: &str, status: &str, error: Option<&str>) -> R<()> {
         let finished = matches!(status, "active" | "failed" | "removed" | "crashed").then(now);
-        self.c()
-            .execute(
-                "UPDATE deployments SET status=?, error=COALESCE(?,error), finished_at=COALESCE(?,finished_at) WHERE id=?",
-                params![status, error, finished, id],
-            )
-            .map(|_| ())
+        // Held from the read to the write, so two callers cannot both report
+        // the same change.
+        let c = self.c();
+        let before: Option<String> = if matches!(status, "failed" | "crashed") {
+            c.query_row("SELECT status FROM deployments WHERE id=?", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+        } else {
+            None
+        };
+        c.execute(
+            "UPDATE deployments SET status=?, error=COALESCE(?,error), finished_at=COALESCE(?,finished_at) WHERE id=?",
+            params![status, error, finished, id],
+        )?;
+        if before.is_some_and(|before| before != status) {
+            // Nobody listening is no reason for the change to fail.
+            let _ = self.2.tx.send((id.to_string(), status.to_string()));
+        }
+        Ok(())
+    }
+
+    /// The receiving end of the failures and crashes, for the one who takes
+    /// it first.
+    pub fn status_events(&self) -> Option<UnboundedReceiver<StatusEvent>> {
+        self.2.rx.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    // Where a project's alerts are sent, stored encrypted: such an address
+    // usually holds a secret.
+
+    pub fn alert_url(&self, project_id: &str) -> R<Option<String>> {
+        let sealed: Option<String> = self.one(
+            "SELECT url FROM alerts WHERE project_id=?",
+            [project_id],
+            |r| r.get(0),
+        )?;
+        Ok(sealed.and_then(|s| self.1.open(&format!("alerts:{project_id}"), &s).ok()))
+    }
+
+    pub fn set_alert_url(&self, project_id: &str, url: &str) -> R<()> {
+        self.c().execute(
+            "INSERT INTO alerts(project_id,url) VALUES(?,?)
+             ON CONFLICT(project_id) DO UPDATE SET url=excluded.url",
+            params![
+                project_id,
+                self.1.seal(&format!("alerts:{project_id}"), url)
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_alert_url(&self, project_id: &str) -> R<bool> {
+        Ok(self
+            .c()
+            .execute("DELETE FROM alerts WHERE project_id=?", [project_id])?
+            > 0)
     }
 
     pub fn set_artifact(&self, id: &str, artifact: &str) -> R<()> {
@@ -1303,6 +1375,66 @@ mod tests {
         drop(db);
         let db = Db::open(&path, cipher(1)).unwrap();
         assert_eq!(db.token_role("hash-two").as_deref(), Some("admin"));
+    }
+
+    #[test]
+    fn a_failure_or_a_crash_is_reported_once_and_nothing_else_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, svc, env) = seeded(&dir.path().join("t.db"), 1);
+        let new = || db.create_deployment(&svc, &env, "upload", None).unwrap().id;
+        // Before anyone listens: kept, not lost.
+        let early = new();
+        db.set_status(&early, "failed", Some("no")).unwrap();
+        let mut events = db.status_events().unwrap();
+        assert!(db.status_events().is_none(), "there is one receiver");
+        assert_eq!(events.try_recv().unwrap(), (early.clone(), "failed".into()));
+
+        let dep = new();
+        for quiet in ["building", "deploying", "active", "asleep", "removed"] {
+            db.set_status(&dep, quiet, None).unwrap();
+        }
+        assert!(events.try_recv().is_err());
+        db.set_status(&dep, "crashed", Some("gone")).unwrap();
+        db.set_status(&dep, "crashed", Some("gone again")).unwrap();
+        assert_eq!(events.try_recv().unwrap(), (dep.clone(), "crashed".into()));
+        assert!(events.try_recv().is_err(), "a repeat is not news");
+        // A deployment that does not exist changed nothing.
+        db.set_status("nosuch", "failed", None).unwrap();
+        assert!(events.try_recv().is_err());
+        // Nobody listening any more: the status still changes.
+        drop(events);
+        db.set_status(&dep, "failed", None).unwrap();
+        assert_eq!(db.deployment(&dep).unwrap().unwrap().status, "failed");
+    }
+
+    #[test]
+    fn an_alerts_address_is_sealed_and_goes_with_its_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let (db, svc, _) = seeded(&path, 1);
+        let project = db.service(&svc).unwrap().unwrap().project_id;
+        assert_eq!(db.alert_url(&project).unwrap(), None);
+        assert!(!db.remove_alert_url(&project).unwrap());
+        db.set_alert_url(&project, "https://hooks.example.com/first")
+            .unwrap();
+        db.set_alert_url(&project, "https://hooks.example.com/T0K3N-in-path")
+            .unwrap();
+        assert_eq!(
+            db.alert_url(&project).unwrap().as_deref(),
+            Some("https://hooks.example.com/T0K3N-in-path")
+        );
+        let raw: String = db
+            .c()
+            .query_row("SELECT url FROM alerts", [], |r| r.get(0))
+            .unwrap();
+        assert!(!raw.contains("hooks.example.com"), "{raw}");
+        assert!(!contains(&on_disk(&path), "T0K3N-in-path"));
+        db.delete_project(&project).unwrap();
+        let left: i64 = db
+            .c()
+            .query_row("SELECT COUNT(*) FROM alerts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

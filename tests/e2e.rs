@@ -2151,3 +2151,125 @@ fn on_windows_an_app_ends_with_its_supervisor_even_when_that_is_killed() {
         assert!(!late.exists(), "the app went on without its supervisor");
     }
 }
+
+/// A receiver for alerts on this machine: it accepts every message and keeps
+/// its body.
+fn alert_receiver() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/hooks/s3cret-path",
+        listener.local_addr().unwrap()
+    );
+    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = got.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            kept.lock()
+                .unwrap()
+                .push(serde_json::from_slice(&body).unwrap());
+            let _ = reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    (url, got)
+}
+
+#[test]
+fn alerts_tell_of_a_failed_deploy_and_a_crash_and_of_nothing_else() {
+    let mut s = Server::start();
+    s.login();
+    let app = s.app("web", &[("index.html", "v1")]);
+    s.ok(&app, &["init", "shop"]);
+    let (url, got) = alert_receiver();
+    // Exactly this many messages: waited for, and then no more arrive.
+    let messages = |count: usize| -> Vec<Value> {
+        let started = Instant::now();
+        while got.lock().unwrap().len() < count {
+            assert!(started.elapsed() < Duration::from_secs(20), "no alert");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        let got = got.lock().unwrap();
+        assert_eq!(got.len(), count, "{got:?}");
+        got.clone()
+    };
+
+    assert!(s.ok(&app, &["alerts"]).contains("No alerts are set."));
+    assert!(!s.cli(&app, &["alerts", "test"]).status.success());
+    let out = s.ok(&app, &["alerts", "set", &url]);
+    assert!(out.contains("Alerts go to 127.0.0.1."), "{out}");
+    let out = s.ok(&app, &["alerts"]);
+    assert!(
+        out.contains("127.0.0.1") && !out.contains("s3cret"),
+        "{out}"
+    );
+
+    // A deploy that succeeds is no news.
+    s.ok(&app, &["up"]);
+    messages(0);
+    let out = s.ok(&app, &["alerts", "test"]);
+    assert!(out.contains("delivered (200)"), "{out}");
+    let test = messages(1).pop().unwrap();
+    assert_eq!(test["status"], "test", "{test}");
+
+    // One that fails is one message.
+    s.ok(&app, &["set", "--start", "exit 3"]);
+    let live = active_id(&s, "shop", "web");
+    assert!(!s.cli(&app, &["up"]).status.success());
+    let failed = messages(2).pop().unwrap();
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert_eq!(failed["project"], "shop", "{failed}");
+    assert_eq!(failed["environment"], "production", "{failed}");
+    assert_eq!(failed["service"], "web", "{failed}");
+    assert_ne!(failed["deployment"], live.as_str(), "{failed}");
+    let line = failed["text"].as_str().unwrap();
+    assert!(
+        line.starts_with("shop/web (production): deployment "),
+        "{line}"
+    );
+    assert_eq!(failed["content"], line);
+
+    // A crash for good: the server comes back and the build of the live
+    // deployment is gone, so it cannot be started again. This also happens
+    // before the server has finished starting.
+    assert!(
+        stop_server(&mut s.child),
+        "the server did not shut down when asked"
+    );
+    let build = s.data().join("builds").join(&live);
+    let started = Instant::now();
+    while std::fs::remove_dir_all(&build).is_err() {
+        assert!(started.elapsed() < Duration::from_secs(10), "{build:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    (s.child, s.api, s.proxy) = spawn_server(&s.data());
+    s.login();
+    let crashed = messages(3).pop().unwrap();
+    assert_eq!(crashed["status"], "crashed", "{crashed}");
+    assert_eq!(crashed["service"], "web", "{crashed}");
+    assert_eq!(crashed["deployment"], live.as_str(), "{crashed}");
+    assert_eq!(
+        crashed["text"],
+        "shop/web (production) crashed: could not be restarted with the server"
+    );
+
+    s.ok(&app, &["alerts", "remove"]);
+    assert!(s.ok(&app, &["alerts"]).contains("No alerts are set."));
+    assert!(!s.cli(&app, &["up"]).status.success());
+    messages(3);
+}

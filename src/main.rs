@@ -246,6 +246,16 @@ enum CronCmd {
 }
 
 #[derive(Subcommand)]
+enum AlertsCmd {
+    /// Send alerts to this address: freeway alerts set https://...
+    Set { url: String },
+    /// Stop sending alerts
+    Remove,
+    /// Send a test message to the address now
+    Test,
+}
+
+#[derive(Subcommand)]
 enum TokenCmd {
     /// List the tokens that can use this server
     List,
@@ -382,6 +392,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<CronCmd>,
     },
+    /// Show where the project's alerts go (failed deployments and crashed
+    /// services), or change it.
+    Alerts {
+        #[command(subcommand)]
+        cmd: Option<AlertsCmd>,
+    },
     /// Show the last hour's requests and what the linked service is using right now.
     Stats,
     /// Stop the linked service.
@@ -491,6 +507,12 @@ fn main() {
             None => cli::cron_list(&c),
             Some(CronCmd::Add { schedule, command }) => cli::cron_add(&c, schedule, command),
             Some(CronCmd::Remove { id }) => cli::cron_remove(&c, id),
+        }),
+        Cmd::Alerts { cmd } => ctx().and_then(|c| match cmd {
+            None => cli::alerts_show(&c),
+            Some(AlertsCmd::Set { url }) => cli::alerts_set(&c, url),
+            Some(AlertsCmd::Remove) => cli::alerts_remove(&c),
+            Some(AlertsCmd::Test) => cli::alerts_test(&c),
         }),
         Cmd::Stats => ctx().and_then(|c| cli::stats(&c)),
         Cmd::Down => ctx().and_then(|c| cli::down(&c)),

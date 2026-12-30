@@ -1,6 +1,6 @@
 //! The HTTP API. Everything under `/api/v1` needs a bearer token.
 
-use super::{db, deploy, hash_token, runtime, AppState};
+use super::{alerts, db, deploy, hash_token, runtime, AppState};
 use crate::{model::*, validate};
 use axum::{
     body::Body,
@@ -218,6 +218,9 @@ pub fn within(st: &AppState, project_id: &str, method: &axum::http::Method, path
     let owner = match parts[..] {
         // The list is cut down to the one project by its handler.
         ["projects"] => return *method == axum::http::Method::GET,
+        // The server calls an alerts address from its own network, so only a
+        // token for the whole server may set, try or remove one.
+        ["projects", _, "alerts", ..] if *method != axum::http::Method::GET => return false,
         ["projects", key, ..] => st.db.project(key).ok().flatten().map(|p| p.id),
         ["services", id, ..] => st.db.service(id).ok().flatten().map(|s| s.project_id),
         ["deployments", id, ..] => st
@@ -492,7 +495,10 @@ async fn get_project(
 
 async fn delete_project(State(st): St, Path(key): Path<String>) -> Res<Value> {
     let proj = project(&st, &key)?;
+    // Held until the project is gone.
+    let mut leaving = Vec::new();
     for svc in st.db.services(&proj.id)? {
+        leaving.push(st.leaving(&svc.id));
         deploy::stop_in_flight(&st, &svc.id).await;
         deploy::stop_service(&st, &svc.id, None).await;
         remove_service_files(&st, &svc.id)?;
@@ -933,6 +939,7 @@ fn remove_service_files(st: &Arc<AppState>, service_id: &str) -> Result<(), ApiE
 
 async fn delete_service(State(st): St, Path(id): Path<String>) -> Res<Value> {
     let svc = service(&st, &id)?;
+    let _leaving = st.leaving(&svc.id);
     deploy::stop_in_flight(&st, &svc.id).await;
     deploy::stop_service(&st, &svc.id, None).await;
     remove_service_files(&st, &svc.id)?;
@@ -1022,6 +1029,57 @@ async fn create_webhook(
 async fn delete_webhook(State(st): St, Path(id): Path<String>) -> Res<Value> {
     let svc = service(&st, &id)?;
     Ok(Json(json!({ "removed": st.db.remove_webhook(&svc.id)? })))
+}
+
+// Where a project's alerts go. The full address is stored and never given
+// back: it usually holds a secret.
+
+fn shown_host(url: Option<&str>) -> Json<Value> {
+    Json(json!({ "host": url.and_then(alerts::host_of) }))
+}
+
+async fn get_alerts(State(st): St, Path(key): Path<String>) -> Res<Value> {
+    let proj = project(&st, &key)?;
+    Ok(shown_host(st.db.alert_url(&proj.id)?.as_deref()))
+}
+
+#[derive(Deserialize)]
+struct AlertInput {
+    url: String,
+}
+
+async fn put_alerts(State(st): St, Path(key): Path<String>, body: axum::body::Bytes) -> Res<Value> {
+    // Read by hand: what the usual reader says about a wrong body can quote it.
+    let input: AlertInput = serde_json::from_slice(&body)
+        .map_err(|_| bad("the request body must be JSON with a \"url\""))?;
+    let url = alerts::check_url(&input.url).map_err(bad)?;
+    let proj = project(&st, &key)?;
+    st.db.set_alert_url(&proj.id, url.as_str())?;
+    Ok(shown_host(Some(url.as_str())))
+}
+
+async fn delete_alerts(State(st): St, Path(key): Path<String>) -> Res<Value> {
+    let proj = project(&st, &key)?;
+    Ok(Json(
+        json!({ "removed": st.db.remove_alert_url(&proj.id)? }),
+    ))
+}
+
+/// Send one test message now, and say how the receiver took it.
+async fn test_alerts(State(st): St, Path(key): Path<String>) -> Res<Value> {
+    let proj = project(&st, &key)?;
+    let url = st.db.alert_url(&proj.id)?.ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "no alerts address is set for this project".into(),
+        )
+    })?;
+    let sent = alerts::send(&st.alerts, &url, &alerts::test_message(&proj.name)).await;
+    let (delivered, detail) = match sent {
+        Ok(status) => (true, status.to_string()),
+        Err(why) => (false, why),
+    };
+    Ok(Json(json!({ "delivered": delivered, "detail": detail })))
 }
 
 /// A git host says a repository was pushed to. Not behind a token: the
@@ -1222,6 +1280,7 @@ async fn remove_from_preview(
     service_id: &str,
     env: &Environment,
 ) -> Result<(), ApiError> {
+    let _leaving = st.leaving(&env.id);
     deploy::stop_in_flight_in(st, service_id, &env.id).await;
     deploy::stop_service(st, service_id, Some(&env.id)).await;
     let ids = st.db.deployment_ids_in(service_id, &env.id)?;
@@ -1578,6 +1637,11 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/projects/{id}/environments", post(create_environment))
         .route("/projects/{id}/services", post(create_service))
         .route(
+            "/projects/{id}/alerts",
+            get(get_alerts).put(put_alerts).delete(delete_alerts),
+        )
+        .route("/projects/{id}/alerts/test", post(test_alerts))
+        .route(
             "/services/{id}",
             get(get_service)
                 .patch(update_service)
@@ -1701,6 +1765,18 @@ mod tests {
         assert!(ok(Method::DELETE, "/domains/nosuch".into()));
         assert!(ok(Method::DELETE, "/crons/nosuch".into()));
         assert_eq!(st.db.project_of("tokens", "x"), None);
+        // The server calls an alerts address from its own network, so a token
+        // for one project may look at its own, and never set or use it.
+        for (path, method) in [
+            ("/projects/mine/alerts", Method::PUT),
+            ("/projects/mine/alerts", Method::DELETE),
+            ("/projects/mine/alerts/test", Method::POST),
+            ("/api/v1/projects/mine/alerts/", Method::PUT),
+        ] {
+            assert!(!ok(method.clone(), path.into()), "{method} {path}");
+        }
+        assert!(ok(Method::GET, "/projects/mine/alerts".into()));
+        assert!(!ok(Method::GET, "/projects/other/alerts".into()));
         // An encoded path is refused to a role that is not admin as well.
         assert!(!super::may("deploy", &Method::GET, "/projects/oth%65r"));
         assert!(!super::may("read", &Method::GET, "/services/x%2Fvariables"));
@@ -1750,6 +1826,20 @@ mod tests {
             (Method::DELETE, "/tokens/t1"),
         ];
         for (method, path) in changes {
+            assert!(may("admin", &method, path));
+            assert!(!may("deploy", &method, path), "{method} {path}");
+            assert!(!may("read", &method, path), "{method} {path}");
+        }
+        // Alerts: every role may see where they go; only admin changes that.
+        let alerts = "/projects/shop/alerts";
+        for role in ["admin", "deploy", "read"] {
+            assert!(may(role, &Method::GET, alerts), "{role}");
+        }
+        for (method, path) in [
+            (Method::PUT, alerts),
+            (Method::DELETE, alerts),
+            (Method::POST, "/projects/shop/alerts/test"),
+        ] {
             assert!(may("admin", &method, path));
             assert!(!may("deploy", &method, path), "{method} {path}");
             assert!(!may("read", &method, path), "{method} {path}");
@@ -2117,6 +2207,62 @@ mod tests {
             status(store_upload(chunks(&[&[0x1f, 0x8b]]), &nowhere, 10).await),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[tokio::test]
+    async fn an_alerts_address_is_set_shown_by_its_host_only_and_removed() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let st = testing::state(dir.path());
+        let token = super::super::new_token();
+        st.db.insert_token("t", &hash_token(&token)).unwrap();
+        st.db.create_project("shop").unwrap();
+        let app = router(st.clone());
+        let ask = |method: &str, path: &str, body: &str| {
+            let req = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/projects/{path}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status().as_u16();
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let none = (200, r#"{"host":null}"#.to_string());
+        assert_eq!(ask("GET", "shop/alerts", "").await, none);
+        assert_eq!(ask("POST", "shop/alerts/test", "").await.0, 404);
+        // Refused, without saying the address back.
+        for body in [
+            r#""https://hooks.example.com/s3cret""#,
+            r#"{"url": ["https://hooks.example.com/s3cret"]}"#,
+            r#"{"url": "ftp://hooks.example.com/s3cret"}"#,
+            r#"{"url": "https://me:s3cret@hooks.example.com/"}"#,
+            "s3cret",
+        ] {
+            let (status, said) = ask("PUT", "shop/alerts", body).await;
+            assert_eq!(status, 400, "{body}: {said}");
+            assert!(!said.contains("s3cret"), "{said}");
+        }
+        assert_eq!(ask("GET", "shop/alerts", "").await, none);
+
+        let body = r#"{"url": "https://hooks.example.com/s3cret?key=s3cret"}"#;
+        let set = (200, r#"{"host":"hooks.example.com"}"#.to_string());
+        assert_eq!(ask("PUT", "shop/alerts", body).await, set);
+        assert_eq!(ask("GET", "shop/alerts", "").await, set);
+        assert_eq!(ask("PUT", "nosuch/alerts", body).await.0, 404);
+
+        assert_eq!(
+            ask("DELETE", "shop/alerts", "").await,
+            (200, r#"{"removed":true}"#.to_string())
+        );
+        assert_eq!(ask("GET", "shop/alerts", "").await, none);
     }
 
     #[tokio::test]
