@@ -295,6 +295,29 @@ enum AlertsCmd {
     Remove,
     /// Send a test message to the address now
     Test,
+    /// Show or change from where on a service is reported; "off" is never
+    Limits {
+        /// Percent of the service's own memory limit
+        #[arg(long, value_name = "PERCENT|off", value_parser = number_or_off)]
+        memory: Option<u32>,
+        /// Percent of one processor core
+        #[arg(long, value_name = "PERCENT|off", value_parser = number_or_off)]
+        cpu: Option<u32>,
+        /// Percent of requests that fail (5xx)
+        #[arg(long, value_name = "PERCENT|off", value_parser = number_or_off)]
+        errors: Option<u32>,
+        /// Milliseconds that 95% of the answers stay within
+        #[arg(long, value_name = "MS|off", value_parser = number_or_off)]
+        slow: Option<u32>,
+    },
+}
+
+/// A number, where "off" is 0.
+fn number_or_off(given: &str) -> Result<u32, String> {
+    match given {
+        "off" => Ok(0),
+        n => n.parse().map_err(|_| "give a whole number, or off".into()),
+    }
 }
 
 #[derive(Subcommand)]
@@ -575,6 +598,20 @@ fn main() {
             Some(AlertsCmd::Set { url }) => cli::alerts_set(&c, url),
             Some(AlertsCmd::Remove) => cli::alerts_remove(&c),
             Some(AlertsCmd::Test) => cli::alerts_test(&c),
+            Some(AlertsCmd::Limits {
+                memory,
+                cpu,
+                errors,
+                slow,
+            }) => cli::alerts_limits(
+                &c,
+                freeway::model::AlertLimitsInput {
+                    memory_percent: memory,
+                    cpu_percent: cpu,
+                    error_percent: errors,
+                    slow_ms: slow,
+                },
+            ),
         }),
         Cmd::Stats => ctx().and_then(|c| cli::stats(&c)),
         Cmd::Down => ctx().and_then(|c| cli::down(&c)),

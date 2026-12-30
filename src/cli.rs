@@ -1301,6 +1301,48 @@ pub fn alerts_show(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Show from where on an alert is sent, after making the changes given.
+pub fn alerts_limits(ctx: &Ctx, new: crate::model::AlertLimitsInput) -> Result<()> {
+    let path = format!("{}/limits", alerts_path(ctx));
+    let limits = if new == Default::default() {
+        ctx.client.get(&path)?
+    } else {
+        ctx.client.put(&path, &json!(new))?
+    };
+    say!("{}", limit_lines(&limits));
+    Ok(())
+}
+
+fn limit_lines(limits: &crate::model::AlertLimits) -> String {
+    let line = |name: &str, from: u32, what: &str| match from {
+        0 => format!("{name:<11}off"),
+        n => format!("{name:<11}{n}{what}"),
+    };
+    [
+        line(
+            "Memory",
+            limits.memory_percent,
+            "% of the service's own limit, for 5 minutes",
+        ),
+        line(
+            "Processor",
+            limits.cpu_percent,
+            "% of one core, for 5 minutes",
+        ),
+        line(
+            "Errors",
+            limits.error_percent,
+            "% of requests failed (5xx) in 5 minutes",
+        ),
+        line(
+            "Slow",
+            limits.slow_ms,
+            " ms for 95% of the answers in 5 minutes",
+        ),
+    ]
+    .join("\n")
+}
+
 pub fn alerts_set(ctx: &Ctx, url: String) -> Result<()> {
     let set: Value = ctx.client.put(&alerts_path(ctx), &json!({ "url": url }))?;
     say!(
@@ -1788,6 +1830,21 @@ mod tests {
         assert_eq!(moved([].into_iter()), 0);
         assert_eq!(moved([5].into_iter()), 0, "one reading shows no change");
         assert_eq!(moved([5, 9, 9, 12].into_iter()), 7);
+    }
+
+    #[test]
+    fn alert_limits_are_listed_with_their_units() {
+        let limits = crate::model::AlertLimits {
+            slow_ms: 500,
+            ..Default::default()
+        };
+        assert_eq!(
+            limit_lines(&limits),
+            "Memory     90% of the service's own limit, for 5 minutes\n\
+             Processor  off\n\
+             Errors     off\n\
+             Slow       500 ms for 95% of the answers in 5 minutes"
+        );
     }
 
     #[test]

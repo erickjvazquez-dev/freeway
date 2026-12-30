@@ -1099,6 +1099,25 @@ async fn put_alerts(State(st): St, Path(key): Path<String>, body: axum::body::By
     Ok(shown_host(Some(url.as_str())))
 }
 
+async fn get_alert_limits(
+    State(st): St,
+    Path(key): Path<String>,
+) -> Res<crate::model::AlertLimits> {
+    let proj = project(&st, &key)?;
+    Ok(Json(st.db.alert_limits(&proj.id)?))
+}
+
+async fn put_alert_limits(
+    State(st): St,
+    Path(key): Path<String>,
+    Json(input): Json<crate::model::AlertLimitsInput>,
+) -> Res<crate::model::AlertLimits> {
+    let proj = project(&st, &key)?;
+    let limits = st.db.alert_limits(&proj.id)?.with(input).map_err(bad)?;
+    st.db.set_alert_limits(&proj.id, &limits)?;
+    Ok(Json(limits))
+}
+
 async fn delete_alerts(State(st): St, Path(key): Path<String>) -> Res<Value> {
     let proj = project(&st, &key)?;
     Ok(Json(
@@ -1830,6 +1849,10 @@ pub fn router(st: Arc<AppState>) -> Router {
             "/projects/{id}/alerts",
             get(get_alerts).put(put_alerts).delete(delete_alerts),
         )
+        .route(
+            "/projects/{id}/alerts/limits",
+            get(get_alert_limits).put(put_alert_limits),
+        )
         .route("/projects/{id}/alerts/test", post(test_alerts))
         .route(
             "/services/{id}",
@@ -1983,6 +2006,7 @@ mod tests {
             ("/projects/mine/alerts", Method::PUT),
             ("/projects/mine/alerts", Method::DELETE),
             ("/projects/mine/alerts/test", Method::POST),
+            ("/projects/mine/alerts/limits", Method::PUT),
             ("/api/v1/projects/mine/alerts/", Method::PUT),
         ] {
             assert!(!ok(method.clone(), path.into()), "{method} {path}");
@@ -2057,6 +2081,7 @@ mod tests {
             (Method::PUT, alerts),
             (Method::DELETE, alerts),
             (Method::POST, "/projects/shop/alerts/test"),
+            (Method::PUT, "/projects/shop/alerts/limits"),
         ] {
             assert!(may("admin", &method, path));
             assert!(!may("deploy", &method, path), "{method} {path}");
@@ -2441,6 +2466,7 @@ mod tests {
                 .method(method)
                 .uri(format!("/api/v1/projects/{path}"))
                 .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap();
             let app = app.clone();
@@ -2475,6 +2501,28 @@ mod tests {
         assert_eq!(ask("PUT", "shop/alerts", body).await, set);
         assert_eq!(ask("GET", "shop/alerts", "").await, set);
         assert_eq!(ask("PUT", "nosuch/alerts", body).await.0, 404);
+
+        // From where on it is told about high use.
+        let limits = |memory: u32, slow: u32| {
+            let body = format!(
+                r#"{{"memory_percent":{memory},"cpu_percent":0,"error_percent":0,"slow_ms":{slow}}}"#
+            );
+            (200, body)
+        };
+        assert_eq!(ask("GET", "shop/alerts/limits", "").await, limits(90, 0));
+        for (body, after) in [
+            (r#"{"slow_ms":500}"#, limits(90, 500)),
+            (r#"{"memory_percent":0,"slow_ms":null}"#, limits(0, 500)),
+        ] {
+            assert_eq!(ask("PUT", "shop/alerts/limits", body).await, after);
+        }
+        let (status, said) = ask("PUT", "shop/alerts/limits", r#"{"error_percent":101}"#).await;
+        assert_eq!(status, 400, "{said}");
+        assert_eq!(
+            ask("PUT", "shop/alerts/limits", r#"{"disk":1}"#).await.0,
+            422
+        );
+        assert_eq!(ask("GET", "shop/alerts/limits", "").await, limits(0, 500));
 
         assert_eq!(
             ask("DELETE", "shop/alerts", "").await,

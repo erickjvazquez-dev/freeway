@@ -113,7 +113,7 @@ pub struct Cron {
 }
 
 /// What a running service is using right now.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Usage {
     /// Percent of one core (200 is two cores flat out).
     pub cpu_percent: f64,
@@ -171,6 +171,58 @@ pub struct RequestPoint {
     /// was counted before these were kept.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub times: Vec<(u16, u64)>,
+}
+
+/// From where on a project's alerts address is told about a service. 0 is
+/// never. What was stored before a field existed gets that field's default.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct AlertLimits {
+    /// Of the service's own memory limit; one without a limit is not watched.
+    pub memory_percent: u32,
+    /// Of one core, so a service busy on two uses 200.
+    pub cpu_percent: u32,
+    /// The share of requests answered with a 5xx status.
+    pub error_percent: u32,
+    /// The time 95% of the answers stay within.
+    pub slow_ms: u32,
+}
+
+impl Default for AlertLimits {
+    fn default() -> Self {
+        AlertLimits {
+            memory_percent: 90,
+            cpu_percent: 0,
+            error_percent: 0,
+            slow_ms: 0,
+        }
+    }
+}
+
+/// Changes to those. What is left out stays as it is.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AlertLimitsInput {
+    pub memory_percent: Option<u32>,
+    pub cpu_percent: Option<u32>,
+    pub error_percent: Option<u32>,
+    pub slow_ms: Option<u32>,
+}
+
+impl AlertLimits {
+    /// These limits with changes made, or why the changes make no sense.
+    pub fn with(self, new: AlertLimitsInput) -> Result<Self, String> {
+        let pick = |new: Option<u32>, old: u32, most: u32, what: &str| match new {
+            Some(n) if n > most => Err(format!("{what} can be {most} at most")),
+            new => Ok(new.unwrap_or(old)),
+        };
+        Ok(AlertLimits {
+            memory_percent: pick(new.memory_percent, self.memory_percent, 100, "memory")?,
+            cpu_percent: pick(new.cpu_percent, self.cpu_percent, 100_000, "cpu")?,
+            error_percent: pick(new.error_percent, self.error_percent, 100, "errors")?,
+            slow_ms: pick(new.slow_ms, self.slow_ms, 3_600_000, "slow")?,
+        })
+    }
 }
 
 /// Answer times are counted in this many buckets. Those of several minutes
@@ -362,6 +414,28 @@ pub struct ServerInfo {
 #[cfg(test)]
 mod request_tests {
     use super::*;
+
+    #[test]
+    fn alert_limits_change_one_at_a_time_and_stay_in_range() {
+        let new = |text: &str| serde_json::from_str::<AlertLimitsInput>(text).unwrap();
+        let limits = AlertLimits::default()
+            .with(new(r#"{"cpu_percent":250,"slow_ms":500}"#))
+            .unwrap();
+        assert_eq!((limits.memory_percent, limits.cpu_percent), (90, 250));
+        let limits = limits.with(new(r#"{"memory_percent":0}"#)).unwrap();
+        assert_eq!((limits.memory_percent, limits.slow_ms), (0, 500));
+        for wrong in [
+            r#"{"memory_percent":101}"#,
+            r#"{"cpu_percent":100001}"#,
+            r#"{"error_percent":101}"#,
+            r#"{"slow_ms":3600001}"#,
+        ] {
+            assert!(limits.with(new(wrong)).unwrap_err().contains("at most"));
+        }
+        assert!(serde_json::from_str::<AlertLimitsInput>(r#"{"memry":1}"#).is_err());
+        let old: AlertLimits = serde_json::from_str(r#"{"cpu_percent":5}"#).unwrap();
+        assert_eq!((old.memory_percent, old.cpu_percent), (90, 5));
+    }
 
     #[test]
     fn every_time_has_a_narrow_bucket_of_its_own_range() {

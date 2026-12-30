@@ -17,13 +17,17 @@ pub struct Db(Mutex<Connection>, Cipher, StatusEvents);
 /// The status of an event about a backup.
 pub const BACKUP_FAILED: &str = "backup failed";
 
-/// The status of an event about a live deployment close to its memory limit.
+/// The statuses of events about a live deployment that went over one of its
+/// project's limits.
 pub const MEMORY_HIGH: &str = "memory high";
+pub const CPU_HIGH: &str = "processor high";
+pub const ERRORS_HIGH: &str = "errors high";
+pub const SLOW: &str = "slow";
 
 /// A deployment that has just failed or crashed: its id and the new status.
-/// Or a backup that failed: its id and `BACKUP_FAILED`. Or a deployment that
-/// is running out of memory: its id and `MEMORY_HIGH`.
-pub type StatusEvent = (String, String);
+/// Or a backup that failed: its id and `BACKUP_FAILED`. Or a deployment over
+/// a limit: its id, which limit, and how far; for the others that is stored.
+pub type StatusEvent = (String, String, Option<String>);
 
 /// Where those are sent. The receiving end waits here until someone takes it,
 /// so what happens while the server is still starting is not lost.
@@ -132,6 +136,9 @@ CREATE TABLE IF NOT EXISTS domains(
 CREATE TABLE IF NOT EXISTS alerts(
   project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
   url TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS alert_limits(
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  limits TEXT NOT NULL);
 ";
 
 const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas,tcp_port,sleep_after,deploy_on_push";
@@ -792,7 +799,7 @@ impl Db {
         )?;
         if before.is_some_and(|before| before != status) {
             // Nobody listening is no reason for the change to fail.
-            let _ = self.2.tx.send((id.to_string(), status.to_string()));
+            let _ = self.2.tx.send((id.to_string(), status.to_string(), None));
         }
         Ok(())
     }
@@ -834,6 +841,26 @@ impl Db {
                 project_id,
                 self.1.seal(&format!("alerts:{project_id}"), url)
             ],
+        )?;
+        Ok(())
+    }
+
+    /// From where on the project's address is told about a service.
+    pub fn alert_limits(&self, project_id: &str) -> R<AlertLimits> {
+        let stored: Option<String> = self.one(
+            "SELECT limits FROM alert_limits WHERE project_id=?",
+            [project_id],
+            |r| r.get(0),
+        )?;
+        Ok(stored
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn set_alert_limits(&self, project_id: &str, limits: &AlertLimits) -> R<()> {
+        self.c().execute(
+            "INSERT OR REPLACE INTO alert_limits VALUES(?,?)",
+            params![project_id, serde_json::to_string(limits).ok()],
         )?;
         Ok(())
     }
@@ -1189,14 +1216,18 @@ impl Db {
         )
     }
 
-    /// Have an alert sent about a live deployment close to its memory limit.
-    pub fn report_memory(&self, id: &str) {
-        let _ = self.2.tx.send((id.to_string(), MEMORY_HIGH.to_string()));
+    /// Have an alert sent about a live deployment over one of the limits.
+    pub fn report_over(&self, id: &str, status: &str, how: String) {
+        let event = (id.to_string(), status.to_string(), Some(how));
+        let _ = self.2.tx.send(event);
     }
 
     /// Have an alert sent about a backup that failed.
     pub fn report_backup(&self, id: &str) {
-        let _ = self.2.tx.send((id.to_string(), BACKUP_FAILED.to_string()));
+        let _ = self
+            .2
+            .tx
+            .send((id.to_string(), BACKUP_FAILED.to_string(), None));
     }
 
     /// Whether a service uses its second volume: a restore fills the one that
@@ -1615,7 +1646,10 @@ mod tests {
         db.set_status(&early, "failed", Some("no")).unwrap();
         let mut events = db.status_events().unwrap();
         assert!(db.status_events().is_none(), "there is one receiver");
-        assert_eq!(events.try_recv().unwrap(), (early.clone(), "failed".into()));
+        assert_eq!(
+            events.try_recv().unwrap(),
+            (early.clone(), "failed".into(), None)
+        );
 
         let dep = new();
         for quiet in ["building", "deploying", "active", "asleep", "removed"] {
@@ -1624,7 +1658,10 @@ mod tests {
         assert!(events.try_recv().is_err());
         db.set_status(&dep, "crashed", Some("gone")).unwrap();
         db.set_status(&dep, "crashed", Some("gone again")).unwrap();
-        assert_eq!(events.try_recv().unwrap(), (dep.clone(), "crashed".into()));
+        assert_eq!(
+            events.try_recv().unwrap(),
+            (dep.clone(), "crashed".into(), None)
+        );
         assert!(events.try_recv().is_err(), "a repeat is not news");
         // A deployment that does not exist changed nothing.
         db.set_status("nosuch", "failed", None).unwrap();

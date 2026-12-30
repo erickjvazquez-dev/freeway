@@ -756,7 +756,8 @@ mod tests {
             events.try_recv().unwrap(),
             (
                 made[0].id.clone(),
-                crate::server::db::BACKUP_FAILED.to_string()
+                crate::server::db::BACKUP_FAILED.to_string(),
+                None
             )
         );
         assert!(events.try_recv().is_err());
