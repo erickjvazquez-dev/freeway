@@ -88,10 +88,11 @@ jobs:
         with: { path: files, merge-multiple: true }
       - name: install on old and new systems
         run: |
-          for image in debian:11-slim rockylinux/rockylinux:8 ubuntu:24.04 fedora:latest; do
+          # The first and third are Debian 11 and Ubuntu 24.04 with curl in them:
+          # nothing here depends on an old system's package server.
+          for image in buildpack-deps:bullseye-curl rockylinux/rockylinux:8 buildpack-deps:noble-curl fedora:latest; do
             echo "== $image"
             docker run --rm -v "$PWD:/w:ro" -e FREEWAY_RELEASE_URL=file:///w/files "$image" sh -euc '
-              command -v curl >/dev/null || { apt-get update -qq && apt-get install -qq -y curl ca-certificates; } >/dev/null 2>&1
               command -v tar >/dev/null || dnf -q -y install tar >/dev/null
               sh /w/install.sh; "$HOME/.local/bin/freeway" --version'
           done
