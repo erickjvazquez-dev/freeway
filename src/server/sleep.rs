@@ -93,14 +93,26 @@ pub fn due(svc: &Service, idle: Option<Duration>) -> bool {
     }
 }
 
-/// The copies of a deployment that take requests: all of them, except a
-/// first one that was taken out of service.
-fn serving(st: &AppState, dep: &Deployment) -> Vec<String> {
+/// The copies of a deployment that take requests, each with the port it
+/// listens on: all of them, except a first one that was taken out of service.
+fn serving(st: &AppState, dep: &Deployment) -> Vec<(String, u16)> {
     let copies = st.db.copies(&dep.id).unwrap_or_default();
-    let out = copies.iter().any(|(_, port)| Some(*port) == dep.host_port);
-    deploy::copy_ids(st, &dep.id)
+    serving_of(&dep.id, dep.host_port, &copies)
+}
+
+/// The first copy listens on the deployment's port. Once it is taken out of
+/// service, one of the others answers there, and it is left off the list.
+fn serving_of(dep_id: &str, host_port: Option<u16>, copies: &[(u32, u16)]) -> Vec<(String, u16)> {
+    let first = host_port
+        .filter(|port| !copies.iter().any(|(_, p)| p == port))
+        .map(|port| (dep_id.to_string(), port));
+    first
         .into_iter()
-        .skip(usize::from(out))
+        .chain(
+            copies
+                .iter()
+                .map(|&(n, port)| (deploy::copy_id(dep_id, n), port)),
+        )
         .collect()
 }
 
@@ -142,14 +154,16 @@ pub async fn put_to_sleep(
             svc.sleep_after.unwrap_or(0)
         ),
     );
-    for id in serving(st, dep) {
+    for (id, _) in serving(st, dep) {
         st.runtime.pause(&id).await;
     }
     true
 }
 
-/// Start a sleeping deployment again and wait until it answers. `Ok` once
-/// requests can be sent to it (also when something else woke it first).
+/// Start a sleeping deployment again and wait until every copy of it answers:
+/// requests are shared between the copies as soon as it is marked active, so
+/// one still starting would turn its share away. `Ok` once requests can be
+/// sent to it (also when something else woke it first).
 pub async fn wake(st: &Arc<AppState>, dep_id: &str) -> Result<(), String> {
     let gone = || "the service is no longer deployed here".to_string();
     let dep = st.db.deployment(dep_id).ok().flatten().ok_or_else(gone)?;
@@ -167,9 +181,9 @@ pub async fn wake(st: &Arc<AppState>, dep_id: &str) -> Result<(), String> {
     let started = Instant::now();
     let log = st.log_path(&dep.id);
     logline(&log, "==> Waking for a request");
-    let ids = serving(st, &dep);
+    let mut copies = serving(st, &dep);
     let mut woken = Ok(());
-    for id in &ids {
+    for (id, _) in &copies {
         if st.runtime.restart_existing(id).await {
             st.runtime.follow_container(id, &log, false);
         } else {
@@ -183,8 +197,18 @@ pub async fn wake(st: &Arc<AppState>, dep_id: &str) -> Result<(), String> {
                 .and_then(|a| st.derived(a).healthcheck_path)
         });
         let limit = Duration::from_secs(st.cfg.health_timeout_secs);
-        let first = ids.first().map(String::as_str).unwrap_or(dep_id);
-        woken = deploy::wait_healthy(st, first, port, path.as_deref(), limit).await;
+        if copies.is_empty() {
+            copies.push((dep_id.to_string(), port));
+        }
+        let path = path.as_deref();
+        woken = futures_util::future::join_all(
+            copies
+                .iter()
+                .map(|(id, port)| deploy::wait_healthy(st, id, *port, path, limit)),
+        )
+        .await
+        .into_iter()
+        .collect();
     }
     match woken {
         Ok(()) => {
@@ -283,6 +307,27 @@ mod tests {
         assert!(!due(&service(Some(0), None), mins(500)));
         // Reached on a public port: nothing would wake it.
         assert!(!due(&service(Some(10), Some(5432)), mins(500)));
+    }
+
+    #[test]
+    fn every_serving_copy_is_listed_with_its_own_port() {
+        let at = |id: &str, port: u16| (id.to_string(), port);
+        assert_eq!(serving_of("d", Some(4000), &[]), [at("d", 4000)]);
+        let two = [(1, 4001), (2, 4002)];
+        assert_eq!(
+            serving_of("d", Some(4000), &two),
+            [at("d", 4000), at("d-r1", 4001), at("d-r2", 4002)]
+        );
+        // The first is out of service: a copy answers on the deployment's port.
+        assert_eq!(
+            serving_of("d", Some(4001), &two),
+            [at("d-r1", 4001), at("d-r2", 4002)]
+        );
+        assert_eq!(
+            serving_of("d", None, &two),
+            [at("d-r1", 4001), at("d-r2", 4002)]
+        );
+        assert!(serving_of("d", None, &[]).is_empty());
     }
 
     #[tokio::test]

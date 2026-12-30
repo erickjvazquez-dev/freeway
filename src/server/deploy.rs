@@ -388,7 +388,7 @@ async fn launch(
 
 /// The name the runtime knows a deployment's nth copy by. The first copy is
 /// the deployment itself.
-fn copy_id(dep_id: &str, n: u32) -> String {
+pub(crate) fn copy_id(dep_id: &str, n: u32) -> String {
     format!("{dep_id}-r{n}")
 }
 

@@ -258,6 +258,25 @@ stats="$(cd "$WORK/api" && "$FREEWAY" stats 2>&1)"
 echo "$stats" | grep -qE "^Network +[0-9.]+ (B|kB|MB) in, [0-9.]+ (B|kB|MB) out" && echo "$stats" | grep -q "^Disk " && ! echo "$stats" | grep -q "^Network    0 B in" \
   && echo "  ok   network and disk traffic are reported: $(echo "$stats" | grep "^Network")" || { echo "  FAIL no traffic figures: $stats"; fails=$((fails + 1)); }
 echo "$stats" | grep -q "of 192 MiB" && echo "  ok   usage adds the copies up" || { echo "  FAIL usage with two copies: $stats"; fails=$((fails + 1)); }
+# Asleep with two copies, then asked by several at once: no request may reach
+# a copy that is not answering yet.
+(cd "$WORK/api" && "$FREEWAY" set --sleep-after 1 >/dev/null 2>&1) || { echo "  FAIL sleep when idle could not be set"; fails=$((fails + 1)); }
+slept=""
+for _ in $(seq 1 110); do
+  sleep 1
+  (cd "$WORK/api" && "$FREEWAY" status 2>/dev/null | grep -qE "api +asleep") && { slept=yes; break; }
+done
+[ -n "$slept" ] && echo "  ok   a service with two copies goes to sleep" || { echo "  FAIL the idle service with two copies did not go to sleep"; fails=$((fails + 1)); }
+# Waited for by name: a bare wait would also wait for the server.
+pids=""
+for i in 1 2 3 4 5 6; do
+  curl -s -o /dev/null --max-time 60 -w '%{http_code}' -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" >"$WORK/wake$i.code" &
+  pids="$pids $!"
+done
+wait $pids
+codes="$(for i in 1 2 3 4 5 6; do cat "$WORK/wake$i.code"; echo; done | tr '\n' ' ')"
+[ "$codes" = "200 200 200 200 200 200 " ] && echo "  ok   six requests at once wake a sleeping service with two copies, and all are answered" || { echo "  FAIL six requests at once to a sleeping service with two copies, got: $codes"; fails=$((fails + 1)); }
+(cd "$WORK/api" && "$FREEWAY" set --sleep-after 0 >/dev/null 2>&1) || true
 docker stop "$(copies_of_api "" | tail -1)" >/dev/null 2>&1
 bad=0; for _ in $(seq 1 6); do curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" | grep -q "greeting=hola" || bad=$((bad + 1)); done
 [ "$bad" = "0" ] && echo "  ok   with one copy stopped every request is still answered" || { echo "  FAIL $bad of 6 requests failed with one copy stopped"; fails=$((fails + 1)); }
