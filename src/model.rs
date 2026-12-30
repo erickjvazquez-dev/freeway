@@ -54,6 +54,29 @@ pub struct Service {
     pub sleep_after: Option<u32>,
 }
 
+/// A copy of a service's volume.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Backup {
+    pub id: String,
+    pub service_id: String,
+    pub environment_id: String,
+    pub created_at: i64,
+    /// Of the compressed file, in bytes.
+    pub size: u64,
+    /// Why it was made: `by hand`, or `before restoring <id>`.
+    pub kind: String,
+    /// `running`, `ready` or `failed`; `restoring` while its data is put
+    /// into a new volume, then `starting` once the service uses that one.
+    pub state: String,
+    pub error: Option<String>,
+}
+
+impl Backup {
+    pub fn is_busy(&self) -> bool {
+        matches!(self.state.as_str(), "running" | "restoring" | "starting")
+    }
+}
+
 /// A command run in a service on a schedule.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Cron {

@@ -145,6 +145,19 @@ kept "set v 42" >/dev/null
 (cd "$WORK/store" && "$FREEWAY" deploy >"$WORK/store2.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/store2.log"; }
 said="$(kept "get v")"
 [ "$said" = 42 ] && echo "  ok   what redis held in memory is there after a redeploy" || { echo "  FAIL after a redeploy redis said: $said"; fails=$((fails + 1)); }
+(cd "$WORK/store" && "$FREEWAY" backup) >"$WORK/backup.log" 2>&1 && grep -q "^Made backup" "$WORK/backup.log" && echo "  ok   a volume is backed up" || { echo "  FAIL backup"; cat "$WORK/backup.log"; fails=$((fails + 1)); }
+backup="$(sed -n 's/^Made backup \([0-9a-f]*\).*/\1/p' "$WORK/backup.log")"
+kept "set v 7" >/dev/null; kept "set later 1" >/dev/null
+(cd "$WORK/store" && "$FREEWAY" backup restore "$backup") >"$WORK/restore.log" 2>&1 || { echo "  FAIL restore"; cat "$WORK/restore.log"; fails=$((fails + 1)); }
+said="$(kept "get v") $(kept "exists later")"
+[ "$said" = "42 0" ] && echo "  ok   a restore brings back what was there, and only that" || { echo "  FAIL after a restore redis said: $said"; fails=$((fails + 1)); }
+before="$(cd "$WORK/store" && "$FREEWAY" backup list | sed -n 's/^\([0-9a-f]*\) .*before restoring.*/\1/p')"
+(cd "$WORK/store" && "$FREEWAY" backup restore "$before") >"$WORK/restore2.log" 2>&1 || { echo "  FAIL restoring what was there before"; cat "$WORK/restore2.log"; fails=$((fails + 1)); }
+said="$(kept "get v") $(kept "exists later")"
+[ "$said" = "7 1" ] && echo "  ok   and what it replaced can be restored too" || { echo "  FAIL after going back redis said: $said"; fails=$((fails + 1)); }
+(cd "$WORK/store" && "$FREEWAY" backup restore "$backup" && "$FREEWAY" backup download "$backup" b.tar.gz) >"$WORK/restore3.log" 2>&1
+said="$(cd "$WORK/store" && tar -tzf b.tar.gz 2>&1)"
+grep -q dump.rdb <<<"$said" && echo "  ok   a backup can be downloaded" || { echo "  FAIL the download: $said"; cat "$WORK/restore3.log"; fails=$((fails + 1)); }
 (cd "$WORK/store" && "$FREEWAY" set --start 'exit 7' >/dev/null && "$FREEWAY" deploy >"$WORK/store3.log" 2>&1; echo $? >"$WORK/store3.exit") &
 broken=$!
 

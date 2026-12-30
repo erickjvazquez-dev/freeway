@@ -1,6 +1,6 @@
 //! The HTTP API. Everything under `/api/v1` needs a bearer token.
 
-use super::{alerts, db, deploy, hash_token, runtime, AppState};
+use super::{alerts, backup, db, deploy, hash_token, runtime, AppState};
 use crate::{model::*, validate};
 use axum::{
     body::Body,
@@ -172,7 +172,7 @@ pub const ROLES: [&str; 3] = ["admin", "deploy", "read"];
 /// Whether a token with this role may make this request.
 ///
 /// `admin` may do everything. `read` may look, but not at variables (they
-/// hold secrets) or at the list of tokens. `deploy` may do what `read` may,
+/// hold secrets), at what is in a backup, or at the list of tokens. `deploy` may do what `read` may,
 /// and also deploy: upload a folder, deploy again, or roll back. Anything
 /// this function does not know is refused to all but `admin`.
 pub fn may(role: &str, method: &axum::http::Method, path: &str) -> bool {
@@ -187,8 +187,11 @@ pub fn may(role: &str, method: &axum::http::Method, path: &str) -> bool {
     }
     let path = path.strip_prefix("/api/v1").unwrap_or(path);
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
-    let looks =
-        *method == Method::GET && !matches!(parts[..], ["tokens"] | ["services", _, "variables"]);
+    let looks = *method == Method::GET
+        && !matches!(
+            parts[..],
+            ["tokens"] | ["services", _, "variables"] | ["backups", ..]
+        );
     let deploys = *method == Method::POST
         && matches!(
             parts[..],
@@ -232,6 +235,7 @@ pub fn within(st: &AppState, project_id: &str, method: &axum::http::Method, path
             .map(|s| s.project_id),
         ["domains", id] => st.db.project_of("domains", id),
         ["crons", id] => st.db.project_of("crons", id),
+        ["backups", id, ..] => st.db.project_of("backups", id),
         // A shell's session is a secret handed out when the shell was
         // opened, and opening it was checked.
         ["shells", _, "input"] => return true,
@@ -888,6 +892,7 @@ fn remove_service_files(st: &Arc<AppState>, service_id: &str) -> Result<(), ApiE
             .collect(),
         None => Vec::new(),
     };
+    let _ = std::fs::remove_dir_all(backup::folder(st, service_id));
     for env in &envs {
         // The process runtime keeps a volume as a folder.
         let dir = st
@@ -907,7 +912,7 @@ fn remove_service_files(st: &Arc<AppState>, service_id: &str) -> Result<(), ApiE
             .collect();
         let volumes = envs
             .iter()
-            .map(|env| runtime::volume_name(&service_id, env))
+            .flat_map(|env| runtime::volume_names(&service_id, env))
             .collect();
         tokio::spawn(async move {
             st.runtime.remove("image", images).await;
@@ -1285,6 +1290,7 @@ async fn remove_from_preview(
     deploy::stop_service(st, service_id, Some(&env.id)).await;
     let ids = st.db.deployment_ids_in(service_id, &env.id)?;
     remove_deployment_files(st, service_id, ids);
+    backup::remove_all_in(st, service_id, &env.id);
     st.db.forget_service_in(service_id, &env.id)?;
     st.db.remove_preview(service_id, &env.id)?;
     // A preview's data is its own and goes with it.
@@ -1294,9 +1300,9 @@ async fn remove_from_preview(
             .join("volumes")
             .join(format!("{service_id}-{}", env.name)),
     );
-    let volume = runtime::volume_name(service_id, &env.name);
+    let volumes = runtime::volume_names(service_id, &env.name).to_vec();
     let st = st.clone();
-    tokio::spawn(async move { st.runtime.remove("volume", vec![volume]).await });
+    tokio::spawn(async move { st.runtime.remove("volume", volumes).await });
     Ok(())
 }
 
@@ -1599,6 +1605,73 @@ async fn delete_cron(State(st): St, Path(id): Path<String>) -> Res<Value> {
     Ok(Json(json!({ "deleted": id })))
 }
 
+// Backups of a service's volume.
+
+async fn list_backups(
+    State(st): St,
+    Path(id): Path<String>,
+    Query(q): Query<EnvQuery>,
+) -> Res<Vec<Backup>> {
+    let svc = service(&st, &id)?;
+    let env = environment(&st, &svc.project_id, &q)?;
+    Ok(Json(st.db.backups(&svc.id, &env.id)?))
+}
+
+async fn make_backup(
+    State(st): St,
+    Path(id): Path<String>,
+    Query(q): Query<EnvQuery>,
+) -> Res<Backup> {
+    let svc = service(&st, &id)?;
+    let env = environment(&st, &svc.project_id, &q)?;
+    let made = backup::begin(&st, &svc, &env);
+    Ok(Json(made.map_err(|e| ApiError(StatusCode::CONFLICT, e))?))
+}
+
+fn known_backup(st: &AppState, id: &str) -> Result<Backup, ApiError> {
+    st.db.backup(id)?.ok_or_else(|| missing("backup"))
+}
+
+async fn restore_backup(State(st): St, Path(id): Path<String>) -> Res<Value> {
+    let kept = known_backup(&st, &id)?;
+    backup::begin_restore(&st, &kept).map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+    Ok(Json(json!({ "restoring": id })))
+}
+
+async fn delete_backup(State(st): St, Path(id): Path<String>) -> Res<Value> {
+    let kept = known_backup(&st, &id)?;
+    backup::remove(&st, &kept).map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+    Ok(Json(json!({ "deleted": id })))
+}
+
+async fn download_backup(State(st): St, Path(id): Path<String>) -> Result<Response, ApiError> {
+    use tokio::io::AsyncReadExt;
+    let kept = known_backup(&st, &id)?;
+    let file = match tokio::fs::File::open(backup::file(&st, &kept)).await {
+        Ok(file) if kept.state != "running" => file,
+        _ => return Err(missing("the backup's file")),
+    };
+    let size = file.metadata().await.map_err(|e| bad(e.to_string()))?.len();
+    let parts = futures_util::stream::unfold(Some(file), |file| async move {
+        let mut file = file?;
+        let mut part = Vec::with_capacity(64 * 1024);
+        match file.read_buf(&mut part).await {
+            Ok(0) => None,
+            Ok(_) => Some((Ok(part), Some(file))),
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/gzip")
+        .header(header::CONTENT_LENGTH, size)
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{}.tar.gz\"", kept.id),
+        )
+        .body(Body::from_stream(parts))
+        .map_err(|e| bad(e.to_string()))
+}
+
 // Unauthenticated pages.
 
 async fn health() -> Json<Value> {
@@ -1669,6 +1742,13 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/domains/{id}", delete(delete_domain))
         .route("/services/{id}/crons", get(list_crons).post(add_cron))
         .route("/crons/{id}", delete(delete_cron))
+        .route(
+            "/services/{id}/backups",
+            get(list_backups).post(make_backup),
+        )
+        .route("/backups/{id}", delete(delete_backup))
+        .route("/backups/{id}/restore", post(restore_backup))
+        .route("/backups/{id}/download", get(download_backup))
         .route("/deployments/{id}", get(get_deployment))
         .route("/deployments/{id}/logs", get(get_logs))
         .route("/deployments/{id}/redeploy", post(redeploy))
@@ -1720,6 +1800,11 @@ mod tests {
             .add_cron(&theirs.id, &env(&other).id, "* * * * *", "true")
             .unwrap()
             .id;
+        let their_backup = st
+            .db
+            .add_backup(&theirs.id, &env(&other).id, "by hand", "ready")
+            .unwrap()
+            .id;
         let ok = |method: Method, path: String| within(&st, &mine.id, &method, &path);
 
         // Inside: by name or id, with or without the API prefix.
@@ -1747,6 +1832,9 @@ mod tests {
             format!("/deployments/{their_dep}/redeploy"),
             format!("/domains/{their_domain}"),
             format!("/crons/{their_cron}"),
+            format!("/backups/{their_backup}"),
+            format!("/backups/{their_backup}/download"),
+            format!("/api/v1/backups/{their_backup}/restore"),
             "/tokens".into(),
             "/tokens/abc".into(),
             "/".into(),
@@ -1795,7 +1883,13 @@ mod tests {
                 assert!(may(role, &Method::GET, &nested), "{role} GET {nested}");
             }
         }
-        for path in ["/tokens", "/services/abc/variables", "/api/v1/tokens/"] {
+        for path in [
+            "/tokens",
+            "/services/abc/variables",
+            "/api/v1/tokens/",
+            "/backups/b1/download",
+            "/api/v1/backups/b1/download/",
+        ] {
             assert!(may("admin", &Method::GET, path));
             assert!(!may("deploy", &Method::GET, path), "{path}");
             assert!(!may("read", &Method::GET, path), "{path}");

@@ -246,6 +246,18 @@ enum CronCmd {
 }
 
 #[derive(Subcommand)]
+enum BackupCmd {
+    /// List the backups of the linked service
+    List,
+    /// Put the data of a backup back. What is there now is backed up first.
+    Restore { id: String },
+    /// Save a backup to a file (.tar.gz)
+    Download { id: String, file: PathBuf },
+    /// Delete a backup
+    Remove { id: String },
+}
+
+#[derive(Subcommand)]
 enum AlertsCmd {
     /// Send alerts to this address: freeway alerts set https://...
     Set { url: String },
@@ -393,6 +405,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<CronCmd>,
     },
+    /// Back up the linked service's volume, or list, restore, download and remove backups.
+    Backup {
+        #[command(subcommand)]
+        cmd: Option<BackupCmd>,
+    },
     /// Show where the project's alerts go (failed deployments and crashed
     /// services), or change it.
     Alerts {
@@ -508,6 +525,13 @@ fn main() {
             None => cli::cron_list(&c),
             Some(CronCmd::Add { schedule, command }) => cli::cron_add(&c, schedule, command),
             Some(CronCmd::Remove { id }) => cli::cron_remove(&c, id),
+        }),
+        Cmd::Backup { cmd } => ctx().and_then(|c| match cmd {
+            None => cli::backup_make(&c),
+            Some(BackupCmd::List) => cli::backup_list(&c),
+            Some(BackupCmd::Restore { id }) => cli::backup_restore(&c, id),
+            Some(BackupCmd::Download { id, file }) => cli::backup_download(&c, id, file),
+            Some(BackupCmd::Remove { id }) => cli::backup_remove(&c, id),
         }),
         Cmd::Alerts { cmd } => ctx().and_then(|c| match cmd {
             None => cli::alerts_show(&c),

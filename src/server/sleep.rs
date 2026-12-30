@@ -189,6 +189,26 @@ pub async fn wake(st: &Arc<AppState>, dep_id: &str) -> Result<(), String> {
     start_again(st, &dep, "==> Waking for a request").await
 }
 
+/// The path a deployment's health check asks for: the service's own setting,
+/// or what the app's files say.
+pub fn health_path(st: &AppState, svc: &Service, dep: &Deployment) -> Option<String> {
+    svc.healthcheck_path.clone().or_else(|| {
+        dep.artifact
+            .as_deref()
+            .and_then(|a| st.derived(a).healthcheck_path)
+    })
+}
+
+/// How long a deployment has to pass its health check when it is started
+/// again: what the app's files ask for, or the server's limit.
+pub fn health_limit(st: &AppState, dep: &Deployment) -> Duration {
+    let own = dep
+        .artifact
+        .as_deref()
+        .and_then(|a| st.derived(a).healthcheck_timeout);
+    Duration::from_secs(own.unwrap_or(st.cfg.health_timeout_secs))
+}
+
 /// Start a stopped deployment, saying why in its log, and mark it active once
 /// it answers. The caller holds the service's lock.
 pub async fn start_again(st: &Arc<AppState>, dep: &Deployment, why: &str) -> Result<(), String> {
@@ -219,12 +239,8 @@ pub async fn start_again(st: &Arc<AppState>, dep: &Deployment, why: &str) -> Res
         }
     }
     if woken.is_ok() {
-        let path = svc.healthcheck_path.clone().or_else(|| {
-            dep.artifact
-                .as_deref()
-                .and_then(|a| st.derived(a).healthcheck_path)
-        });
-        let limit = Duration::from_secs(st.cfg.health_timeout_secs);
+        let path = health_path(st, &svc, dep);
+        let limit = health_limit(st, dep);
         if copies.is_empty() {
             copies.push((dep.id.clone(), port));
         }
@@ -237,6 +253,11 @@ pub async fn start_again(st: &Arc<AppState>, dep: &Deployment, why: &str) -> Res
         .await
         .into_iter()
         .collect();
+    }
+    if !matches!(st.db.deployment(&dep.id), Ok(Some(d)) if d.status == "asleep") {
+        // Stopped or deleted while it was starting: that stands.
+        deploy::discard_copies(st, &dep.id).await;
+        return Err(gone());
     }
     match woken {
         Ok(()) => {

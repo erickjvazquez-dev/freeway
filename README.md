@@ -26,6 +26,7 @@ and the command-line client. It stores everything in one SQLite file.
   `DATABASE_URL=${{postgres.DATABASE_URL}}`.
 - **Environments** (production, staging, ...) with separate variables and deployments.
 - **Private networking** between a project's containers, by service name.
+- **Volume backups**: `freeway backup` stops the app cleanly while requests wait, copies its volume and starts it again; `freeway backup restore ID` unpacks the data into a second volume while the app runs, backs up what is there, and only then changes over; if anything fails before that, nothing has changed. It needs disk space for both. The files stay in the server's data folder, which is no help if that disk is lost: `freeway backup download ID FILE` saves one elsewhere. They are not encrypted, only an admin token can fetch them, and deleting the service deletes them. No `freeway run` or scheduled command starts meanwhile; one that is already running is not stopped. Docker runtime only.
 - **Volumes**, **deploy logs**, **rollback** to an earlier build.
 - **Deploy on push**: a service created from a repository is deployed again when its branch gets a new commit. The server checks every minute (`--repo-poll`), so it works on a machine the git host cannot reach. With `watchPatterns` in `railway.toml`, a commit that changes none of those paths is skipped. For a deploy the moment you push, `freeway webhook` prints an address and a secret to add as a webhook on GitHub; the server must be reachable from GitHub for that. A push notice is accepted only with a valid signature (HMAC-SHA256), and its contents are not trusted: it only makes the server check the repository at once.
 - **Builds survive a flaky network**: an image build that fails on a network error (a dropped download, a registry rate limit) is tried again twice; a build that fails because the app is broken is not.
@@ -97,6 +98,7 @@ freeway stats                      requests in the last hour; processor, memory,
 freeway run -- CMD                 run one command in the live build, with its variables and volume; output shows as it is printed
 freeway shell [--running]          a shell in a new container of the live build, or with --running inside the running container: lines you type run there, one after the other
 freeway cron [add "0 3 * * *" -- CMD | remove ID]   commands on a schedule (UTC)
+freeway backup [list | restore ID | download ID FILE | remove ID]   back up the service's volume
 freeway alerts [set URL | remove | test]   where failed deployments and crashes are reported
 freeway domain [host] [--remove]   show addresses, attach or detach a custom domain
 freeway environment [name]         list environments, or switch (creates it if new)

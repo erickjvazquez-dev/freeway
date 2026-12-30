@@ -997,6 +997,84 @@ impl Runtime {
         names_of(&self.inspected("{{json .Config.Volumes}}", image).await)
     }
 
+    pub async fn has_volume(&self, volume: &str) -> bool {
+        self.docker && self.tell(&["volume", "inspect", volume]).await.is_ok()
+    }
+
+    /// Run a command of the engine. What it says goes into the error.
+    async fn tell(&self, args: &[&str]) -> Result<(), String> {
+        let out = Command::new(&self.cli)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+
+    /// A container that has a volume and is never started: the engine copies
+    /// files in and out of it, so the image needs no tools of its own.
+    async fn open_volume(&self, volume: &str, image: &str) -> Result<String, String> {
+        let name = opened_name(volume);
+        self.close_volume(volume).await;
+        // Without `volume-nocopy` the engine would fill an empty volume with
+        // what the image has in that place.
+        let mount = format!("type=volume,src={volume},dst={VOLUME_AT},volume-nocopy");
+        self.tell(&[
+            "create",
+            "--name",
+            &name,
+            "--label",
+            "freeway=1",
+            "--network",
+            "none",
+            "--mount",
+            &mount,
+            image,
+            "true",
+        ])
+        .await?;
+        Ok(name)
+    }
+
+    /// Remove that container. One can be left by a server that was killed.
+    async fn close_volume(&self, volume: &str) {
+        let _ = self.tell(&["rm", "-f", "-v", &opened_name(volume)]).await;
+    }
+
+    /// Copy a volume into a new archive. Returns the archive's size.
+    pub async fn save_volume(&self, volume: &str, image: &str, to: &Path) -> Result<u64, String> {
+        if !self.has_volume(volume).await {
+            return Err("this service has no data yet".into());
+        }
+        let name = self.open_volume(volume, image).await?;
+        let (cli, to) = (self.cli.clone(), to.to_path_buf());
+        let saved = tokio::task::spawn_blocking(move || copy_out(&cli, &name, &to)).await;
+        self.close_volume(volume).await;
+        saved.map_err(|e| e.to_string())?
+    }
+
+    /// Make a volume with an archive's contents. One of that name that is
+    /// left from before is removed; if something uses it, this fails.
+    pub async fn fill_volume(&self, volume: &str, image: &str, from: &Path) -> Result<(), String> {
+        self.close_volume(volume).await;
+        if self.has_volume(volume).await {
+            self.tell(&["volume", "rm", volume]).await?;
+        }
+        let name = self.open_volume(volume, image).await?;
+        let (cli, from) = (self.cli.clone(), from.to_path_buf());
+        let put = tokio::task::spawn_blocking(move || copy_in(&cli, &name, &from)).await;
+        self.close_volume(volume).await;
+        put.map_err(|e| e.to_string())?
+    }
+
+    pub async fn has_image(&self, image: &str) -> bool {
+        self.tell(&["image", "inspect", image]).await.is_ok()
+    }
+
     /// The TCP ports an image says its app listens on. The image is fetched
     /// first if it is not on this machine.
     pub async fn exposed_ports(&self, image: &str, log: &Path) -> Result<Vec<u16>, String> {
@@ -1046,6 +1124,11 @@ impl Runtime {
             return;
         }
         let names: Vec<String> = names.into_iter().filter(|n| is_ours(kind, n)).collect();
+        if kind == "volume" {
+            for name in &names {
+                self.close_volume(name).await;
+            }
+        }
         // In batches, so a long history does not make one endless command.
         for batch in names.chunks(50) {
             let mut c = Command::new(&self.cli);
@@ -1192,9 +1275,98 @@ pub fn image_tag(service_id: &str, dep_id: &str) -> String {
     format!("freeway/{service_id}:{dep_id}")
 }
 
-/// The name of a service's volume in one environment.
-pub fn volume_name(service_id: &str, env: &str) -> String {
-    format!("freeway-{service_id}-{env}")
+/// The names of a service's two volumes in one environment. Only one is in
+/// use; the second exists once a backup was restored. An environment's name
+/// has no dot, so no two services share a name.
+pub fn volume_names(service_id: &str, env: &str) -> [String; 2] {
+    let first = format!("freeway-{service_id}-{env}");
+    let second = format!("{first}.b");
+    [first, second]
+}
+
+/// Where a volume is in the container its files are copied through, and so
+/// the name of the folder in an archive.
+const VOLUME_AT: &str = "/freeway-volume";
+
+fn opened_name(volume: &str) -> String {
+    format!("{volume}-files")
+}
+
+fn copy_out(cli: &str, container: &str, to: &Path) -> Result<u64, String> {
+    let mut child = std::process::Command::new(cli)
+        .args(["cp", &format!("{container}:{VOLUME_AT}"), "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut files = child.stdout.take().ok_or("no output")?;
+    let written = write_archive(&mut files, to);
+    if written.is_err() {
+        let _ = child.kill();
+    }
+    drop(files);
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let size = written.map_err(|e| format!("could not write the backup: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(size)
+}
+
+/// Compress into a new file that only this user can read, and make sure it
+/// is on the disk.
+fn write_archive(from: &mut impl std::io::Read, to: &Path) -> std::io::Result<u64> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = std::io::BufWriter::new(options.open(to)?);
+    let mut packed = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+    std::io::copy(from, &mut packed)?;
+    let file = packed.finish()?.into_inner().map_err(|e| e.into_error())?;
+    file.sync_all()?;
+    Ok(file.metadata()?.len())
+}
+
+fn read_archive(path: &Path) -> std::io::Result<impl std::io::Read> {
+    let file = std::fs::File::open(path)?;
+    Ok(flate2::read::GzDecoder::new(std::io::BufReader::new(file)))
+}
+
+/// Read an archive to its end, which finds one that is cut off or damaged.
+pub fn check_archive(path: &Path) -> Result<(), String> {
+    let bad = |e: std::io::Error| format!("the backup's file cannot be read: {e}");
+    let mut files = tar::Archive::new(read_archive(path).map_err(bad)?);
+    let mut any = false;
+    for entry in files.entries().map_err(bad)? {
+        std::io::copy(&mut entry.map_err(bad)?, &mut std::io::sink()).map_err(bad)?;
+        any = true;
+    }
+    // The checksum is after the last file.
+    std::io::copy(&mut files.into_inner(), &mut std::io::sink()).map_err(bad)?;
+    any.then_some(())
+        .ok_or_else(|| "the backup's file is empty".into())
+}
+
+fn copy_in(cli: &str, container: &str, from: &Path) -> Result<(), String> {
+    let mut files = read_archive(from).map_err(|e| e.to_string())?;
+    let mut child = std::process::Command::new(cli)
+        .args(["cp", "-", &format!("{container}:/")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut to = child.stdin.take().ok_or("no input")?;
+    let sent = std::io::copy(&mut files, &mut to);
+    drop(to);
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    // What the engine says explains more than a pipe it closed.
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    sent.map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// The name of a project's network in one environment.
@@ -1373,6 +1545,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_damaged_archive_is_found_before_it_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let mut files = tar::Builder::new(Vec::new());
+        let body: Vec<u8> = (0..200_000u32)
+            .flat_map(|n| (n ^ (n << 7)).to_le_bytes())
+            .collect();
+        let mut head = tar::Header::new_gnu();
+        head.set_size(body.len() as u64);
+        head.set_mode(0o600);
+        files
+            .append_data(&mut head, "freeway-volume/f", body.as_slice())
+            .unwrap();
+        let packed = files.into_inner().unwrap();
+        let size = write_archive(&mut packed.as_slice(), &at("good")).unwrap();
+        let good = std::fs::read(at("good")).unwrap();
+        assert_eq!(good.len() as u64, size);
+        check_archive(&at("good")).unwrap();
+        // An existing backup is never written over.
+        assert!(write_archive(&mut packed.as_slice(), &at("good")).is_err());
+
+        std::fs::write(at("cut"), &good[..good.len() - 4]).unwrap();
+        std::fs::write(at("half"), &good[..good.len() / 2]).unwrap();
+        let mut flipped = good.clone();
+        let last = flipped.len() - 6;
+        flipped[last] ^= 1;
+        std::fs::write(at("flipped"), flipped).unwrap();
+        std::fs::write(at("text"), "not an archive").unwrap();
+        write_archive(&mut [0u8; 1024].as_slice(), &at("empty")).unwrap();
+        for bad in ["cut", "half", "flipped", "text", "empty", "missing"] {
+            assert!(check_archive(&at(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn the_folders_an_image_keeps_data_in_are_read() {
         assert_eq!(
             names_of("{\"/data/db\":{},\"/data/configdb\":{}}\n"),
@@ -1505,7 +1712,7 @@ mod tests {
         assert!(is_ours("image", &image_tag("23fc4ed589e2", "ec880c240d9e")));
         assert!(is_ours(
             "volume",
-            &volume_name("23fc4ed589e2", "production")
+            &volume_names("23fc4ed589e2", "production")[1]
         ));
         assert!(is_ours("network", &network_name("882b75db79eb", "pr-12")));
         for (kind, name) in [

@@ -92,6 +92,16 @@ CREATE TABLE IF NOT EXISTS crons(
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
   schedule TEXT NOT NULL, command TEXT NOT NULL,
   last_run INTEGER, last_ok INTEGER, last_output TEXT);
+CREATE TABLE IF NOT EXISTS backups(
+  id TEXT PRIMARY KEY,
+  service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+  environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL, size INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL, state TEXT NOT NULL, error TEXT);
+CREATE TABLE IF NOT EXISTS second_volumes(
+  service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+  environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  PRIMARY KEY(service_id, environment_id));
 CREATE TABLE IF NOT EXISTS webhooks(
   service_id TEXT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,
   secret TEXT NOT NULL);
@@ -111,6 +121,7 @@ CREATE TABLE IF NOT EXISTS alerts(
 ";
 
 const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas,tcp_port,sleep_after";
+const BACKUP: &str = "id,service_id,environment_id,created_at,size,kind,state,error";
 const DEP: &str =
     "id,service_id,environment_id,status,source,artifact,host_port,error,created_at,finished_at";
 
@@ -164,6 +175,19 @@ fn deployment_row(r: &Row) -> R<Deployment> {
         error: r.get(7)?,
         created_at: r.get(8)?,
         finished_at: r.get(9)?,
+    })
+}
+
+fn backup_row(r: &Row) -> R<Backup> {
+    Ok(Backup {
+        id: r.get(0)?,
+        service_id: r.get(1)?,
+        environment_id: r.get(2)?,
+        created_at: r.get(3)?,
+        size: r.get::<_, i64>(4)?.max(0) as u64,
+        kind: r.get(5)?,
+        state: r.get(6)?,
+        error: r.get(7)?,
     })
 }
 
@@ -416,6 +440,7 @@ impl Db {
         let table = match table {
             "domains" => "domains",
             "crons" => "crons",
+            "backups" => "backups",
             _ => return None,
         };
         self.c()
@@ -1022,6 +1047,110 @@ impl Db {
         )
     }
 
+    // Backups of volumes.
+
+    /// Newest first.
+    pub fn backups(&self, service_id: &str, env_id: &str) -> R<Vec<Backup>> {
+        self.list(
+            &format!(
+                "SELECT {BACKUP} FROM backups WHERE service_id=? AND environment_id=?
+                 ORDER BY created_at DESC, rowid DESC"
+            ),
+            [service_id, env_id],
+            backup_row,
+        )
+    }
+
+    /// Those a server was working on.
+    pub fn busy_backups(&self) -> R<Vec<Backup>> {
+        self.list(
+            &format!("SELECT {BACKUP} FROM backups WHERE state NOT IN ('ready','failed')"),
+            [],
+            backup_row,
+        )
+    }
+
+    pub fn backup(&self, id: &str) -> R<Option<Backup>> {
+        self.one(
+            &format!("SELECT {BACKUP} FROM backups WHERE id=?"),
+            [id],
+            backup_row,
+        )
+    }
+
+    pub fn add_backup(&self, service_id: &str, env_id: &str, kind: &str, state: &str) -> R<Backup> {
+        let b = Backup {
+            id: new_id(),
+            service_id: service_id.into(),
+            environment_id: env_id.into(),
+            created_at: now(),
+            size: 0,
+            kind: kind.into(),
+            state: state.into(),
+            error: None,
+        };
+        self.c().execute(
+            "INSERT INTO backups(id,service_id,environment_id,created_at,kind,state) VALUES(?,?,?,?,?,?)",
+            params![b.id, b.service_id, b.environment_id, b.created_at, b.kind, b.state],
+        )?;
+        Ok(b)
+    }
+
+    /// Returns how many there were to change: none if it was deleted.
+    pub fn set_backup(&self, id: &str, state: &str, error: Option<&str>) -> R<usize> {
+        self.c().execute(
+            "UPDATE backups SET state=?, error=? WHERE id=?",
+            params![state, error, id],
+        )
+    }
+
+    /// Whether a service uses its second volume: a restore fills the one that
+    /// is not in use and then changes over.
+    pub fn uses_second_volume(&self, service_id: &str, env_id: &str) -> R<bool> {
+        self.c().query_row(
+            "SELECT EXISTS(SELECT 1 FROM second_volumes WHERE service_id=? AND environment_id=?)",
+            [service_id, env_id],
+            |r| r.get(0),
+        )
+    }
+
+    /// Change a service over to its other volume and note on the backup that
+    /// this was done, both or neither. False if the backup is gone, with its
+    /// service.
+    pub fn change_volume(&self, b: &Backup) -> R<bool> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        if tx.execute("UPDATE backups SET state='starting' WHERE id=?", [&b.id])? == 0 {
+            return Ok(false);
+        }
+        let key = [&b.service_id, &b.environment_id];
+        let was_second = tx.execute(
+            "DELETE FROM second_volumes WHERE service_id=? AND environment_id=?",
+            key,
+        )?;
+        if was_second == 0 {
+            tx.execute(
+                "INSERT INTO second_volumes(service_id,environment_id) VALUES(?,?)",
+                key,
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn set_backup_size(&self, id: &str, size: u64) -> R<()> {
+        self.c()
+            .execute(
+                "UPDATE backups SET size=? WHERE id=?",
+                params![size as i64, id],
+            )
+            .map(|_| ())
+    }
+
+    pub fn delete_backup(&self, id: &str) -> R<usize> {
+        self.c().execute("DELETE FROM backups WHERE id=?", [id])
+    }
+
     // Commands run on a schedule.
 
     pub fn crons(&self, service_id: &str, env_id: &str) -> R<Vec<Cron>> {
@@ -1204,6 +1333,8 @@ impl Db {
             "requests",
             "crons",
             "domains",
+            "backups",
+            "second_volumes",
         ] {
             c.execute(
                 &format!("DELETE FROM {table} WHERE service_id=? AND environment_id=?"),

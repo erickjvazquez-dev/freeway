@@ -330,7 +330,8 @@ fn plan_launch(
         let volume = svc
             .volume_path
             .clone()
-            .map(|mount| (super::runtime::volume_name(&svc.id, &env.name), mount));
+            .map(|mount| Ok::<_, String>((st.volume_of(&svc.id, env)?, mount)))
+            .transpose()?;
         (artifact.to_string(), start_command, false, volume)
     } else {
         let dir = st.build_dir(artifact);
@@ -452,7 +453,7 @@ pub async fn stop_copies(st: &AppState, dep_id: &str) {
 }
 
 /// The same for a service that is being deleted: its data goes with it.
-async fn discard_copies(st: &AppState, dep_id: &str) {
+pub(super) async fn discard_copies(st: &AppState, dep_id: &str) {
     for id in copy_ids(st, dep_id) {
         st.runtime.discard(&id).await;
     }
@@ -510,6 +511,14 @@ pub fn plan_run(
         .artifact
         .clone()
         .ok_or("the live deployment has no build")?;
+    // What it writes now could be missing from the backup, or be replaced.
+    let kept = st.db.backups(&svc.id, &env.id).map_err(es)?;
+    if kept.iter().any(crate::model::Backup::is_busy) {
+        return Err(
+            "the service's volume is being backed up or restored; try again when that is done"
+                .into(),
+        );
+    }
     let mut plan = plan_launch(st, live, svc, &proj, env, &artifact)?;
     let id = crate::server::db::new_id();
     plan.dep_id = id.clone();
@@ -1124,7 +1133,8 @@ async fn pipeline(
         still_wanted(st, &dep.id)?;
     }
     if svc.volume_path.is_some() {
-        park(st, &svc, &env, &log).await?;
+        let why = "==> Stopping the running version first: this service has a volume, and two versions must not have the same data open. Requests wait.";
+        park(st, &svc, &env, &log, why).await?;
         still_wanted(st, &dep.id)?;
     }
     if docker && svc.port.is_none() && !super::runtime::built_here(&artifact) {
@@ -1339,7 +1349,13 @@ async fn stop_retiring(st: &AppState, service_id: &str, env_id: Option<&str>) {
 /// database servers on the same files refuse to start at best, and damage
 /// them at worst. It is marked asleep, so requests wait for the lock this
 /// deployment holds and then go to whichever version is up.
-async fn park(st: &AppState, svc: &Service, env: &Environment, log: &Path) -> Result<(), String> {
+pub(super) async fn park(
+    st: &AppState,
+    svc: &Service,
+    env: &Environment,
+    log: &Path,
+    why: &str,
+) -> Result<(), String> {
     let running: Vec<Deployment> = st
         .db
         .active_for_service(&svc.id, Some(&env.id))
@@ -1350,10 +1366,7 @@ async fn park(st: &AppState, svc: &Service, env: &Environment, log: &Path) -> Re
     if running.is_empty() {
         return Ok(());
     }
-    logline(
-        log,
-        "==> Stopping the running version first: this service has a volume, and two versions must not have the same data open. Requests wait.",
-    );
+    logline(log, why);
     for old in &running {
         st.db.set_status(&old.id, "asleep", None).map_err(es)?;
     }
@@ -1367,7 +1380,7 @@ async fn park(st: &AppState, svc: &Service, env: &Environment, log: &Path) -> Re
 
 /// Ask a deployment's copies to end and give them the time to write what
 /// they hold in memory.
-async fn halt(st: &AppState, dep_id: &str) {
+pub(super) async fn halt(st: &AppState, dep_id: &str) {
     for id in copy_ids(st, dep_id) {
         st.runtime.pause(&id).await;
     }
@@ -1511,6 +1524,7 @@ pub async fn reconcile(st: &Arc<AppState>) {
             st.runtime.stop(&id).await;
         }
     }
+    let changed_over = super::backup::recover(st).await;
     // Stopped for a deployment that was cut off, and not because it was idle.
     for dep in st
         .db
@@ -1539,6 +1553,12 @@ pub async fn reconcile(st: &Arc<AppState>) {
                         .follow_container(id, &st.log_path(&dep.id), false);
                     up |= i == skip;
                 }
+            }
+            // Its container was made for the volume it had before a restore.
+            if !up && changed_over.contains(&dep.id) {
+                up = relaunch(st, &dep, "==> Starting with the restored volume")
+                    .await
+                    .is_ok();
             }
             up
         } else {

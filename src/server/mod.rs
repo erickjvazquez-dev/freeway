@@ -4,6 +4,7 @@
 pub mod acme;
 pub mod alerts;
 pub mod api;
+pub mod backup;
 pub mod cron;
 pub mod db;
 pub mod deploy;
@@ -179,6 +180,21 @@ impl AppState {
 
     /// Where the settings read from an app's own files are kept, by the id
     /// of the deployment that built it.
+    /// The volume a service uses in an environment.
+    pub fn volume_of(
+        &self,
+        service_id: &str,
+        env: &crate::model::Environment,
+    ) -> Result<String, String> {
+        let [first, second] = runtime::volume_names(service_id, &env.name);
+        match self.db.uses_second_volume(service_id, &env.id) {
+            Ok(true) => Ok(second),
+            Ok(false) => Ok(first),
+            // Never a guess: the other one has other data.
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     pub fn derived_path(&self, build_id: &str) -> PathBuf {
         self.cfg
             .data_dir

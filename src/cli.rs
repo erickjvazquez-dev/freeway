@@ -91,20 +91,35 @@ impl Client {
     }
 
     fn send<T: DeserializeOwned>(&self, req: reqwest::blocking::RequestBuilder) -> Result<T> {
+        let text = self.answer(req)?.text()?;
+        serde_json::from_str(&text).context("the server sent an answer freeway could not read")
+    }
+
+    /// Copy what the server sends, which can take long. Returns its size.
+    fn download(&self, path: &str, to: &mut impl std::io::Write) -> Result<u64> {
+        let req = self.http.get(format!("{}{path}", self.base));
+        let mut res = self.answer(req.timeout(Duration::from_secs(24 * 3600)))?;
+        Ok(res.copy_to(to)?)
+    }
+
+    fn answer(
+        &self,
+        req: reqwest::blocking::RequestBuilder,
+    ) -> Result<reqwest::blocking::Response> {
         let res = req
             .bearer_auth(&self.token)
             .send()
             .with_context(|| format!("could not reach the freeway server at {}", self.base))?;
         let status = res.status();
-        let text = res.text()?;
         if !status.is_success() {
+            let text = res.text()?;
             let message = serde_json::from_str::<Value>(&text)
                 .ok()
                 .and_then(|v| v["error"].as_str().map(str::to_string))
                 .unwrap_or_else(|| format!("the server answered {status}"));
             bail!(message);
         }
-        serde_json::from_str(&text).context("the server sent an answer freeway could not read")
+        Ok(res)
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -1272,6 +1287,96 @@ pub fn alerts_test(ctx: &Ctx) -> Result<()> {
 pub fn cron_remove(ctx: &Ctx, id: String) -> Result<()> {
     let _: Value = ctx.client.delete(&format!("/crons/{id}"))?;
     say!("Removed.");
+    Ok(())
+}
+
+fn backups(ctx: &Ctx) -> Result<Vec<crate::model::Backup>> {
+    ctx.client
+        .get(&format!("/services/{}/backups{}", ctx.service()?, ctx.q()))
+}
+
+/// Wait until the server is done with a backup.
+fn when_done(ctx: &Ctx, id: &str) -> Result<crate::model::Backup> {
+    loop {
+        let found = backups(ctx)?.into_iter().find(|b| b.id == id);
+        match found {
+            Some(b) if b.is_busy() => std::thread::sleep(Duration::from_millis(500)),
+            Some(b) => return Ok(b),
+            None => bail!("the backup is gone"),
+        }
+    }
+}
+
+pub fn backup_make(ctx: &Ctx) -> Result<()> {
+    let begun: crate::model::Backup = ctx.client.post(
+        &format!("/services/{}/backups{}", ctx.service()?, ctx.q()),
+        &json!({}),
+    )?;
+    say!("Backing up the volume. The app is stopped meanwhile; requests wait.");
+    let made = when_done(ctx, &begun.id)?;
+    match (made.state.as_str(), made.error) {
+        ("ready", None) => say!("Made backup {} ({}).", made.id, amount(made.size)),
+        ("ready", Some(e)) => bail!("backup {} was made, but {e}", made.id),
+        (_, e) => bail!("the backup failed: {}", e.unwrap_or_default()),
+    }
+    Ok(())
+}
+
+pub fn backup_list(ctx: &Ctx) -> Result<()> {
+    let kept = backups(ctx)?;
+    if kept.is_empty() {
+        say!("No backups. Make one with: freeway backup");
+    }
+    for b in kept {
+        let age = ago(crate::server::db::now() - b.created_at);
+        let state = match b.state.as_str() {
+            "ready" => amount(b.size),
+            other => other.to_string(),
+        };
+        say!("{}  {age} ago  {state}  {}", b.id, b.kind);
+        if let Some(e) = b.error {
+            say!("    {e}");
+        }
+    }
+    Ok(())
+}
+
+pub fn backup_restore(ctx: &Ctx, id: String) -> Result<()> {
+    if !backups(ctx)?.iter().any(|b| b.id == id) {
+        bail!("this service has no backup {id} (see: freeway backup list)");
+    }
+    let _: Value = ctx
+        .client
+        .post(&format!("/backups/{id}/restore"), &json!({}))?;
+    say!("Restoring. What is there now is backed up first; requests wait.");
+    if let Some(e) = when_done(ctx, &id)?.error {
+        bail!("the restore failed: {e}");
+    }
+    say!("Restored. To go back, restore the newest one in: freeway backup list");
+    Ok(())
+}
+
+pub fn backup_remove(ctx: &Ctx, id: String) -> Result<()> {
+    let _: Value = ctx.client.delete(&format!("/backups/{id}"))?;
+    say!("Removed.");
+    Ok(())
+}
+
+pub fn backup_download(ctx: &Ctx, id: String, file: PathBuf) -> Result<()> {
+    let mut to = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .with_context(|| format!("could not create {}", file.display()))?;
+    let copied = ctx
+        .client
+        .download(&format!("/backups/{id}/download"), &mut to);
+    drop(to);
+    if copied.is_err() {
+        // Half a backup must not look like one.
+        let _ = std::fs::remove_file(&file);
+    }
+    say!("Saved {} ({}).", file.display(), amount(copied?));
     Ok(())
 }
 
