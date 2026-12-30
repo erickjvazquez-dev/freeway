@@ -170,10 +170,12 @@ function usageCard(points) {
   ];
 }
 // The time 95% of the answers took no longer than, from the counts for each
-// time bucket; see `time_bucket` in model.rs. Null when none were kept.
+// time bucket; see `time_bucket` in model.rs. Null when those of some
+// answers are missing: the rest would speak for all of them.
 function most(rows) {
   const counts = new Map(); let all = 0;
   for (const r of rows) for (const [b, n] of r.times || []) { counts.set(b, (counts.get(b) || 0) + n); all += n; }
+  if (all !== rows.reduce((a, r) => a + r.requests, 0)) return null;
   let left = Math.ceil(all * 95 / 100);
   for (const [b, n] of [...counts].sort((x, y) => x[0] - y[0])) {
     const end = b < 8 ? b : b >= 239 ? Infinity : (9 + b % 8) * 2 ** (Math.floor(b / 8) - 1) - 1;

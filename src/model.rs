@@ -251,13 +251,17 @@ fn bucket_end(bucket: usize) -> u64 {
 }
 
 /// The time that at least `percent` of the answers took no longer than, too
-/// high by an eighth at most. Nothing when no times were kept.
+/// high by an eighth at most. Nothing when the times of some are missing: the
+/// rest would speak for all of them.
 pub fn percentile_us(points: &[RequestPoint], percent: u64) -> Option<u64> {
     let mut counts = std::collections::BTreeMap::<u16, u64>::new();
     for (bucket, n) in points.iter().flat_map(|p| &p.times) {
         *counts.entry(*bucket).or_default() += n;
     }
     let all: u64 = counts.values().sum();
+    if all != points.iter().map(|p| p.requests).sum::<u64>() {
+        return None;
+    }
     let slowest = points.iter().map(|p| p.slowest_us).max()?;
     let mut left = (all * percent).div_ceil(100).max(1);
     for (bucket, n) in counts {
@@ -485,7 +489,9 @@ mod request_tests {
             slowest_us: 9,
             ..Default::default()
         };
-        assert_eq!(percentile_us(&[old], 95), None);
+        assert_eq!(percentile_us(std::slice::from_ref(&old), 95), None);
+        let mixed = [old, minute(&[(1_000, 90)])];
+        assert_eq!(percentile_us(&mixed, 95), None, "not known for all of them");
         assert_eq!(percentile_us(&[], 95), None);
     }
 }
