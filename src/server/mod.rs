@@ -34,6 +34,8 @@ use std::{
 pub struct Config {
     pub data_dir: PathBuf,
     pub api_addr: String,
+    /// The name the API and dashboard are also served at, next to the apps.
+    pub api_domain: Option<String>,
     pub proxy_addr: String,
     /// Apps get `<service>.<project>.<base_domain>`.
     pub base_domain: String,
@@ -494,6 +496,15 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         );
     }
 
+    if let Some(name) = &cfg.api_domain {
+        crate::validate::domain(name).map_err(anyhow::Error::msg)?;
+        if cfg.tls_addr.is_none() && cfg.trusted_proxies.is_empty() {
+            anyhow::bail!(
+                "--api-domain is served over HTTPS only: give --tls-addr too, or --trusted-proxy \
+                 if a proxy in front of freeway handles HTTPS"
+            );
+        }
+    }
     let api_listener = tokio::net::TcpListener::bind(&cfg.api_addr).await?;
     let proxy_listener = tokio::net::TcpListener::bind(&cfg.proxy_addr).await?;
     let (api_addr, proxy_addr) = (api_listener.local_addr()?, proxy_listener.local_addr()?);
@@ -565,6 +576,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     )?;
     crate::note!("freeway is running ({} runtime)", st.runtime.name());
     crate::note!("  API and dashboard  http://{api_addr}");
+    if let Some(name) = &st.cfg.api_domain {
+        crate::note!("                     and at {name}, over HTTPS");
+    }
     crate::note!(
         "  Apps               {}",
         st.public_url(&format!("<service>.<project>.{}", st.cfg.base_domain))
@@ -599,13 +613,15 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         header_read: std::time::Duration::from_secs(st.cfg.header_timeout_secs.max(1)),
         max_connections: st.cfg.max_connections.max(1),
     };
+    let api = api::router(st.clone());
+    let apps = proxy::router(st.clone(), api.clone());
     tokio::select! {
-        r = listen::serve(api_listener, api::router(st.clone()), limits) => r?,
-        r = listen::serve(proxy_listener, proxy::router(st.clone()), limits) => r?,
+        r = listen::serve(api_listener, api, limits) => r?,
+        r = listen::serve(proxy_listener, apps.clone(), limits) => r?,
         r = async {
             match secure {
                 Some((listener, tls)) => {
-                    listen::serve_tls(listener, proxy::router(st.clone()), limits, tls).await
+                    listen::serve_tls(listener, apps, limits, tls).await
                 }
                 None => std::future::pending().await,
             }
@@ -635,6 +651,7 @@ pub mod testing {
         Config {
             data_dir: dir.to_path_buf(),
             api_addr: "127.0.0.1:0".into(),
+            api_domain: None,
             proxy_addr: "127.0.0.1:0".into(),
             base_domain: "localhost".into(),
             runtime: "process".into(),

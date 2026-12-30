@@ -129,8 +129,21 @@ freeway server --api-addr 127.0.0.1:7878 --proxy-addr 0.0.0.0:80 --base-domain a
 Point a wildcard DNS record (`*.apps.example.com`) at the server. For HTTPS add
 `--tls-addr 0.0.0.0:443 --acme letsencrypt` (see Automatic HTTPS above), or put
 Caddy, nginx or a Cloudflare tunnel in front of the proxy port. Keep the API port
-on loopback (reach it over SSH or a VPN), because it is plain HTTP and an admin
-token gives full control.
+on loopback, because it is plain HTTP and an admin token gives full control.
+
+To reach the dashboard and API from elsewhere, either use SSH or a VPN, or give
+them a name: `--api-domain freeway.example.com` serves them at that name on the same
+addresses as the apps, over HTTPS only. A request that arrives there in the clear is
+sent to HTTPS or refused, never answered. With `--acme` the name gets its certificate
+like any app's. From another machine:
+
+```sh
+freeway login --server https://freeway.example.com --token <token>
+```
+
+This puts the login on the internet: anyone may try tokens (20 failures a minute per
+address), so give out tokens with no more rights than needed. If your certificate is
+from a private authority, set `FREEWAY_CA_FILE` to its root for the command line.
 
 ### Starting with the machine
 

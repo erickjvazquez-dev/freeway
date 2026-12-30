@@ -211,6 +211,7 @@ pub fn names_due(st: &AppState, now: SystemTime) -> Vec<String> {
         .unwrap()
         .keys()
         .chain(asleep.iter())
+        .chain(st.cfg.api_domain.iter())
         .filter(|host| wants_certificate(host))
         .filter(|host| due(&certs.join(format!("{host}.crt")), now))
         .cloned()

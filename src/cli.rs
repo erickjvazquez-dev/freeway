@@ -60,11 +60,39 @@ pub struct Client {
 /// so this is kept well under the server's limit.
 pub const CONNECTION_IDLE: Duration = Duration::from_secs(2);
 
-fn http_client(idle: Duration) -> reqwest::Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
+fn http_client(idle: Duration) -> Result<reqwest::blocking::Client> {
+    Ok(http_builder()?
         .timeout(Duration::from_secs(60))
         .pool_idle_timeout(idle)
-        .build()
+        .build()?)
+}
+
+/// Every client of this file starts here. FREEWAY_CA_FILE names a certificate
+/// to trust besides the public ones, for a server with a private one.
+fn http_builder() -> Result<reqwest::blocking::ClientBuilder> {
+    let builder = reqwest::blocking::Client::builder();
+    let Some(file) = std::env::var_os("FREEWAY_CA_FILE").filter(|f| !f.is_empty()) else {
+        return Ok(builder);
+    };
+    let shown = std::path::Path::new(&file).display();
+    let pem = std::fs::read(&file).with_context(|| format!("FREEWAY_CA_FILE: {shown}"))?;
+    let certificate = reqwest::Certificate::from_pem(&pem)
+        .with_context(|| format!("FREEWAY_CA_FILE: {shown} is not a certificate"))?;
+    Ok(builder.add_root_certificate(certificate))
+}
+
+/// Whether a token sent to this server can be read on the way.
+fn in_the_clear(server: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(server) else {
+        return false;
+    };
+    let here = url.host_str().is_some_and(|h| {
+        let h = h.trim_matches(['[', ']']);
+        h == "localhost"
+            || h.parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    url.scheme() == "http" && !here
 }
 
 impl Client {
@@ -469,6 +497,12 @@ pub fn login(
             "give both --server and --token, or neither to log in to a server on this machine"
         ),
     };
+    if in_the_clear(&server) {
+        eprintln!(
+            "warning: {server} is plain HTTP, so anyone on the way there can read the token. \
+             See --api-domain in `freeway server --help`, or use an SSH tunnel or a VPN."
+        );
+    }
     let client = Client::new(&server, &token)?;
     let _: Vec<Project> = client.get("/projects")?;
     std::fs::create_dir_all(config_dir())?;
@@ -1031,9 +1065,7 @@ pub fn shell_line(args: &[String]) -> String {
 pub fn run(ctx: &Ctx, command: Vec<String>) -> Result<()> {
     let line = shell_line(&command);
     // A command may run for a long time; the usual limit on a request is too short.
-    let slow = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(960))
-        .build()?;
+    let slow = http_builder()?.timeout(Duration::from_secs(960)).build()?;
     let res = slow
         .post(format!(
             "{}/services/{}/run{}",
@@ -1063,9 +1095,7 @@ pub fn run(ctx: &Ctx, command: Vec<String>) -> Result<()> {
 /// A shell in the linked service's live build: lines typed here are run
 /// there, and what they print is shown as it comes.
 pub fn shell(ctx: &Ctx, running: bool) -> Result<()> {
-    let slow = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(3700))
-        .build()?;
+    let slow = http_builder()?.timeout(Duration::from_secs(3700)).build()?;
     let res = slow
         .post(format!(
             "{}/services/{}/shell{}{}",
@@ -1670,6 +1700,22 @@ pub fn delete(ctx: &Ctx, whole_project: bool, yes: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_is_in_the_clear_only_on_plain_http_to_another_machine() {
+        for yes in ["http://10.0.0.5:7878", "http://panel.example.com"] {
+            assert!(in_the_clear(yes), "{yes}");
+        }
+        for no in [
+            "https://panel.example.com",
+            "http://127.0.0.1:7878",
+            "http://localhost:7878",
+            "http://[::1]:7878",
+            "not an address",
+        ] {
+            assert!(!in_the_clear(no), "{no}");
+        }
+    }
 
     #[test]
     fn every_database_template_has_a_password_and_an_address_that_uses_it() {

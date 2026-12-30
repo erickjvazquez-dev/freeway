@@ -1552,6 +1552,9 @@ async fn add_domain(
     let env = environment(&st, &svc.project_id, &q)?;
     let host = input.host.to_ascii_lowercase();
     validate::domain(&host).map_err(bad)?;
+    if st.cfg.api_domain.as_ref() == Some(&host) {
+        return Err(bad("that is the address of freeway itself"));
+    }
     // Hostnames under the base domain belong to freeway's own naming scheme;
     // letting a service claim one would let it take another service's address.
     if host == st.cfg.base_domain || host.ends_with(&format!(".{}", st.cfg.base_domain)) {

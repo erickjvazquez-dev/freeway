@@ -188,7 +188,7 @@ pub fn host_only(raw: &str) -> String {
 }
 
 async fn handle(
-    State(st): State<Arc<AppState>>,
+    State((st, api)): State<(Arc<AppState>, Router)>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Response {
@@ -211,28 +211,14 @@ async fn handle(
             return (StatusCode::OK, answer).into_response();
         }
     }
+    if st.cfg.api_domain.as_deref() == Some(host.as_str()) {
+        return api_door(&st, api, peer, req, &host).await;
+    }
     // A name that has a certificate is served over HTTPS only: a request that
     // came in the clear is sent there, before anything is forwarded.
-    if !st.cfg.keep_http && req.extensions().get::<super::listen::Secure>().is_none() {
-        let behind_tls_proxy = st.cfg.trusted_proxies.contains(&peer.ip())
-            && req
-                .headers()
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|p| p.eq_ignore_ascii_case("https"));
-        if !behind_tls_proxy {
-            if let Some(secure) = st.secure_url(&host) {
-                let path = req
-                    .uri()
-                    .path_and_query()
-                    .map(|p| p.as_str())
-                    .unwrap_or("/");
-                return (
-                    StatusCode::PERMANENT_REDIRECT,
-                    [(header::LOCATION, format!("{secure}{path}"))],
-                )
-                    .into_response();
-            }
+    if !st.cfg.keep_http && !over_https(&st, peer, &req) {
+        if let Some(secure) = st.secure_url(&host) {
+            return to_https(&secure, &req);
         }
     }
     // Everything from here on is a request made of a service, and is counted.
@@ -459,8 +445,85 @@ async fn answer(
     }
 }
 
-pub fn router(st: Arc<AppState>) -> Router {
-    Router::new().fallback(handle).with_state(st)
+/// `api` answers for the name the API is served at, if there is one.
+pub fn router(st: Arc<AppState>, api: Router) -> Router {
+    Router::new().fallback(handle).with_state((st, api))
+}
+
+/// The API and dashboard, asked for at their public name. Tokens are sent
+/// with every request, so nothing is answered here in the clear.
+async fn api_door(
+    st: &AppState,
+    api: Router,
+    peer: SocketAddr,
+    mut req: Request,
+    host: &str,
+) -> Response {
+    let trusted = |ip: &std::net::IpAddr| st.cfg.trusted_proxies.contains(ip);
+    if !over_https(st, peer, &req) {
+        let opening = req.method() == axum::http::Method::GET
+            && !req.headers().contains_key(header::AUTHORIZATION);
+        return match st.secure_url(host).filter(|_| opening) {
+            Some(secure) => to_https(&secure, &req),
+            None => (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({
+                    "error": "this address is served over HTTPS only; if a token was sent here without it, replace that token"
+                })),
+            )
+                .into_response(),
+        };
+    }
+    // Failed logins are counted by address. Behind a proxy that is the last
+    // address it did not add itself, or one client could lock out everyone.
+    if trusted(&peer.ip()) {
+        let client = req
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .filter_map(|v| v.trim().parse::<std::net::IpAddr>().ok())
+            .rfind(|ip| !trusted(ip));
+        if let Some(ip) = client {
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(ip, peer.port())));
+        }
+    }
+    let mut answer = match tower::ServiceExt::oneshot(api, req).await {
+        Ok(answer) => answer,
+        Err(never) => match never {},
+    };
+    answer.headers_mut().insert(
+        header::STRICT_TRANSPORT_SECURITY,
+        axum::http::HeaderValue::from_static("max-age=31536000"),
+    );
+    answer
+}
+
+/// Whether the client's side of this request was encrypted, here or by a
+/// proxy the operator listed.
+fn over_https(st: &AppState, peer: SocketAddr, req: &Request) -> bool {
+    req.extensions().get::<super::listen::Secure>().is_some()
+        || st.cfg.trusted_proxies.contains(&peer.ip())
+            && req
+                .headers()
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+}
+
+fn to_https(secure: &str, req: &Request) -> Response {
+    let path = req
+        .uri()
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    (
+        StatusCode::PERMANENT_REDIRECT,
+        [(header::LOCATION, format!("{secure}{path}"))],
+    )
+        .into_response()
 }
 
 /// The copy whose turn it is, or the next one that accepts a connection if
@@ -490,6 +553,73 @@ async fn first_open(pool: &crate::server::Pool) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_api_is_answered_at_its_own_name_and_only_over_https() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::server::testing::config(dir.path());
+        cfg.api_domain = Some("panel.example.com".into());
+        cfg.trusted_proxies = vec!["10.0.0.1".parse().unwrap()];
+        cfg.keep_http = true;
+        let st = crate::server::testing::state_from(cfg);
+        let token = crate::server::new_token();
+        st.db
+            .insert_token("t", &crate::server::hash_token(&token))
+            .unwrap();
+        let app = router(st.clone(), crate::server::api::router(st.clone()));
+        let ask = |host: &str, peer: &str, secure: bool, headers: &[(&str, &str)]| {
+            let mut req = Request::builder()
+                .uri("/api/v1/projects")
+                .header("host", host);
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            let mut req = req.body(Body::empty()).unwrap();
+            let peer: SocketAddr = format!("{peer}:5000").parse().unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            if secure {
+                req.extensions_mut().insert(crate::server::listen::Secure);
+            }
+            let app = app.clone();
+            async move { app.oneshot(req).await.unwrap() }
+        };
+        let bearer = format!("Bearer {token}");
+        let auth = ("authorization", bearer.as_str());
+        let panel = "panel.example.com";
+
+        let good = ask("PANEL.example.com:443", "9.9.9.9", true, &[auth]).await;
+        assert_eq!(good.status(), 200);
+        assert!(good.headers().contains_key("strict-transport-security"));
+        assert_eq!(ask(panel, "9.9.9.9", true, &[]).await.status(), 401);
+        // In the clear a good token gets the same answer as none, also when
+        // the client only says that it used HTTPS.
+        for headers in [&[auth][..], &[], &[auth, ("x-forwarded-proto", "https")]] {
+            assert_eq!(ask(panel, "9.9.9.9", false, headers).await.status(), 403);
+        }
+        // Any other name is an app's.
+        assert_eq!(
+            ask("example.com", "9.9.9.9", true, &[auth]).await.status(),
+            404
+        );
+
+        // Behind a listed proxy, one client that keeps guessing is locked out
+        // and the others are not. It cannot pass for another by saying so.
+        let https = ("x-forwarded-proto", "https");
+        for n in 0..25 {
+            let claim = format!("7.7.7.{n}, 8.8.8.8");
+            let wrong = [https, ("x-forwarded-for", claim.as_str())];
+            ask(panel, "10.0.0.1", false, &wrong).await;
+        }
+        let from = |ip: &'static str| [https, auth, ("x-forwarded-for", ip)];
+        let status = |ip: &'static str| {
+            let headers = from(ip);
+            let asked = ask(panel, "10.0.0.1", false, &headers);
+            async move { asked.await.status() }
+        };
+        assert_eq!(status("8.8.8.8").await, 429);
+        assert_eq!(status("6.6.6.6").await, 200);
+    }
     use axum::{body::Bytes, http::Request, routing::any, Json};
     use serde_json::{json, Value};
     use tower::ServiceExt;
@@ -536,7 +666,10 @@ mod tests {
         let mut req = req;
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 9], 5555))));
-        let res = router(st.clone()).oneshot(req).await.unwrap();
+        let res = router(st.clone(), Router::new())
+            .oneshot(req)
+            .await
+            .unwrap();
         let (parts, body) = res.into_parts();
         let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
         (
@@ -1041,7 +1174,11 @@ mod tests {
             header_read: std::time::Duration::from_secs(5),
             max_connections: 16,
         };
-        tokio::spawn(crate::server::listen::serve(listener, router(st), limits));
+        tokio::spawn(crate::server::listen::serve(
+            listener,
+            router(st, Router::new()),
+            limits,
+        ));
 
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
         s.write_all(b"GET /socket?room=1 HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\nUpgrade: shout\r\nSec-WebSocket-Key: abc\r\nX-Forwarded-For: 198.51.100.7\r\n\r\n")

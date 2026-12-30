@@ -27,6 +27,10 @@ struct ServerArgs {
     /// Address of the API and dashboard.
     #[arg(long, env = "FREEWAY_API_ADDR", default_value = "127.0.0.1:7878")]
     api_addr: String,
+    /// Also serve the API and dashboard at this name, on the addresses that
+    /// serve the apps, over HTTPS only (for example freeway.example.com).
+    #[arg(long, env = "FREEWAY_API_DOMAIN")]
+    api_domain: Option<String>,
     /// Address that serves the deployed apps.
     #[arg(long, env = "FREEWAY_PROXY_ADDR", default_value = "127.0.0.1:8080")]
     proxy_addr: String,
@@ -102,6 +106,9 @@ fn server_flags(a: &ServerArgs, data_dir: &std::path::Path) -> Vec<String> {
     let mut add = |name: &str, value: String| flags.push(format!("{name}={value}"));
     add("--data-dir", data_dir.to_string_lossy().into_owned());
     add("--api-addr", a.api_addr.clone());
+    if let Some(name) = &a.api_domain {
+        add("--api-domain", name.clone());
+    }
     add("--proxy-addr", a.proxy_addr.clone());
     if let Some(addr) = &a.tls_addr {
         add("--tls-addr", addr.clone());
@@ -476,6 +483,7 @@ fn main() {
             rt.block_on(server::run(server::Config {
                 data_dir: a.data_dir.unwrap_or_else(cli::default_data_dir),
                 api_addr: a.api_addr,
+                api_domain: a.api_domain.map(|name| name.to_ascii_lowercase()),
                 proxy_addr: a.proxy_addr,
                 base_domain: a.base_domain.to_ascii_lowercase(),
                 runtime: a.runtime,
@@ -610,6 +618,7 @@ mod tests {
         let settings = [
             ("--data-dir", "/srv/freeway"),
             ("--api-addr", "127.0.0.1:1111"),
+            ("--api-domain", "freeway.example.com"),
             ("--proxy-addr", "0.0.0.0:80"),
             ("--tls-addr", "0.0.0.0:443"),
             ("--acme", "letsencrypt-staging"),
