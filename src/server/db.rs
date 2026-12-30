@@ -475,6 +475,7 @@ impl Db {
         };
         self.c()
             .query_row(
+                // sql-ok: the table is one of the constants above
                 &format!(
                     "SELECT s.project_id FROM {table} x JOIN services s ON s.id = x.service_id WHERE x.id=?"
                 ),
@@ -1464,6 +1465,7 @@ impl Db {
             "backup_schedules",
         ] {
             c.execute(
+                // sql-ok: the table is one of the constants above
                 &format!("DELETE FROM {table} WHERE service_id=? AND environment_id=?"),
                 [service_id, env_id],
             )?;

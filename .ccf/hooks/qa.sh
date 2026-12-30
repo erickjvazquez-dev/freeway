@@ -92,12 +92,22 @@ check() { # name, host, path, expected substring
   fi
 }
 
-# What the engine holds before this run, to check that nothing is left behind.
-count() { docker "$1" ls -q $2 | wc -l | tr -d ' '; }
-images_before="$(docker images -q 'freeway/*' | wc -l | tr -d ' ')"
-volumes_before="$(count volume '--filter name=freeway-')"
-networks_before="$(count network '--filter name=freeway-')"
-containers_before="$(docker ps -aq --filter label=freeway=1 | wc -l | tr -d ' ')"
+# What this run's own server made in the engine, one "kind name" a line. Other
+# Freeway servers on the machine may deploy meanwhile, so a mere count would
+# not do. Each name holds an id, and the server's database knows its own.
+# `remember` is for before a delete, after which the ids are gone from there.
+remember() { cat "$WORK/data/freeway.db"* >>"$WORK/known-ids"; }
+mine() { # [-a: stopped containers too]
+  {
+    docker ps ${1:-} --filter label=freeway=1 --format 'container {{.Names}}'
+    docker images 'freeway/*' --format 'image {{.Repository}}:{{.Tag}}'
+    docker volume ls --filter name=freeway- --format 'volume {{.Name}}'
+    docker network ls --filter name=freeway- --format 'network {{.Name}}'
+  } | while read -r kind name; do
+    id="$(printf '%s' "$name" | grep -oE '[0-9a-f]{12}' | head -1)"
+    [ -n "$id" ] && grep -qaF "$id" "$WORK/known-ids" && echo "$kind $name"
+  done
+}
 
 mkdir -p "$WORK/site" "$WORK/api"
 echo "static one" >"$WORK/site/index.html"
@@ -305,12 +315,13 @@ done
 
 (cd "$WORK/site" && "$FREEWAY" status)
 # Looked at for a few seconds: the store may be between two versions.
+remember
 for _ in $(seq 1 20); do
-  left="$(docker ps --filter label=freeway=1 -q | wc -l | tr -d ' ')"
-  [ "$left" = "$((containers_before + 4))" ] && break
+  left="$(mine | grep -c '^container ')"
+  [ "$left" = 4 ] && break
   sleep 0.5
 done
-[ "$left" = "$((containers_before + 4))" ] && echo "  ok   exactly one container per service" || { echo "  FAIL expected $((containers_before + 4)) containers, found $left"; fails=$((fails + 1)); }
+[ "$left" = 4 ] && echo "  ok   exactly one container per service" || { echo "  FAIL expected 4 containers, found $left: $(mine | grep '^container ' | tr '\n' ' ')"; fails=$((fails + 1)); }
 
 echo "QA: several copies of a service"
 # The engine cannot filter by a name on a network, so each container is asked.
@@ -440,16 +451,17 @@ kill -0 "$slow" 2>/dev/null && echo "  ok   the new version is live while the ol
 wait "$slow"
 grep -q "slow answer" "$WORK/slow.txt" && echo "  ok   and the old one finishes its answer" || { echo "  FAIL the request got: $(head -c 200 "$WORK/slow.txt")"; fails=$((fails + 1)); }
 
+remember
+kinds="$(mine -a | cut -d' ' -f1 | sort -u | tr '\n' ' ')"
+[ "$kinds" = "container image network volume " ] || { echo "  FAIL before the delete only these were found, so the check below shows little: $kinds"; fails=$((fails + 1)); }
 (cd "$WORK/site" && "$FREEWAY" delete --project --yes >/dev/null 2>&1) || { echo "  FAIL the project could not be deleted"; fails=$((fails + 1)); }
-left=""
 for _ in $(seq 1 60); do
-  left="images $(docker images -q 'freeway/*' | wc -l | tr -d ' ') volumes $(count volume '--filter name=freeway-') networks $(count network '--filter name=freeway-') containers $(docker ps -aq --filter label=freeway=1 | wc -l | tr -d ' ')"
-  [ "$left" = "images $images_before volumes $volumes_before networks $networks_before containers $containers_before" ] && break
+  left="$(mine -a)"
+  [ -z "$left" ] && break
   sleep 0.5
 done
-[ "$left" = "images $images_before volumes $volumes_before networks $networks_before containers $containers_before" ] \
-  && echo "  ok   deleting the project removes its images, volumes, networks and containers" \
-  || { echo "  FAIL after the delete: $left; before the run: images $images_before volumes $volumes_before networks $networks_before containers $containers_before"; fails=$((fails + 1)); }
+[ -z "$left" ] && echo "  ok   deleting the project removes its images, volumes, networks and containers" \
+  || { echo "  FAIL left after the delete: $(echo "$left" | tr '\n' ',')"; fails=$((fails + 1)); }
 
 left="$(docker volume ls -q | grep -cxF "${unnamed:-none}")"
 [ "$left" = 0 ] && echo "  ok   and its unnamed volume" || { echo "  FAIL $left unnamed volume(s) left after the delete"; fails=$((fails + 1)); }
