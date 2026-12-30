@@ -1,6 +1,7 @@
-//! Keeps a day of what each running service used, sampled once a minute.
+//! Keeps a day of what each running service used, sampled once a minute,
+//! and of what was asked of it.
 
-use super::{deploy, AppState};
+use super::{deploy, requests, AppState};
 use crate::model::UsagePoint;
 use std::{sync::Arc, time::Duration};
 
@@ -43,13 +44,15 @@ pub async fn sample(st: &AppState, now: i64) -> usize {
 }
 
 pub async fn run_forever(st: Arc<AppState>) {
-    // Only containers report what they use.
-    if !st.runtime.is_docker() {
-        return;
-    }
     loop {
         tokio::time::sleep(EVERY).await;
-        sample(&st, crate::server::db::now()).await;
+        let now = crate::server::db::now();
+        // The proxy counts requests on either runtime.
+        requests::store(&st, now);
+        // Only containers report what they use.
+        if st.runtime.is_docker() {
+            sample(&st, now).await;
+        }
     }
 }
 
@@ -124,7 +127,9 @@ mod tests {
         // Samples go with their service.
         st.db.delete_service(&svc.id).unwrap();
         assert_eq!(st.db.prune_usage(i64::MAX).unwrap(), 0);
-        // Returns at once where there is nothing to sample.
-        run_forever(st.clone()).await;
+        // Goes on where there is nothing to sample: requests are still stored.
+        let wait = Duration::from_millis(50);
+        let ran = tokio::time::timeout(wait, run_forever(st.clone())).await;
+        assert!(ran.is_err(), "it stopped");
     }
 }

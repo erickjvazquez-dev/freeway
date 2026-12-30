@@ -143,6 +143,23 @@ The owner's Railway project (Python, FastAPI, PyTorch; 1,836 files; a 12 GB imag
 
 Not measured: the same deploy on Railway, so there is no side-by-side time.
 
+### 2026-12-30, counting requests in the proxy
+
+Every request now updates a few counters. Measured against the build without
+them (`bench-compare.mjs`, 6 alternated rounds, 40,000 requests per test, on a
+machine that was not quiet: a single build ranged from 17,715 to 40,034
+requests/s):
+
+| Measure | Without, median | With, median | Within a round |
+|---|---|---|---|
+| proxy 64 conn, req/s | 28,207 | 29,997 | +14.5%, higher in 3 of 6 |
+| proxy 1 conn, req/s | 4,022 | 3,923 | -2.8%, lower in 5 of 6 |
+| API list, req/s (does not count) | 14,395 | 14,063 | -1.8%, lower in 5 of 6 |
+
+All ranges overlap, and the API, which does no counting, moved as much as the
+single connection did. So no cost was shown, and one of a few percent on a
+single connection is not ruled out.
+
 ### 2026-12-26, a lower-level client for the proxy (PERF-1)
 
 Ordinary requests are now forwarded with hyper's own client instead of

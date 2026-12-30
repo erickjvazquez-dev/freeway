@@ -9,7 +9,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     Router,
 };
-use std::{future::Future, net::SocketAddr, sync::Arc};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Instant};
 
 /// Headers that describe one connection and must not be passed along.
 const HOP_BY_HOP: [&str; 9] = [
@@ -199,6 +199,7 @@ async fn handle(
         .or_else(|| req.uri().host())
         .unwrap_or("")
         .to_string();
+    let host = host_only(&raw_host);
     // A certificate authority checking that this server answers for a name.
     if let Some(token) = req
         .uri()
@@ -210,7 +211,6 @@ async fn handle(
             return (StatusCode::OK, answer).into_response();
         }
     }
-    let host = host_only(&raw_host);
     // A name that has a certificate is served over HTTPS only: a request that
     // came in the clear is sent there, before anything is forwarded.
     if !st.cfg.keep_http && req.extensions().get::<super::listen::Secure>().is_none() {
@@ -235,16 +235,40 @@ async fn handle(
             }
         }
     }
-    let mut port = st.routes.read().unwrap().get(&host).copied();
+    // Everything from here on is a request made of a service, and is counted.
+    let started = Instant::now();
+    // Found before answering as well as after: a service that could not be
+    // woken has no address left by the time its 503 has been made.
+    let before = st.tallies.read().unwrap().of_host(&host);
+    let response = answer(&st, peer, req, &host, &raw_host).await;
+    let took = started.elapsed();
+    // Noted under the lock, so that storing the counts cannot split one.
+    let tallies = st.tallies.read().unwrap();
+    if let Some(tally) = tallies.of_host(&host).or(before) {
+        tally.note(response.status(), took);
+    }
+    response
+}
+
+/// The answer to a request for `host`, from the app that serves it or made up
+/// here when there is none to be had.
+async fn answer(
+    st: &Arc<AppState>,
+    peer: SocketAddr,
+    req: Request,
+    host: &str,
+    raw_host: &str,
+) -> Response {
+    let mut port = st.routes.read().unwrap().get(host).copied();
     if port.is_none() {
         // Asleep behind this address: start it, and send the request on once
         // it answers.
-        let asleep = st.sleeping.read().unwrap().get(&host).cloned();
+        let asleep = st.sleeping.read().unwrap().get(host).cloned();
         if let Some(dep_id) = asleep {
-            let woken = super::sleep::wake(&st, &dep_id).await;
+            let woken = super::sleep::wake(st, &dep_id).await;
             // Looked up again either way: a deployment that finished in the
             // meantime has replaced the sleeping one.
-            port = st.routes.read().unwrap().get(&host).copied();
+            port = st.routes.read().unwrap().get(host).copied();
             if let (None, Err(e)) = (port, woken) {
                 return page(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -316,7 +340,7 @@ async fn handle(
     };
     for (name, value) in [
         ("x-forwarded-for", forwarded_for.as_str()),
-        ("x-forwarded-host", raw_host.as_str()),
+        ("x-forwarded-host", raw_host),
         ("x-forwarded-proto", proto),
     ] {
         if let Ok(v) = value.parse() {
@@ -339,7 +363,7 @@ async fn handle(
         let again = (pool.is_some() && !has_body)
             .then(|| (parts.method.clone(), headers.clone(), length.clone()));
         let answer = forward(
-            &st,
+            st,
             parts.method,
             &url,
             headers,
@@ -364,7 +388,7 @@ async fn handle(
         }
         let url = format!("http://127.0.0.1:{other}{path}");
         let busy = st.activity.begin(other);
-        return forward(&st, method, &url, headers, length, Body::empty(), busy).await;
+        return forward(st, method, &url, headers, length, Body::empty(), busy).await;
     }
     let mut out = st.http.request(parts.method, url).headers(headers);
     if let Some(protocol) = &upgrade {
@@ -1207,6 +1231,103 @@ mod tests {
         // The request was counted, and is over.
         let idle = st.activity.idle_for(app, std::time::Instant::now());
         assert!(idle.is_some_and(|d| d < std::time::Duration::from_secs(5)));
+    }
+
+    /// A service of project `shop` whose deployment answers on `port`.
+    fn deployed(st: &AppState, name: &str, port: u16, status: &str) -> (String, String) {
+        let proj = match st.db.project("shop").unwrap() {
+            Some(proj) => proj,
+            None => st.db.create_project("shop").unwrap(),
+        };
+        let env = st.db.environment(&proj.id, "production").unwrap().unwrap();
+        let svc = crate::server::testing::service(st, &proj.id, name);
+        let dep = st
+            .db
+            .create_deployment(&svc.id, &env.id, "upload", None)
+            .unwrap();
+        st.db.set_port(&dep.id, port).unwrap();
+        st.db.set_status(&dep.id, status, None).unwrap();
+        st.rebuild_routes();
+        (svc.id, env.id)
+    }
+
+    /// Requests, 4xx and 5xx counted for a service and not yet stored.
+    fn counted(st: &AppState, of: &(String, String)) -> (u64, u64, u64) {
+        let tally = st.tallies.read().unwrap().of_service(&of.0, &of.1);
+        tally.and_then(|t| t.peek(0)).map_or((0, 0, 0), |p| {
+            (p.requests, p.client_errors, p.server_errors)
+        })
+    }
+
+    fn get(host: &str, path: &str) -> Request<Body> {
+        Request::get(path)
+            .header("host", host)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn requests_of_a_service_are_counted_and_others_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::server::testing::state(dir.path());
+        let app = deployed(&st, "web", upstream().await, "active");
+        let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let dead = deployed(&st, "dead", dead_port, "active");
+
+        for (host, path, want) in [
+            ("web.shop.localhost", "/", 200),
+            ("WEB.shop.localhost:8080", "/teapot", 418),
+            ("dead.shop.localhost", "/", 502),
+            ("unknown.shop.localhost", "/", 404),
+        ] {
+            let status = through(&st, get(host, path)).await.0;
+            assert_eq!(status.as_u16(), want, "{host}{path}");
+        }
+        assert_eq!(counted(&st, &app), (2, 1, 0));
+        assert_eq!(counted(&st, &dead), (1, 0, 1));
+
+        // Freeway's own business on a service's address is not the service's.
+        st.challenges
+            .lock()
+            .unwrap()
+            .insert("tok".into(), "tok.answer".into());
+        let ask = get("web.shop.localhost", "/.well-known/acme-challenge/tok");
+        assert_eq!(through(&st, ask).await.0, StatusCode::OK);
+        let certs = dir.path().join("certs");
+        std::fs::create_dir_all(&certs).unwrap();
+        let name = "web.shop.localhost";
+        let made = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+        std::fs::write(certs.join(format!("{name}.crt")), made.cert.pem()).unwrap();
+        let key = made.signing_key.serialize_pem();
+        std::fs::write(certs.join(format!("{name}.key")), key).unwrap();
+        let store = Arc::new(crate::server::tls::CertStore::new(&certs));
+        st.tls.set((store, 443)).unwrap();
+        assert_eq!(
+            through(&st, get(name, "/")).await.0,
+            StatusCode::PERMANENT_REDIRECT
+        );
+        assert_eq!(counted(&st, &app), (2, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_service_that_could_not_be_woken_counts_as_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::server::testing::state(dir.path());
+        // An engine that is not there, so that waking fails.
+        let (exits, _) = tokio::sync::mpsc::unbounded_channel();
+        Arc::get_mut(&mut st).unwrap().runtime =
+            crate::server::runtime::Runtime::new(false, "no-such-engine".into(), exits, 1024);
+        let nap = deployed(&st, "nap", 1, "asleep");
+        let status = through(&st, get("nap.shop.localhost", "/")).await.0;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        // Its address is gone with the failed wake; the count is not.
+        assert!(st.sleeping.read().unwrap().is_empty());
+        assert_eq!(counted(&st, &nap), (1, 0, 1));
+        assert_eq!(crate::server::requests::store(&st, 100), 1);
     }
 
     #[test]

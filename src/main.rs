@@ -382,7 +382,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<CronCmd>,
     },
-    /// Show what the linked service is using right now.
+    /// Show the last hour's requests and what the linked service is using right now.
     Stats,
     /// Stop the linked service.
     Down,

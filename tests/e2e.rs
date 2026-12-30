@@ -273,6 +273,12 @@ fn deploy_update_configure_and_stop() {
     // Usage is known for containers only; this server runs plain processes.
     let out = s.cli(&app, &["stats"]);
     assert!(!out.status.success());
+    // Requests are counted by the proxy, so those are said first.
+    assert!(
+        String::from_utf8_lossy(&out.stdout).starts_with("Requests   "),
+        "{}",
+        printed(&out)
+    );
     assert!(
         printed(&out).contains("only known for services run in containers"),
         "{}",
@@ -339,6 +345,48 @@ fn deploy_update_configure_and_stop() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn requests_are_counted_and_kept_across_a_restart() {
+    let mut s = Server::start();
+    s.login();
+    let app = s.app("site", &[("index.html", "counted")]);
+    s.ok(&app, &["init", "tally"]);
+    s.ok(&app, &["up"]);
+    // What `stats` says before it gets to usage, which this runtime has none of.
+    let stats = |s: &Server| {
+        let out = s.cli(&app, &["stats"]);
+        assert!(!out.status.success(), "usage is for containers only");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // Waiting for the app to start is not a request from anyone.
+    assert_eq!(stats(&s).trim_end(), "Requests   none in the last hour");
+
+    for _ in 0..3 {
+        assert_eq!(s.site("site.tally.localhost", "/").0, 200);
+    }
+    assert_eq!(s.site("site.tally.localhost", "/missing").0, 404);
+    // An address nothing is deployed at belongs to no service.
+    assert_eq!(s.site("nothing.tally.localhost", "/").0, 404);
+    let counted = |text: &str, total: u32| {
+        let start = format!(
+            "Requests   {total} in the last hour; 1 refused (4xx), 0 failed (5xx); answered in "
+        );
+        assert!(text.starts_with(&start), "{text}");
+        assert!(text.trim_end().ends_with(" ms at the slowest"), "{text}");
+    };
+    counted(&stats(&s), 4);
+
+    // A new deployment of the service adds to the same count.
+    s.ok(&app, &["up"]);
+    assert_eq!(s.site("site.tally.localhost", "/").0, 200);
+    counted(&stats(&s), 5);
+
+    // What was not yet stored is stored on the way down.
+    s.restart();
+    s.login();
+    counted(&stats(&s), 5);
 }
 
 #[test]

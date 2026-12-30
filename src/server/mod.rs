@@ -11,6 +11,7 @@ mod job;
 pub mod listen;
 pub mod metrics;
 pub mod proxy;
+pub mod requests;
 pub mod runtime;
 pub mod secrets;
 pub mod sleep;
@@ -95,6 +96,9 @@ pub struct AppState {
     pub sleeping: RwLock<HashMap<String, String>>,
     /// When each deployment last had a request.
     pub activity: Arc<sleep::Activity>,
+    /// What the proxy has counted for each service and not yet stored.
+    /// Refreshed while `routes` is held.
+    pub tallies: RwLock<requests::Tallies>,
     /// One lock per service and environment, so its deployments run one at a time.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -127,6 +131,7 @@ impl AppState {
             shells: Mutex::default(),
             sleeping: RwLock::default(),
             activity: Arc::default(),
+            tallies: RwLock::default(),
             challenges: Mutex::default(),
             tls: std::sync::OnceLock::new(),
             upstream: proxy::upstream_client(),
@@ -220,10 +225,11 @@ impl AppState {
     }
 
     fn set_routes(&self, routes: &mut HashMap<String, u16>) {
-        let (table, pools, sleeping) = self.route_table();
-        *routes = table;
-        *self.pools.write().unwrap() = pools;
-        *self.sleeping.write().unwrap() = sleeping;
+        let table = self.route_table();
+        *routes = table.routes;
+        *self.pools.write().unwrap() = table.pools;
+        *self.sleeping.write().unwrap() = table.sleeping;
+        self.tallies.write().unwrap().refresh(table.owners);
     }
 
     /// Make a deployment the active one and retire the ones it replaces, as a
@@ -244,17 +250,11 @@ impl AppState {
         changed
     }
 
-    #[allow(clippy::type_complexity)]
-    fn route_table(
-        &self,
-    ) -> (
-        HashMap<String, u16>,
-        HashMap<u16, Arc<Pool>>,
-        HashMap<String, String>,
-    ) {
+    fn route_table(&self) -> RouteTable {
         let mut table = HashMap::new();
         let mut pools = HashMap::new();
         let mut sleeping = HashMap::new();
+        let mut owners = HashMap::new();
         for dep in self
             .db
             .deployments_with_status(&["active", "asleep"])
@@ -270,11 +270,17 @@ impl AppState {
             let Ok(Some(env)) = self.db.environment_by_id(&dep.environment_id) else {
                 continue;
             };
+            let mut hosts = vec![self.default_host(&svc, &proj, &env)];
+            let domains = self.db.domains(&svc.id, &env.id).unwrap_or_default();
+            hosts.extend(domains.into_iter().map(|d| d.host));
+            // Asleep or not, what is asked of these addresses is this service's.
+            for host in &hosts {
+                owners.insert(host.clone(), (svc.id.clone(), env.id.clone()));
+            }
             if dep.status == "asleep" {
                 // Its addresses are remembered: a request to one wakes it.
-                sleeping.insert(self.default_host(&svc, &proj, &env), dep.id.clone());
-                for d in self.db.domains(&svc.id, &env.id).unwrap_or_default() {
-                    sleeping.insert(d.host, dep.id.clone());
+                for host in hosts {
+                    sleeping.insert(host, dep.id.clone());
                 }
                 continue;
             }
@@ -290,13 +296,26 @@ impl AppState {
             if ports.len() > 1 {
                 pools.insert(port, Arc::new(Pool::new(ports)));
             }
-            table.insert(self.default_host(&svc, &proj, &env), port);
-            for d in self.db.domains(&svc.id, &env.id).unwrap_or_default() {
-                table.insert(d.host, port);
+            for host in hosts {
+                table.insert(host, port);
             }
         }
-        (table, pools, sleeping)
+        RouteTable {
+            routes: table,
+            pools,
+            sleeping,
+            owners,
+        }
     }
+}
+
+/// What the database says about where requests go, worked out in one pass.
+struct RouteTable {
+    routes: HashMap<String, u16>,
+    pools: HashMap<u16, Arc<Pool>>,
+    sleeping: HashMap<String, String>,
+    /// Hostname to the service and environment it belongs to.
+    owners: HashMap<String, (String, String)>,
 }
 
 /// The local ports of a deployment's copies, handed out in turn.
@@ -538,6 +557,8 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         } => r?,
         _ = shutdown_requested(st.cfg.stop_on_stdin_close) => println!("shutting down"),
     }
+    // What was counted since the last minute is kept over a restart.
+    requests::store(&st, db::now());
     st.runtime.stop_all_processes().await;
     Ok(())
 }

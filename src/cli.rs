@@ -1208,8 +1208,43 @@ fn amount(bytes: u64) -> String {
     }
 }
 
-/// Show what the linked service is using right now.
+/// One line on an hour of the requests the proxy counted.
+fn requests_line(past: &[crate::model::RequestPoint]) -> String {
+    let sum = |pick: fn(&crate::model::RequestPoint) -> u64| past.iter().map(pick).sum::<u64>();
+    let requests = sum(|p| p.requests);
+    if requests == 0 {
+        return "Requests   none in the last hour".into();
+    }
+    let slowest = past.iter().map(|p| p.slowest_us).max().unwrap_or(0);
+    format!(
+        "Requests   {requests} in the last hour; {} refused (4xx), {} failed (5xx); answered in {} on average, {} at the slowest",
+        sum(|p| p.client_errors),
+        sum(|p| p.server_errors),
+        millis(sum(|p| p.total_us) / requests),
+        millis(slowest)
+    )
+}
+
+/// A time in milliseconds, with a decimal while it is short enough to matter.
+fn millis(us: u64) -> String {
+    let ms = us as f64 / 1000.0;
+    if ms < 10.0 {
+        format!("{ms:.1} ms")
+    } else {
+        format!("{ms:.0} ms")
+    }
+}
+
+/// Show what was asked of the linked service and what it is using right now.
 pub fn stats(ctx: &Ctx) -> Result<()> {
+    // First, because the proxy counts on every runtime, and usage is only
+    // known for containers.
+    let asked: Vec<crate::model::RequestPoint> = ctx.client.get(&format!(
+        "/services/{}/requests/history{}",
+        ctx.service()?,
+        ctx.q()
+    ))?;
+    println!("{}", requests_line(&asked));
     let usage: crate::model::Usage =
         ctx.client
             .get(&format!("/services/{}/usage{}", ctx.service()?, ctx.q()))?;
@@ -1377,6 +1412,31 @@ mod tests {
         assert_eq!(moved([].into_iter()), 0);
         assert_eq!(moved([5].into_iter()), 0, "one reading shows no change");
         assert_eq!(moved([5, 9, 9, 12].into_iter()), 7);
+    }
+
+    #[test]
+    fn an_hour_of_requests_is_summed_up_in_one_line() {
+        let point = |requests, client_errors, server_errors, total_us, slowest_us| {
+            crate::model::RequestPoint {
+                at: 0,
+                requests,
+                client_errors,
+                server_errors,
+                total_us,
+                slowest_us,
+            }
+        };
+        assert_eq!(requests_line(&[]), "Requests   none in the last hour");
+        // The average is over all requests, not over the minutes.
+        assert_eq!(
+            requests_line(&[
+                point(1200, 3, 0, 14_000_000, 90_000),
+                point(4, 0, 1, 448_000, 340_000),
+            ]),
+            "Requests   1204 in the last hour; 3 refused (4xx), 1 failed (5xx); answered in 12 ms on average, 340 ms at the slowest"
+        );
+        assert!(requests_line(&[point(2, 0, 0, 3_000, 2_500)])
+            .ends_with("answered in 1.5 ms on average, 2.5 ms at the slowest"));
     }
 
     #[test]

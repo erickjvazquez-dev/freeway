@@ -833,6 +833,25 @@ async fn get_usage_history(
     )?))
 }
 
+/// What the proxy answered for the service over the last while (an hour
+/// unless asked), oldest first. The last entry holds what has not been stored
+/// yet, so a request shows as soon as it is answered.
+async fn get_request_history(
+    State(st): St,
+    Path(id): Path<String>,
+    Query(q): Query<EnvQuery>,
+    Query(h): Query<HistoryQuery>,
+) -> Res<Vec<crate::model::RequestPoint>> {
+    let svc = service(&st, &id)?;
+    let env = environment(&st, &svc.project_id, &q)?;
+    let minutes = h.minutes.unwrap_or(60).clamp(1, 24 * 60);
+    let now = db::now();
+    let mut past = st.db.requests_since(&svc.id, &env.id, now - minutes * 60)?;
+    let tally = st.tallies.read().unwrap().of_service(&svc.id, &env.id);
+    past.extend(tally.and_then(|t| t.peek(now)));
+    Ok(Json(past))
+}
+
 async fn update_service(
     State(st): St,
     Path(id): Path<String>,
@@ -1573,6 +1592,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/services/{id}/stop", post(stop_service))
         .route("/services/{id}/usage", get(get_usage))
         .route("/services/{id}/usage/history", get(get_usage_history))
+        .route("/services/{id}/requests/history", get(get_request_history))
         .route("/services/{id}/run", post(run_in_service))
         .route("/services/{id}/shell", post(open_shell))
         .route("/shells/{session}/input", post(type_into_shell))
@@ -2189,6 +2209,84 @@ mod tests {
         );
         assert_eq!(
             ask("?environment=nope", true).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn request_history_ends_with_what_is_not_stored_yet() {
+        use crate::model::RequestPoint;
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let st = testing::state(dir.path());
+        let proj = st.db.create_project("shop").unwrap();
+        let other = st.db.create_project("other").unwrap();
+        let env = st.db.environment(&proj.id, "production").unwrap().unwrap();
+        let svc = testing::service(&st, &proj.id, "web");
+        let dep = st
+            .db
+            .create_deployment(&svc.id, &env.id, "upload", None)
+            .unwrap();
+        st.db.set_port(&dep.id, 1).unwrap();
+        st.go_live(&dep.id, &[]).unwrap();
+        for (token, role, only) in [
+            ("freeway_reader", "read", None),
+            ("freeway_mine", "read", Some(proj.id.as_str())),
+            ("freeway_theirs", "read", Some(other.id.as_str())),
+        ] {
+            st.db
+                .insert_token_for(token, &hash_token(token), role, only)
+                .unwrap();
+        }
+        let now = db::now();
+        for ago in [26 * 3600, 3 * 3600, 30 * 60] {
+            let point = RequestPoint {
+                at: now - ago,
+                requests: 7,
+                ..Default::default()
+            };
+            st.db.add_requests(&svc.id, &env.id, &point).unwrap();
+        }
+        let app = router(st.clone());
+        let ask = |query: &str, token: &str| {
+            let req = Request::builder()
+                .uri(format!(
+                    "/api/v1/services/{}/requests/history{query}",
+                    svc.id
+                ))
+                .header("authorization", format!("Bearer {token}"));
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+                let status = res.status();
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let points: Vec<RequestPoint> = serde_json::from_slice(&body).unwrap_or_default();
+                (status, points)
+            }
+        };
+        assert_eq!(ask("", "freeway_wrong").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(ask("", "freeway_theirs").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(ask("", "freeway_mine").await.0, StatusCode::OK);
+        let (status, hour) = ask("", "freeway_reader").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hour.len(), 1, "an hour unless asked, and nothing waiting");
+
+        let tally = st.tallies.read().unwrap().of_service(&svc.id, &env.id);
+        tally
+            .unwrap()
+            .note(StatusCode::NOT_FOUND, Duration::from_millis(2));
+        let (_, hour) = ask("", "freeway_reader").await;
+        assert_eq!(hour.len(), 2);
+        assert_eq!((hour[1].requests, hour[1].client_errors), (1, 1));
+        assert!(hour[1].at >= now, "the waiting counts are as of now");
+        assert_eq!(ask("?minutes=240", "freeway_reader").await.1.len(), 3);
+        // Never more than the day that is kept, never less than a minute.
+        assert_eq!(ask("?minutes=999999", "freeway_reader").await.1.len(), 3);
+        assert_eq!(ask("?minutes=-5", "freeway_reader").await.1.len(), 1);
+        assert_eq!(
+            ask("?environment=nope", "freeway_reader").await.0,
             StatusCode::NOT_FOUND
         );
     }

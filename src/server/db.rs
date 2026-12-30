@@ -65,6 +65,12 @@ CREATE TABLE IF NOT EXISTS usage(
   at INTEGER NOT NULL, cpu REAL NOT NULL, memory INTEGER NOT NULL, memory_limit INTEGER NOT NULL,
   net_in INTEGER, net_out INTEGER, disk_read INTEGER, disk_write INTEGER);
 CREATE INDEX IF NOT EXISTS usage_by_service ON usage(service_id, environment_id, at);
+CREATE TABLE IF NOT EXISTS requests(
+  service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+  environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  at INTEGER NOT NULL, requests INTEGER NOT NULL, client_errors INTEGER NOT NULL,
+  server_errors INTEGER NOT NULL, total_us INTEGER NOT NULL, slowest_us INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS requests_by_service ON requests(service_id, environment_id, at);
 CREATE TABLE IF NOT EXISTS copies(
   deployment_id TEXT NOT NULL REFERENCES deployments(id) ON DELETE CASCADE,
   n INTEGER NOT NULL, port INTEGER NOT NULL,
@@ -867,6 +873,57 @@ impl Db {
         self.c().execute("DELETE FROM usage WHERE at<?", [before])
     }
 
+    // What the proxy answered for services, a row for each busy minute.
+
+    pub fn add_requests(&self, service_id: &str, env_id: &str, point: &RequestPoint) -> R<()> {
+        self.c().execute(
+            "INSERT INTO requests(service_id,environment_id,at,requests,client_errors,server_errors,total_us,slowest_us)
+             VALUES(?,?,?,?,?,?,?,?)",
+            params![
+                service_id,
+                env_id,
+                point.at,
+                point.requests as i64,
+                point.client_errors as i64,
+                point.server_errors as i64,
+                point.total_us as i64,
+                point.slowest_us as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A service's request counts from `since` on, oldest first.
+    pub fn requests_since(
+        &self,
+        service_id: &str,
+        env_id: &str,
+        since: i64,
+    ) -> R<Vec<RequestPoint>> {
+        self.c()
+            .prepare(
+                "SELECT at,requests,client_errors,server_errors,total_us,slowest_us FROM requests
+                 WHERE service_id=? AND environment_id=? AND at>=? ORDER BY at",
+            )?
+            .query_map(params![service_id, env_id, since], |r| {
+                Ok(RequestPoint {
+                    at: r.get(0)?,
+                    requests: r.get::<_, i64>(1)? as u64,
+                    client_errors: r.get::<_, i64>(2)? as u64,
+                    server_errors: r.get::<_, i64>(3)? as u64,
+                    total_us: r.get::<_, i64>(4)? as u64,
+                    slowest_us: r.get::<_, i64>(5)? as u64,
+                })
+            })?
+            .collect()
+    }
+
+    /// Forget request counts older than `before`. Returns how many rows went.
+    pub fn prune_requests(&self, before: i64) -> R<usize> {
+        self.c()
+            .execute("DELETE FROM requests WHERE at<?", [before])
+    }
+
     // The second and later copies of a deployment that runs as several.
 
     pub fn add_copy(&self, dep_id: &str, n: u32, port: u16) -> R<()> {
@@ -1072,6 +1129,7 @@ impl Db {
             "variables",
             "repo_heads",
             "usage",
+            "requests",
             "crons",
             "domains",
         ] {

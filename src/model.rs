@@ -113,6 +113,21 @@ pub struct UsagePoint {
     pub disk_write_bytes: Option<u64>,
 }
 
+/// What the proxy answered for a service over a stretch of time.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct RequestPoint {
+    /// Seconds since 1970, at the end of the stretch.
+    pub at: i64,
+    pub requests: u64,
+    /// Answered with a 4xx status.
+    pub client_errors: u64,
+    /// Answered with a 5xx status.
+    pub server_errors: u64,
+    /// The time all the answers took together, and the longest one.
+    pub total_us: u64,
+    pub slowest_us: u64,
+}
+
 /// Fields a client may set on a service. An empty string (or port 0) clears a field.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ServiceInput {

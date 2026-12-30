@@ -104,10 +104,11 @@ function clock(ts) { return new Date(ts * 1000).toLocaleTimeString([], { hour: "
 // One figure with its trend: the latest value, a line over the period, and
 // the value under the pointer (or the arrow keys) spelled out below.
 // `from` is where the time axis starts, for a line that begins later than
-// its neighbours: it is then drawn where it belongs, not stretched.
-function tile(label, points, pick, say, note, from) {
+// its neighbours: it is then drawn where it belongs, not stretched. `to` is
+// where it ends, for a line that stops earlier than they do.
+function tile(label, points, pick, say, note, from, to) {
   const W = 300, H = 56, values = points.map(pick), top = Math.max(...values, 1e-9) * 1.15;
-  const t0 = from ?? points[0].at, span = Math.max(points[points.length - 1].at - t0, 1);
+  const t0 = from ?? points[0].at, span = Math.max((to ?? points[points.length - 1].at) - t0, 1);
   const x = (i) => points.length === 1 && from == null ? W / 2 : (points[i].at - t0) / span * W, y = (v) => H - 2 - v / top * (H - 8);
   const hair = svg("line", { class: "hair", y1: 0, y2: H, visibility: "hidden" });
   const dot = svg("ellipse", { class: "dot", rx: 4, ry: 4, visibility: "hidden" });
@@ -127,7 +128,8 @@ function tile(label, points, pick, say, note, from) {
   const chart = svg("svg", { viewBox: "0 0 " + W + " " + H, preserveAspectRatio: "none", role: "img", tabindex: 0,
       "aria-label": label + " over the last hour. " + note + ". Arrow keys read each minute." },
     svg("line", { class: "base", x1: 0, x2: W, y1: H - 1, y2: H - 1 }),
-    svg("polyline", { class: "line", points: values.map((v, i) => x(i).toFixed(1) + "," + y(v).toFixed(1)).join(" ") }),
+    // A line needs two ends: a single value is drawn as a short dash.
+    svg("polyline", { class: "line", points: (points.length === 1 ? [Math.max(0, x(0) - 5).toFixed(1) + "," + y(values[0]).toFixed(1)] : []).concat(values.map((v, i) => x(i).toFixed(1) + "," + y(v).toFixed(1))).join(" ") }),
     hair, dot);
   chart.addEventListener("pointermove", (ev) => {
     const box = chart.getBoundingClientRect(), px = (ev.clientX - box.left) / box.width * W;
@@ -158,6 +160,32 @@ function usageCard(points) {
       el("details", { style: "margin-top:.6rem" }, el("summary", { class: "dim" }, "Show as a table (" + points.length + " samples, one a minute)"),
         el("table", null, el("tr", null, el("th", null, "Time"), el("th", null, "Memory"), el("th", null, "Processor"), el("th", null, "Network")),
           points.map((p) => el("tr", null, el("td", null, clock(p.at)), el("td", null, size(p.memory_bytes)), el("td", null, percent(p.cpu_percent)), el("td", null, moved.get(p.at) || "")))))),
+  ];
+}
+// What the proxy answered in the last hour, a minute at a time. Only busy
+// minutes are sent, so the quiet ones are filled in with zero.
+function requestsCard(rows) {
+  if (!rows.length) return null;
+  const now = Math.floor(Date.now() / 1000);
+  const points = Array.from({ length: 60 }, (_, i) => ({ at: now - (59 - i) * 60, requests: 0, client: 0, server: 0, total: 0, slowest: 0 }));
+  for (const r of rows) {
+    // The browser's clock need not agree with the server's to the second.
+    const p = points[Math.min(59, Math.max(0, 59 - Math.floor((now - r.at) / 60)))];
+    p.requests += r.requests; p.client += r.client_errors; p.server += r.server_errors;
+    p.total += r.total_us; p.slowest = Math.max(p.slowest, r.slowest_us);
+  }
+  const busy = points.filter((p) => p.requests), sum = (pick) => busy.reduce((a, p) => a + pick(p), 0);
+  const ms = (v) => (v < 10 ? v.toFixed(1) : Math.round(v)) + " ms";
+  const mean = (p) => p.total / p.requests / 1000;
+  return [
+    el("h2", null, "Requests, last hour"),
+    el("div", { class: "card", id: "requests" },
+      el("div", { class: "tiles" },
+        tile("Requests", points, (p) => p.requests, (v) => v + " a minute", sum((p) => p.requests) + " in the hour, " + sum((p) => p.client) + " refused (4xx), " + sum((p) => p.server) + " failed (5xx)"),
+        tile("Answer time", busy, mean, ms, "Slowest " + ms(Math.max(...busy.map((p) => p.slowest)) / 1000), points[0].at, now)),
+      el("details", { style: "margin-top:.6rem" }, el("summary", { class: "dim" }, "Show as a table (" + busy.length + (busy.length === 1 ? " minute" : " minutes") + " with requests)"),
+        el("table", null, el("tr", null, el("th", null, "Time"), el("th", null, "Requests"), el("th", null, "4xx"), el("th", null, "5xx"), el("th", null, "Average")),
+          busy.map((p) => el("tr", null, el("td", null, clock(p.at)), el("td", null, String(p.requests)), el("td", null, String(p.client)), el("td", null, String(p.server)), el("td", null, ms(mean(p)))))))),
   ];
 }
 function when(ts) { return ts ? new Date(ts * 1000).toLocaleString() : ""; }
@@ -224,11 +252,12 @@ async function projectView(id) {
 
 async function serviceView(id) {
   const s = await api("GET", "/services/" + id + q());
-  const [vars, deps, proj, usage] = await Promise.all([
+  const [vars, deps, proj, usage, asked] = await Promise.all([
     api("GET", "/services/" + id + "/variables" + q()),
     api("GET", "/services/" + id + "/deployments" + q()),
     api("GET", "/projects/" + s.service.project_id + q()),
     api("GET", "/services/" + id + "/usage/history" + q()).catch(() => []),
+    api("GET", "/services/" + id + "/requests/history" + q()).catch(() => []),
   ]);
   crumbs.replaceChildren(el("a", { href: "#/" }, "Projects"), " / ", el("a", { href: "#/p/" + proj.project.id }, proj.project.name), " / " + s.service.name + " (" + envName + ")");
   const svc = s.service, shown = deps[0];
@@ -272,6 +301,7 @@ async function serviceView(id) {
         }) }, "Delete")),
       el("p", { class: "dim" }, "Deploys from " + source + ". ", s.active ? el("a", { href: s.url, target: "_blank", rel: "noopener" }, s.url) : "Not live.",
         s.active && s.active.host_port ? " Local port " + s.active.host_port + "." : "")),
+    requestsCard(asked),
     usageCard(usage),
     el("h2", null, "Variables"),
     el("div", { class: "card" },
