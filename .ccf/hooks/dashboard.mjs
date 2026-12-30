@@ -67,6 +67,21 @@ try {
   await sleep(3500);
   const during = (await asked()) - before;
   expect(during <= 1, `a quiet log is not asked for over and over (${during} requests in 3.5 s; polling made 2 or more)`);
+  // Searching the log: only matching lines, in any case, also as new ones come.
+  const box = () => ev("document.querySelector('pre').textContent");
+  const find = (what) => ev(`(()=>{const i=document.querySelector('input[type=search]');i.value=${JSON.stringify(what)};i.dispatchEvent(new Event('input'))})()`);
+  const all = await box();
+  await find("WRITTEN while");
+  expect((await box()) === "a line written while the page is open", "searching the log shows only the lines containing the text, in any case");
+  expect(/\b1 of \d+ lines/.test(await text()), "and says how many of how many");
+  appendFileSync(`${scratch}/data/logs/${shownId}.log`, "something else\n<b>also</b> written while searching\n");
+  expect(await until("<b>also</b> written while searching") && !(await box()).includes("something else"), "a new line shows during a search only if it matches, markup as text");
+  await ev("route()");
+  expect(await until("2 of ") && !(await box()).includes("something else"), "the search is kept when the page is drawn again");
+  await find("no line says this");
+  expect((await box()) === "" && (await text()).includes("0 of "), "a search that finds nothing says so");
+  await find("");
+  expect((await box()) === all + "something else\n<b>also</b> written while searching\n", "clearing the search brings the whole log back");
   expect((await text()).includes("Roll back") || (await text()).includes("Deployments"), "service page lists deployments");
   await ev(`(()=>{const k=document.querySelector('input[placeholder=KEY]');k.value='XSS';document.querySelector('input[placeholder=value]').value='<img src=x onerror=window.__pwned=1>';k.form.requestSubmit()})()`);
   expect(await until("<img src=x"), "a variable holding markup is shown as text");

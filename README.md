@@ -167,8 +167,7 @@ Windows or macOS yet: use the system's own way to start a program at boot.
 ## What is missing
 
 Tracked in [GOAL.md](GOAL.md). The larger gaps: user accounts, running across
-more than one machine, a full terminal in `freeway shell`, and log search in the
-dashboard.
+more than one machine, and a full terminal in `freeway shell`.
 
 ## Development
 

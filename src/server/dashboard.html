@@ -57,7 +57,7 @@
 "use strict";
 const view = document.getElementById("view"), crumbs = document.getElementById("crumbs"), errorBox = document.getElementById("error");
 let token = sessionStorage.getItem("freeway-token") || "";
-let timer = null, watching = 0, envName = "production";
+let timer = null, watching = 0, envName = "production", logFind = {};
 
 // Build an element. Text is always set as text, never parsed as HTML.
 function el(tag, props, ...kids) {
@@ -233,6 +233,22 @@ async function serviceView(id) {
   crumbs.replaceChildren(el("a", { href: "#/" }, "Projects"), " / ", el("a", { href: "#/p/" + proj.project.id }, proj.project.name), " / " + s.service.name + " (" + envName + ")");
   const svc = s.service, shown = deps[0];
   const logBox = el("pre", { "aria-label": "Deployment log" }, shown ? "" : "No deployments yet.");
+  // The search looks through the lines this page already has, in any case. The
+  // page is drawn again when a deployment changes, so the text is kept outside.
+  let whole = "";
+  const search = () => {
+    logFind = { service: id, text: find.value };
+    const want = find.value.toLowerCase();
+    if (!want) { logBox.textContent = whole; found.textContent = ""; return; }
+    const lines = whole.split("\n");
+    if (lines[lines.length - 1] === "") lines.pop();
+    const hits = lines.filter((line) => line.toLowerCase().includes(want));
+    logBox.textContent = hits.join("\n");
+    found.textContent = hits.length + " of " + lines.length + " lines";
+  };
+  const find = el("input", { type: "search", class: "grow", placeholder: "Show only lines containing…", "aria-label": "Search the log",
+    value: logFind.service === id ? logFind.text : "", oninput: search });
+  const found = el("span", { class: "dim", role: "status" });
   const statusPill = el("span", null, pill(s.active ? "active" : s.latest && s.latest.status));
   const source = svc.image ? "image " + svc.image : svc.repo ? "repository " + svc.repo : "uploads (freeway up)";
 
@@ -279,7 +295,8 @@ async function serviceView(id) {
         el("td", { class: "dim" }, d.error || ""),
         el("td", { style: "text-align:right" }, d.artifact && d.status !== "active" ? el("button", { class: "link", onclick: act(async () => { await api("POST", "/deployments/" + d.id + "/redeploy"); route(); }) }, "Roll back to this") : null)))) :
         el("span", { class: "dim" }, "None yet.")),
-    el("h2", null, shown ? "Log of " + shown.id : "Log"), logBox);
+    el("h2", null, shown ? "Log of " + shown.id : "Log"),
+    shown ? el("div", { class: "row", style: "margin-bottom:.4rem" }, find, found) : null, logBox);
 
   if (!shown) return;
   // The log is followed with one request held open by the server until there
@@ -291,7 +308,12 @@ async function serviceView(id) {
     const held = wait ? "&wait=" + wait + "&seen=" + encodeURIComponent(last) : "";
     const chunk = await api("GET", "/deployments/" + shown.id + "/logs?offset=" + offset + held);
     if (mine !== watching) return false;
-    if (chunk.data) { const stick = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 20; logBox.append(chunk.data); if (stick) logBox.scrollTop = logBox.scrollHeight; }
+    if (chunk.data) {
+      const stick = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 20;
+      whole += chunk.data;
+      if (find.value) search(); else logBox.append(chunk.data);
+      if (stick) logBox.scrollTop = logBox.scrollHeight;
+    }
     offset = chunk.next_offset;
     if (chunk.status !== last) { route(); return false; }
     // A deployment that is over writes nothing more.
