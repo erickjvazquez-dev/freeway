@@ -267,6 +267,43 @@ function backupsCard(id) {
   draw().catch(fail);
   return [el("h2", null, "Backups"), box];
 }
+// Where a project's alerts go and from where on high use is one. The address
+// itself is never sent back, only its host.
+function alertsCard(id) {
+  const at = "/projects/" + id + "/alerts", box = el("div", { class: "card", id: "alerts" }), said = el("span", { class: "dim", role: "status" });
+  const url = el("input", { type: "url", required: true, placeholder: "https://hooks.example.com/...", class: "grow", autocomplete: "off", "aria-label": "Alerts address" });
+  const kinds = [
+    ["memory_percent", "Memory", "% of the service's own limit, for 5 minutes", 100],
+    ["cpu_percent", "Processor", "% of one core, for 5 minutes", 100000],
+    ["error_percent", "Errors", "% of requests failed (5xx) in 5 minutes", 100],
+    ["slow_ms", "Slow", "ms for 95% of the answers in 5 minutes", 3600000],
+  ];
+  const draw = async (note) => {
+    const [to, limits] = await Promise.all([api("GET", at), api("GET", at + "/limits")]);
+    const fields = kinds.map(([key, label, , max]) => el("input", { type: "number", min: 0, max, value: limits[key] || "", placeholder: "off", style: "width:6rem", "aria-label": label + " limit" }));
+    said.textContent = note || "";
+    box.replaceChildren(
+      to.host ? el("div", { class: "row" }, el("span", { class: "grow" }, "Sent to ", el("code", null, to.host)),
+        el("button", { class: "btn quiet", onclick: act(async () => {
+          said.textContent = "Sending…";
+          try { const sent = await api("POST", at + "/test", {}); said.textContent = sent.delivered ? "Delivered (" + sent.detail + ")." : "Not delivered: " + sent.detail; } catch (e) { said.textContent = ""; throw e; }
+        }) }, "Send a test"),
+        el("button", { class: "btn quiet", onclick: act(async () => {
+          if (!confirm("Stop sending alerts to " + to.host + "? The address is forgotten.")) return;
+          await api("DELETE", at); await draw();
+        }) }, "Turn off")) :
+        el("form", { class: "row", onsubmit: act(async () => { await api("PUT", at, { url: url.value.trim() }); url.value = ""; await draw(); }) }, url, el("button", { class: "btn" }, "Set")),
+      el("p", { class: "dim" }, to.host ? "Told of failed deployments, crashes, failed scheduled backups, a nearly full disk, and services over these limits:" : "A web address that is told of failed deployments, crashes, failed scheduled backups, a nearly full disk, and services over these limits:"),
+      el("form", { onsubmit: act(async () => {
+        await api("PUT", at + "/limits", Object.fromEntries(kinds.map(([key], i) => [key, Number(fields[i].value)])));
+        await draw("Saved.");
+      }) },
+        kinds.map(([, label, what], i) => el("label", { class: "row", style: "margin:.3rem 0" }, el("span", { style: "width:5.5rem" }, label), fields[i], el("span", { class: "dim" }, what))),
+        el("div", { class: "row", style: "margin-top:.6rem" }, el("button", { class: "btn quiet" }, "Save limits"), said)));
+  };
+  draw().catch(fail);
+  return [el("h2", null, "Alerts"), box];
+}
 function when(ts) { return ts ? new Date(ts * 1000).toLocaleString() : ""; }
 function stopTimer() { watching++; if (timer) { clearInterval(timer); timer = null; } }
 function signOut() { token = ""; sessionStorage.removeItem("freeway-token"); location.hash = ""; route(); }
@@ -326,7 +363,8 @@ async function projectView(id) {
       if (v) body[/^(https:|ssh:|git@)/.test(v) ? "repo" : "image"] = v;
       const s = await api("POST", "/projects/" + d.project.id + "/services", body);
       location.hash = "#/s/" + s.id;
-    }) }, name, src, el("button", { class: "btn" }, "Add")));
+    }) }, name, src, el("button", { class: "btn" }, "Add")),
+    alertsCard(d.project.id));
 }
 
 async function serviceView(id) {

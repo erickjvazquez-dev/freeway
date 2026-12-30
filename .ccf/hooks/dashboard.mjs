@@ -2,6 +2,7 @@
 // data, raises no script errors, and shows hostile text as text.
 // Usage: node dashboard.mjs <browser.exe> <api-url> <token> <scratch-dir>
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 const [exe, base, token, scratch] = process.argv.slice(2);
 const port = 9300 + Math.floor(Math.random() * 500);
@@ -214,6 +215,43 @@ try {
   const cells = await ev("document.querySelectorAll('.lines td').length");
   expect(cells > 4 && tall === 0, `the lists can be read on a narrow screen (${tall} of ${cells} cells squeezed)`);
   expect(await ev("document.documentElement.scrollWidth <= innerWidth"), "and the page is no wider than the screen");
+  // The project's alerts, still on the narrow screen.
+  const heard = [];
+  const receiver = createServer((q, r) => { let b = ""; q.on("data", (x) => b += x).on("end", () => { heard.push(JSON.parse(b)); r.end(); }); });
+  await new Promise((r) => receiver.listen(0, "127.0.0.1", r));
+  await ev("document.querySelectorAll('header a, a').forEach((a) => { if (a.getAttribute('href')?.startsWith('#/p/')) location.hash = a.getAttribute('href'); })");
+  expect(await until("Save limits"), "the project page has its alerts");
+  const alerts = () => ev("document.querySelector('#alerts').innerText");
+  const field = (label) => `document.querySelector('#alerts [aria-label="${label}"]')`;
+  const values = () => ev("[...document.querySelectorAll('#alerts input[type=number]')].map((i) => i.value).join()");
+  const tap = (label) => ev(`[...document.querySelectorAll('#alerts button')].find((b) => b.textContent === '${label}').click()`);
+  expect((await values()) === "90,,,", "only memory is watched until more is set");
+  await ev(`${field("Alerts address")}.value='http://127.0.0.1:${receiver.address().port}/s3cret'`);
+  await tap("Set");
+  expect(await until("Sent to 127.0.0.1") && !(await ev("document.documentElement.innerHTML")).includes("s3cret"), "an address can be set, and only its host is shown");
+  await tap("Send a test");
+  expect(await until("Delivered (200).") && heard.length === 1 && heard[0].status === "test", "a test message arrives");
+  await ev(`${field("Memory limit")}.value='';${field("Slow limit")}.value='500'`);
+  await tap("Save limits");
+  expect(await until("Saved."), "limits can be saved");
+  await ev("route()"); await sleep(300); await until("Sent to");
+  expect((await values()) === ",,,500", "and are there when the page is opened again, an empty one being off");
+  await ev(`${field("Errors limit")}.value='101'`);
+  await tap("Save limits"); await sleep(300);
+  await ev("route()"); await sleep(300); await until("Sent to");
+  expect((await values()) === ",,,500", "one that makes no sense is not saved");
+  expect(await ev("document.documentElement.scrollWidth <= innerWidth"), "the page is no wider than the screen");
+  await ev("window.confirm = () => false"); await tap("Turn off"); await sleep(300);
+  expect((await alerts()).includes("Sent to"), "turning it off asks first");
+  await ev("window.confirm = () => true"); await tap("Turn off");
+  for (let i = 0; i < 30 && (await alerts()).includes("Sent to"); i++) await sleep(100);
+  expect(!(await alerts()).includes("Sent to") && (await ev(`!!${field("Alerts address")}`)), "and then an address can be set again");
+  receiver.close();
+  // Pictures to look at, when a folder for them is given.
+  const shot = async (name) => process.env.QA_SHOTS && writeFileSync(`${process.env.QA_SHOTS}/${name}.png`, Buffer.from((await send("Page.captureScreenshot", { captureBeyondViewport: true })).data, "base64"));
+  await shot("alerts-phone");
+  await send("Emulation.clearDeviceMetricsOverride"); await sleep(200);
+  await shot("alerts");
   expect(problems.length === 0, "no script errors" + (problems.length ? ": " + problems.join("; ") : ""));
   ws.close();
 } catch (e) {
