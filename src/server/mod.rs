@@ -6,6 +6,8 @@ pub mod api;
 pub mod cron;
 pub mod db;
 pub mod deploy;
+#[cfg(windows)]
+mod job;
 pub mod listen;
 pub mod metrics;
 pub mod proxy;

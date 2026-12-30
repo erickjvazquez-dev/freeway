@@ -458,6 +458,12 @@ impl Runtime {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("could not run {what}: {e}"))?;
+        // What the shell starts in the instant before it is put in the job is
+        // not in it, so the old stop stays as a second step.
+        #[cfg(windows)]
+        let job = child
+            .raw_handle()
+            .and_then(|h| super::job::Job::holding(h).ok());
         let pumps = capture(&mut child, log, self.max_log_bytes);
         if let (Some(mut typed), Some(mut stdin)) = (input, child.stdin.take()) {
             tokio::spawn(async move {
@@ -476,6 +482,10 @@ impl Runtime {
             _ = stop => None,
         };
         let Some(ended) = ended else {
+            #[cfg(windows)]
+            if let Some(job) = &job {
+                job.stop();
+            }
             if let Some(pid) = pid {
                 kill_tree(pid).await;
             }
@@ -486,6 +496,10 @@ impl Runtime {
             Ok(status) => status.map_err(|e| format!("could not run {what}: {e}"))?,
             Err(_) => {
                 // Stop everything the command started, not just the command.
+                #[cfg(windows)]
+                if let Some(job) = &job {
+                    job.stop();
+                }
                 if let Some(pid) = pid {
                     kill_tree(pid).await;
                 }
@@ -1538,6 +1552,90 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A measurement, not a check: run it with every processor busy to see how
+    /// often a shell gets to its next step after being stopped.
+    /// `cargo test --lib next_step -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[ignore]
+    #[tokio::test]
+    async fn how_often_a_stopped_shell_runs_its_next_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(1024);
+        let times = 100;
+        for i in 0..times {
+            let late = dir.path().join(format!("late-{i}.txt"));
+            let line = format!(
+                "ping -n 30 127.0.0.1 >nul& echo x> {}",
+                late.to_str().unwrap()
+            );
+            let _ = rt
+                .run_fed_until(
+                    shell(&line),
+                    &dir.path().join("d.log"),
+                    "the step",
+                    Duration::from_secs(60),
+                    tokio::time::sleep(Duration::from_millis(400)),
+                    None,
+                )
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let ran = (0..times)
+            .filter(|i| dir.path().join(format!("late-{i}.txt")).exists())
+            .count();
+        println!("the next step ran after the stop in {ran} of {times}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn on_windows_a_stopped_command_takes_along_what_outlived_its_parent() {
+        // A middle shell starts a worker and ends at once, so no parent link
+        // leads to the worker, which writes its file about 3 s later.
+        fn command(late: &Path) -> Command {
+            let late = late.to_str().unwrap();
+            assert!(!late.contains(' '), "the test cannot quote {late}");
+            shell(&format!(
+                "cmd /C start /B cmd /C \"ping -n 4 127.0.0.1 >nul & echo x> {late}\" \
+                 & ping -n 30 127.0.0.1 >nul"
+            ))
+        }
+        let left = tempfile::tempdir().unwrap();
+        let slow = tempfile::tempdir().unwrap();
+        let left_late = left.path().join("late.txt");
+        let slow_late = slow.path().join("late.txt");
+        let (left_log, slow_log) = (left.path().join("d.log"), slow.path().join("d.log"));
+        let rt = runtime(1024);
+        // Both ways of stopping at once: the reader went away, and time ran out.
+        let (went_away, timed_out) = tokio::join!(
+            rt.run_fed_until(
+                command(&left_late),
+                &left_log,
+                "left step",
+                Duration::from_secs(60),
+                tokio::time::sleep(Duration::from_secs(1)),
+                None,
+            ),
+            rt.run_fed_until(
+                command(&slow_late),
+                &slow_log,
+                "slow step",
+                Duration::from_secs(1),
+                std::future::pending(),
+                None,
+            ),
+        );
+        let went_away = went_away.unwrap_err();
+        assert!(went_away.contains("was stopped"), "{went_away}");
+        let timed_out = timed_out.unwrap_err();
+        assert!(timed_out.contains("timed out"), "{timed_out}");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            (left_late.exists(), slow_late.exists()),
+            (false, false),
+            "what the command started went on after it was stopped"
+        );
     }
 
     #[tokio::test]
