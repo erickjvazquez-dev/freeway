@@ -90,6 +90,12 @@ async fn supervise_until(
     let mut child = c
         .spawn()
         .map_err(|e| format!("could not start the app: {e}"))?;
+    // Everything the app starts is in this job, and the job ends with this
+    // supervisor, however it ends: no app is left running alone.
+    #[cfg(windows)]
+    let job = child
+        .raw_handle()
+        .and_then(|h| super::job::Job::owning(h).ok());
     let pid = child.id();
     // Noted for the server: if this supervisor is killed outright it cannot
     // stop the app, and the server then stops it from this note.
@@ -99,6 +105,10 @@ async fn supervise_until(
     let code = tokio::select! {
         status = child.wait() => status.ok().and_then(|s| s.code()).unwrap_or(1),
         _ = parent_gone => {
+            #[cfg(windows)]
+            if let Some(job) = &job {
+                job.stop();
+            }
             if let Some(pid) = pid {
                 kill_tree(pid).await;
             }
@@ -1489,6 +1499,47 @@ mod tests {
             .unwrap();
         assert_eq!(code, Ok(1));
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn on_windows_an_app_takes_along_what_it_started_when_stopped_and_when_it_ends() {
+        // A middle shell starts a worker and ends at once, so no parent link
+        // leads to the worker, which writes its file about 3 s later.
+        fn worker(late: &Path) -> String {
+            let late = late.to_str().unwrap();
+            assert!(!late.contains(' '), "the test cannot quote {late}");
+            format!("cmd /C start /B cmd /C \"ping -n 4 127.0.0.1 >nul & echo x> {late}\"")
+        }
+        let stopped = tempfile::tempdir().unwrap();
+        let ended = tempfile::tempdir().unwrap();
+        let stopped_late = stopped.path().join("late.txt");
+        let ended_late = ended.path().join("late.txt");
+        let (on_stop, on_end) = tokio::join!(
+            supervise_until(
+                None,
+                Some(format!(
+                    "{} & ping -n 30 127.0.0.1 >nul",
+                    worker(&stopped_late)
+                )),
+                None,
+                tokio::time::sleep(Duration::from_secs(1)),
+            ),
+            supervise_until(
+                None,
+                Some(worker(&ended_late)),
+                None,
+                std::future::pending::<()>(),
+            ),
+        );
+        assert_eq!(on_stop, Ok(1));
+        assert_eq!(on_end, Ok(0));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            (stopped_late.exists(), ended_late.exists()),
+            (false, false),
+            "what the app started went on (when stopped, when it ended by itself)"
+        );
     }
 
     fn runtime(cap: u64) -> Runtime {

@@ -1995,3 +1995,38 @@ fn a_systemd_unit_can_be_printed_without_starting_a_server() {
     }
     assert!(!data.exists(), "nothing may be started or written");
 }
+
+#[test]
+fn on_windows_an_app_ends_with_its_supervisor_even_when_that_is_killed() {
+    // Windows only, and nothing is done elsewhere: there the supervisor's note
+    // and `stop_left_behind` cover this case.
+    if cfg!(windows) {
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late.txt");
+        let path = late.to_str().unwrap();
+        assert!(!path.contains(' '), "the test cannot quote {path}");
+        // A middle shell starts a worker and ends at once; the worker writes
+        // its file about 3 s later.
+        let line = format!(
+            "cmd /C start /B cmd /C \"ping -n 4 127.0.0.1 >nul & echo x> {path}\" \
+             & ping -n 30 127.0.0.1 >nul"
+        );
+        // The input is kept open, so the supervisor does not stop by itself.
+        let mut child = Command::new(BIN)
+            .args(["supervise", "--shell", &line])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the supervisor ended by itself"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        assert!(!late.exists(), "the app went on without its supervisor");
+    }
+}
