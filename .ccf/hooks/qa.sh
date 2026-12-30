@@ -13,16 +13,6 @@ ROOT="$(pwd)"
 mkdir -p "$ROOT/target"
 exec > >(tee "$ROOT/target/qa-last.log") 2>&1
 
-# The dashboard check needs no container engine, so it always runs first.
-./.ccf/hooks/dashboard.sh || exit 1
-
-if ! docker info >/dev/null 2>&1; then
-  echo "QA: SKIPPED — no container engine is running"
-  # Where the check is required (CI), a skip must not pass for a success.
-  [ -n "${QA_REQUIRE:-}" ] && exit 1
-  exit 0
-fi
-
 # A coverage run has just built the binary with the tests and says so: building
 # it again here relinks it (the tests pull in one more library), and the data
 # the tests wrote would no longer match it.
@@ -30,10 +20,38 @@ if [ -z "${QA_NO_BUILD:-}" ]; then
   cargo build --quiet || { echo "QA: RED — build failed"; exit 1; }
 fi
 FREEWAY="$ROOT/target/debug/freeway"
+unset FREEWAY_SERVER FREEWAY_TOKEN
+
+# The dashboard check and the certificate check have servers, folders and ports
+# of their own, so they run beside the main part. What they print is shown at
+# the end, in one piece each. They are started before this script opens the
+# pipe that keeps its own server alive, so they cannot hold it open.
+SIDE="$(mktemp -d)"
+QA_NO_BUILD=1 ./.ccf/hooks/dashboard.sh >"$SIDE/dashboard.log" 2>&1 &
+DASHBOARD=$!
+# The dashboard check needs no container engine, so its result always counts.
+dashboard_result() {
+  local rc
+  wait "$DASHBOARD"; rc=$?
+  cat "$SIDE/dashboard.log"
+  return $rc
+}
+
+if ! docker info >/dev/null 2>&1; then
+  dashboard_result || exit 1
+  rm -rf "$SIDE"
+  echo "QA: SKIPPED — no container engine is running"
+  # Where the check is required (CI), a skip must not pass for a success.
+  [ -n "${QA_REQUIRE:-}" ] && exit 1
+  exit 0
+fi
+
+# Certificates from an ACME authority, against a test authority in a container.
+FREEWAY_BIN="$FREEWAY" ./.ccf/hooks/acme-qa.sh >"$SIDE/acme.log" 2>&1 &
+ACME=$!
 WORK="$(mktemp -d)"
 command -v cygpath >/dev/null && WORK="$(cygpath -m "$WORK")"
 export FREEWAY_CONFIG_DIR="$WORK/config"
-unset FREEWAY_SERVER FREEWAY_TOKEN
 PROXY=18480
 fails=0
 
@@ -53,7 +71,10 @@ cleanup() {
   wait "$SERVER" 2>/dev/null
   sleep 1
   cp "$WORK/server.log" "$ROOT/target/qa-last-server.log" 2>/dev/null
-  rm -rf "$WORK"
+  # On an early exit the two side checks may still run; they clean up after
+  # themselves, so they are left to finish.
+  wait "$DASHBOARD" "$ACME" 2>/dev/null
+  rm -rf "$WORK" "$SIDE"
 }
 trap cleanup EXIT
 
@@ -108,6 +129,19 @@ check "redeploy replaces the old version" site.qa.localhost / "static two"
 
 echo "QA: redis template"
 (cd "$WORK/site" && "$FREEWAY" add cache --template redis >"$WORK/redis.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/redis.log"; }
+
+# An app that exits every 4 s. It is given its time to crash while the checks
+# below run, and looked at under "a container that keeps crashing".
+mkdir -p "$WORK/flappy"
+cat >"$WORK/flappy/package.json" <<'JSON'
+{ "name": "flappy", "version": "1.0.0", "scripts": { "start": "node server.js" } }
+JSON
+cat >"$WORK/flappy/server.js" <<'JS'
+require("http").createServer((req, res) => res.end("ok")).listen(process.env.PORT, "0.0.0.0");
+setTimeout(() => { console.log("giving up the ghost"); process.exit(1); }, 4000);
+JS
+(cd "$WORK/site" && "$FREEWAY" add flappy >/dev/null)
+(cd "$WORK/flappy" && "$FREEWAY" link qa flappy >/dev/null && "$FREEWAY" up --detach >"$WORK/up4.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up4.log"; }
 
 echo "QA: node app with variables and a health check"
 (cd "$WORK/site" && "$FREEWAY" add api >/dev/null)
@@ -215,16 +249,6 @@ boots="$(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null | grep -c "^boot ")"
 [ "$boots" = "$((boots_before + 1))" ] && echo "  ok   output after the restart is in the logs" || { echo "  FAIL wanted $((boots_before + 1)) boot lines in the logs, found $boots"; (cd "$WORK/api" && "$FREEWAY" logs | tail -8); fails=$((fails + 1)); }
 
 echo "QA: a container that keeps crashing"
-mkdir -p "$WORK/flappy"
-cat >"$WORK/flappy/package.json" <<'JSON'
-{ "name": "flappy", "version": "1.0.0", "scripts": { "start": "node server.js" } }
-JSON
-cat >"$WORK/flappy/server.js" <<'JS'
-require("http").createServer((req, res) => res.end("ok")).listen(process.env.PORT, "0.0.0.0");
-setTimeout(() => { console.log("giving up the ghost"); process.exit(1); }, 4000);
-JS
-(cd "$WORK/site" && "$FREEWAY" add flappy >/dev/null)
-(cd "$WORK/flappy" && "$FREEWAY" link qa flappy >/dev/null && "$FREEWAY" up --detach >"$WORK/up4.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up4.log"; }
 state=""
 for _ in $(seq 1 120); do
   sleep 1
@@ -357,7 +381,8 @@ done
   && echo "  ok   deleting the project removes its images, volumes, networks and containers" \
   || { echo "  FAIL after the delete: $left; before the run: images $images_before volumes $volumes_before networks $networks_before containers $containers_before"; fails=$((fails + 1)); }
 
-# Certificates from an ACME authority, against a test authority in a container.
-FREEWAY_BIN="$FREEWAY" ./.ccf/hooks/acme-qa.sh || fails=$((fails + 1))
+dashboard_result || fails=$((fails + 1))
+wait "$ACME" || fails=$((fails + 1))
+cat "$SIDE/acme.log"
 
 if [ "$fails" -eq 0 ]; then echo "QA: GREEN"; else echo "QA: RED — $fails check(s) failed"; cat "$WORK/server.log" | tail -20; exit 1; fi
