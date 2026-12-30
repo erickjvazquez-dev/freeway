@@ -88,7 +88,8 @@ CREATE TABLE IF NOT EXISTS requests(
   service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
   at INTEGER NOT NULL, requests INTEGER NOT NULL, client_errors INTEGER NOT NULL,
-  server_errors INTEGER NOT NULL, total_us INTEGER NOT NULL, slowest_us INTEGER NOT NULL);
+  server_errors INTEGER NOT NULL, total_us INTEGER NOT NULL, slowest_us INTEGER NOT NULL,
+  times TEXT);
 CREATE INDEX IF NOT EXISTS requests_by_service ON requests(service_id, environment_id, at);
 CREATE TABLE IF NOT EXISTS copies(
   deployment_id TEXT NOT NULL REFERENCES deployments(id) ON DELETE CASCADE,
@@ -262,6 +263,13 @@ impl Db {
                 // Left empty for the samples already there: not known.
                 conn.execute_batch(&format!("ALTER TABLE usage ADD COLUMN {column} INTEGER"))?;
             }
+        }
+        // Databases made before answer times were kept apart lack the column.
+        let has = conn
+            .prepare("SELECT 1 FROM pragma_table_info('requests') WHERE name='times'")?
+            .exists([])?;
+        if !has {
+            conn.execute_batch("ALTER TABLE requests ADD COLUMN times TEXT")?;
         }
         // Databases made before tokens had roles: every token there could do everything.
         let has = conn
@@ -1002,8 +1010,8 @@ impl Db {
 
     pub fn add_requests(&self, service_id: &str, env_id: &str, point: &RequestPoint) -> R<()> {
         self.c().execute(
-            "INSERT INTO requests(service_id,environment_id,at,requests,client_errors,server_errors,total_us,slowest_us)
-             VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO requests(service_id,environment_id,at,requests,client_errors,server_errors,total_us,slowest_us,times)
+             VALUES(?,?,?,?,?,?,?,?,?)",
             params![
                 service_id,
                 env_id,
@@ -1012,7 +1020,8 @@ impl Db {
                 point.client_errors as i64,
                 point.server_errors as i64,
                 point.total_us as i64,
-                point.slowest_us as i64
+                point.slowest_us as i64,
+                serde_json::to_string(&point.times).ok()
             ],
         )?;
         Ok(())
@@ -1027,7 +1036,7 @@ impl Db {
     ) -> R<Vec<RequestPoint>> {
         self.c()
             .prepare(
-                "SELECT at,requests,client_errors,server_errors,total_us,slowest_us FROM requests
+                "SELECT at,requests,client_errors,server_errors,total_us,slowest_us,times FROM requests
                  WHERE service_id=? AND environment_id=? AND at>=? ORDER BY at",
             )?
             .query_map(params![service_id, env_id, since], |r| {
@@ -1038,6 +1047,10 @@ impl Db {
                     server_errors: r.get::<_, i64>(3)? as u64,
                     total_us: r.get::<_, i64>(4)? as u64,
                     slowest_us: r.get::<_, i64>(5)? as u64,
+                    times: r
+                        .get::<_, Option<String>>(6)?
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default(),
                 })
             })?
             .collect()
@@ -1787,6 +1800,32 @@ mod tests {
         drop(db);
         let db = Db::open(&path, cipher(1)).unwrap();
         assert_eq!(db.usage_since(&svc, &env, 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn requests_from_before_answer_times_were_kept_are_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let (db, svc, env) = seeded(&path, 1);
+        let mut point = RequestPoint {
+            at: 5,
+            requests: 2,
+            slowest_us: 9,
+            ..Default::default()
+        };
+        db.add_requests(&svc, &env, &point).unwrap();
+        drop(db);
+        let raw = Connection::open(&path).unwrap();
+        raw.execute_batch("ALTER TABLE requests DROP COLUMN times")
+            .unwrap();
+        drop(raw);
+
+        let db = Db::open(&path, cipher(1)).unwrap();
+        assert_eq!(db.requests_since(&svc, &env, 0).unwrap(), [point.clone()]);
+        point.at = 6;
+        point.times = vec![(9, 2)];
+        db.add_requests(&svc, &env, &point).unwrap();
+        assert_eq!(db.requests_since(&svc, &env, 6).unwrap(), [point]);
     }
 
     #[test]

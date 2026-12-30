@@ -122,17 +122,17 @@ try {
     // are written the same way.
     expect(!(await text()).includes("Requests, last hour"), "no request card while there were no requests");
     const counts = new sqlite.DatabaseSync(`${scratch}/data/freeway.db`);
-    const then = Math.floor(Date.now() / 1000), row = counts.prepare("INSERT INTO requests(service_id,environment_id,at,requests,client_errors,server_errors,total_us,slowest_us) VALUES(?,?,?,?,?,?,?,?)");
-    row.run(svc, env, then - 30 * 60 - 5, 10, 2, 1, 50000, 30000);
-    row.run(svc, env, then - 10 * 60 - 5, 20, 1, 0, 200000, 340000);
-    row.run(svc, env, then - 5, 5, 0, 0, 20000, 6000);
+    const then = Math.floor(Date.now() / 1000), row = counts.prepare("INSERT INTO requests(service_id,environment_id,at,requests,client_errors,server_errors,total_us,slowest_us,times) VALUES(?,?,?,?,?,?,?,?,?)");
+    row.run(svc, env, then - 30 * 60 - 5, 10, 2, 1, 50000, 30000, "[[79,9],[102,1]]");
+    row.run(svc, env, then - 10 * 60 - 5, 20, 1, 0, 200000, 340000, "[[79,19],[130,1]]");
+    row.run(svc, env, then - 5, 5, 0, 0, 20000, 6000, null);
     counts.close();
     await ev("route()");
     expect(await until("Requests, last hour"), "the request card appears once there were requests");
     const card = (await ev("document.querySelector('#requests').innerText")) || "";
     expect((await ev("!!(document.querySelector('#requests').compareDocumentPosition(document.querySelector('#usage')) & Node.DOCUMENT_POSITION_FOLLOWING)")), "it comes before the usage card");
     expect(card.includes("5 a minute") && card.includes("35 in the hour, 3 refused (4xx), 1 failed (5xx)"), "requests shows the last minute, and the hour's total and errors");
-    expect(card.includes("4.0 ms") && card.includes("Slowest 340 ms"), "answer time shows the latest mean and the slowest");
+    expect(card.includes("4.0 ms") && card.includes("95% within 31 ms, slowest 340 ms"), "answer time shows the latest mean, the time 95% stayed within and the slowest");
     const line = (n) => ev(`document.querySelectorAll('#requests polyline')[${n}].getAttribute('points')`);
     expect(((await line(0)) || "").split(" ").length === 60, "the request line has a point for each minute of the hour");
     const times = ((await line(1)) || "").split(" ");
@@ -140,7 +140,7 @@ try {
     await ev(`(()=>{const c=document.querySelectorAll('#requests svg')[1];c.focus();for(let i=0;i<2;i++)c.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft'}))})()`);
     expect(((await ev("document.querySelectorAll('#requests .at')[1].textContent")) || "").includes("10 ms"), "the arrow keys read a single minute's answer time");
     const rows = (await ev("[...document.querySelectorAll('#requests details tr')].map((r) => [...r.cells].slice(1).map((c) => c.textContent).join('|'))")) || [];
-    expect(JSON.stringify(rows) === JSON.stringify(["Requests|4xx|5xx|Average", "10|2|1|5.0 ms", "20|1|0|10 ms", "5|0|0|4.0 ms"]), "the same minutes are available as a table");
+    expect(JSON.stringify(rows) === JSON.stringify(["Requests|4xx|5xx|Average|95% within", "10|2|1|5.0 ms|30 ms", "20|1|0|10 ms|4.1 ms", "5|0|0|4.0 ms|"]), "the same minutes are available as a table, with nothing where a time was not kept");
   }
   // Backups. This server runs plain processes and makes none, so they are
   // written into its database and folder.

@@ -1538,8 +1538,11 @@ fn requests_line(past: &[crate::model::RequestPoint]) -> String {
         return "Requests   none in the last hour".into();
     }
     let slowest = past.iter().map(|p| p.slowest_us).max().unwrap_or(0);
+    let most = crate::model::percentile_us(past, 95)
+        .map(|us| format!(" 95% within {},", millis(us)))
+        .unwrap_or_default();
     format!(
-        "Requests   {requests} in the last hour; {} refused (4xx), {} failed (5xx); answered in {} on average, {} at the slowest",
+        "Requests   {requests} in the last hour; {} refused (4xx), {} failed (5xx); answered in {} on average,{most} {} at the slowest",
         sum(|p| p.client_errors),
         sum(|p| p.server_errors),
         millis(sum(|p| p.total_us) / requests),
@@ -1797,6 +1800,7 @@ mod tests {
                 server_errors,
                 total_us,
                 slowest_us,
+                times: Vec::new(),
             }
         };
         assert_eq!(requests_line(&[]), "Requests   none in the last hour");
@@ -1810,6 +1814,12 @@ mod tests {
         );
         assert!(requests_line(&[point(2, 0, 0, 3_000, 2_500)])
             .ends_with("answered in 1.5 ms on average, 2.5 ms at the slowest"));
+        let mut timed = point(20, 0, 0, 60_000, 41_000);
+        timed.times = [(1_000, 19), (41_000, 1)]
+            .map(|(us, n)| (crate::model::time_bucket(us) as u16, n))
+            .to_vec();
+        assert!(requests_line(&[timed])
+            .ends_with("answered in 3.0 ms on average, 95% within 1.0 ms, 41 ms at the slowest"));
     }
 
     #[test]

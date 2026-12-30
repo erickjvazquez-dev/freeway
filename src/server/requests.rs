@@ -3,7 +3,7 @@
 //! and written down once a minute, so a request costs no database work.
 
 use super::{metrics::KEPT_SECS, AppState};
-use crate::model::RequestPoint;
+use crate::model::{time_bucket, RequestPoint, TIME_BUCKETS};
 use axum::http::StatusCode;
 use std::{
     collections::HashMap,
@@ -24,6 +24,7 @@ pub struct Tally {
     server_errors: AtomicU64,
     total_us: AtomicU64,
     slowest_us: AtomicU64,
+    times: [AtomicU64; TIME_BUCKETS],
 }
 
 impl Tally {
@@ -36,6 +37,7 @@ impl Tally {
             server_errors: AtomicU64::new(0),
             total_us: AtomicU64::new(0),
             slowest_us: AtomicU64::new(0),
+            times: [const { AtomicU64::new(0) }; TIME_BUCKETS],
         }
     }
 
@@ -50,6 +52,7 @@ impl Tally {
         }
         self.total_us.fetch_add(us, Relaxed);
         self.slowest_us.fetch_max(us, Relaxed);
+        self.times[time_bucket(us)].fetch_add(1, Relaxed);
     }
 
     /// The counts so far, as of `at`; nothing when there were no requests.
@@ -63,15 +66,23 @@ impl Tally {
     }
 
     fn read(&self, at: i64, get: impl Fn(&AtomicU64) -> u64) -> Option<RequestPoint> {
-        let point = RequestPoint {
+        let requests = get(&self.requests);
+        if requests == 0 {
+            return None;
+        }
+        let times = self.times.iter().map(&get).enumerate();
+        Some(RequestPoint {
             at,
-            requests: get(&self.requests),
+            requests,
             client_errors: get(&self.client_errors),
             server_errors: get(&self.server_errors),
             total_us: get(&self.total_us),
             slowest_us: get(&self.slowest_us),
-        };
-        (point.requests > 0).then_some(point)
+            times: times
+                .filter(|(_, n)| *n > 0)
+                .map(|(bucket, n)| (bucket as u16, n))
+                .collect(),
+        })
     }
 }
 
@@ -173,17 +184,18 @@ mod tests {
             server_errors: 1,
             total_us: 18_000,
             slowest_us: 9_000,
+            times: [(1_000, 2), (3_000, 1), (4_000, 1), (9_000, 1)]
+                .map(|(us, n)| (time_bucket(us) as u16, n))
+                .to_vec(),
         };
         assert_eq!(tally.peek(5), Some(all.clone()));
         assert_eq!(tally.take(5), Some(all), "looking did not reset it");
         assert_eq!(tally.peek(5), None);
         assert_eq!(tally.take(5), None);
         tally.note(StatusCode::OK, Duration::from_millis(2));
-        assert_eq!(
-            tally.peek(6).unwrap().slowest_us,
-            2_000,
-            "the slowest starts again too"
-        );
+        let next = tally.peek(6).unwrap();
+        assert_eq!(next.slowest_us, 2_000, "the slowest starts again too");
+        assert_eq!(next.times, [(time_bucket(2_000) as u16, 1)]);
     }
 
     /// A live deployment of a new service `web` in project `shop`.
@@ -285,6 +297,7 @@ mod tests {
             (rows[0].at, rows[0].requests, rows[0].total_us),
             (now, 2, 2000)
         );
+        assert_eq!(rows[0].times, [(time_bucket(1_000) as u16, 2)]);
         assert!(st.db.requests_since("other", &env, 0).unwrap().is_empty());
         assert!(st
             .db
