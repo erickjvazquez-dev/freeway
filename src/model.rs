@@ -217,63 +217,6 @@ pub fn percentile_us(points: &[RequestPoint], percent: u64) -> Option<u64> {
     None
 }
 
-#[cfg(test)]
-mod request_tests {
-    use super::*;
-
-    #[test]
-    fn every_time_has_a_narrow_bucket_of_its_own_range() {
-        let mut from = 0;
-        for bucket in 0..TIME_BUCKETS - 1 {
-            let end = bucket_end(bucket);
-            assert_eq!(time_bucket(from), bucket, "from {from}");
-            assert_eq!(time_bucket(end), bucket, "to {end}");
-            assert!((end - from) * 8 <= from, "{from} to {end} is wide");
-            from = end + 1;
-        }
-        assert!(from > 3_600_000_000, "an hour fits: {from}");
-        assert_eq!(time_bucket(from), TIME_BUCKETS - 1);
-        assert_eq!(time_bucket(u64::MAX), TIME_BUCKETS - 1);
-        assert_eq!(bucket_end(TIME_BUCKETS - 1), u64::MAX);
-    }
-
-    #[test]
-    fn a_percentile_is_taken_over_all_the_minutes_together() {
-        let minute = |times: &[(u64, u64)]| RequestPoint {
-            requests: times.iter().map(|t| t.1).sum(),
-            slowest_us: times.iter().map(|t| t.0).max().unwrap(),
-            times: times
-                .iter()
-                .map(|(us, n)| (time_bucket(*us) as u16, *n))
-                .collect(),
-            ..Default::default()
-        };
-        let hour = [minute(&[(1_000, 90), (90_000, 1)]), minute(&[(20_000, 9)])];
-        let near = |percent, us: u64| {
-            let got = percentile_us(&hour, percent).unwrap();
-            assert!(got >= us && got <= us + us / 8, "{percent}%: {got}");
-        };
-        near(50, 1_000);
-        near(90, 1_000);
-        near(91, 20_000);
-        near(99, 20_000);
-        assert_eq!(
-            percentile_us(&hour, 100),
-            Some(90_000),
-            "never over the slowest"
-        );
-        assert_eq!(percentile_us(&[minute(&[(5, 1)])], 1), Some(5));
-        // Counted before times were kept.
-        let old = RequestPoint {
-            requests: 3,
-            slowest_us: 9,
-            ..Default::default()
-        };
-        assert_eq!(percentile_us(&[old], 95), None);
-        assert_eq!(percentile_us(&[], 95), None);
-    }
-}
-
 /// Fields a client may set on a service. An empty string (or port 0) clears a field.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ServiceInput {
@@ -414,4 +357,61 @@ pub struct ServerInfo {
     pub api: String,
     pub proxy: String,
     pub runtime: String,
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    #[test]
+    fn every_time_has_a_narrow_bucket_of_its_own_range() {
+        let mut from = 0;
+        for bucket in 0..TIME_BUCKETS - 1 {
+            let end = bucket_end(bucket);
+            assert_eq!(time_bucket(from), bucket, "from {from}");
+            assert_eq!(time_bucket(end), bucket, "to {end}");
+            assert!((end - from) * 8 <= from, "{from} to {end} is wide");
+            from = end + 1;
+        }
+        assert!(from > 3_600_000_000, "an hour fits: {from}");
+        assert_eq!(time_bucket(from), TIME_BUCKETS - 1);
+        assert_eq!(time_bucket(u64::MAX), TIME_BUCKETS - 1);
+        assert_eq!(bucket_end(TIME_BUCKETS - 1), u64::MAX);
+    }
+
+    #[test]
+    fn a_percentile_is_taken_over_all_the_minutes_together() {
+        let minute = |times: &[(u64, u64)]| RequestPoint {
+            requests: times.iter().map(|t| t.1).sum(),
+            slowest_us: times.iter().map(|t| t.0).max().unwrap(),
+            times: times
+                .iter()
+                .map(|(us, n)| (time_bucket(*us) as u16, *n))
+                .collect(),
+            ..Default::default()
+        };
+        let hour = [minute(&[(1_000, 90), (90_000, 1)]), minute(&[(20_000, 9)])];
+        let near = |percent, us: u64| {
+            let got = percentile_us(&hour, percent).unwrap();
+            assert!(got >= us && got <= us + us / 8, "{percent}%: {got}");
+        };
+        near(50, 1_000);
+        near(90, 1_000);
+        near(91, 20_000);
+        near(99, 20_000);
+        assert_eq!(
+            percentile_us(&hour, 100),
+            Some(90_000),
+            "never over the slowest"
+        );
+        assert_eq!(percentile_us(&[minute(&[(5, 1)])], 1), Some(5));
+        // Counted before times were kept.
+        let old = RequestPoint {
+            requests: 3,
+            slowest_us: 9,
+            ..Default::default()
+        };
+        assert_eq!(percentile_us(&[old], 95), None);
+        assert_eq!(percentile_us(&[], 95), None);
+    }
 }
