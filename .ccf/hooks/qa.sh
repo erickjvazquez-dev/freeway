@@ -120,7 +120,7 @@ const http = require("http");
 console.log("boot " + process.pid + " " + Date.now());
 http.createServer((req, res) => {
   if (req.url === "/health") return res.end("ok");
-  if (req.url === "/slow") return setTimeout(() => res.end("slow answer"), 8000);
+  if (req.url.startsWith("/slow/")) return setTimeout(() => res.end("slow answer"), 1000 * req.url.slice(6));
   if (req.url === "/crash") { console.log("crashing on request"); process.exit(1); }
   res.end(`host=${require("os").hostname()} greeting=${process.env.GREETING} redis=${process.env.REDIS_URL} lines=${(process.env.MULTI || "").split("\n").length} spaced=[${process.env.SPACED}]`);
 }).listen(process.env.PORT, "0.0.0.0");
@@ -158,7 +158,9 @@ said="$(kept "get v")"
 (cd "$WORK/store" && "$FREEWAY" backup) >"$WORK/backup.log" 2>&1 && grep -q "^Made backup" "$WORK/backup.log" && echo "  ok   a volume is backed up" || { echo "  FAIL backup"; cat "$WORK/backup.log"; fails=$((fails + 1)); }
 backup="$(sed -n 's/^Made backup \([0-9a-f]*\).*/\1/p' "$WORK/backup.log")"
 (cd "$WORK/store" && "$FREEWAY" backup schedule '* * * * *' --keep 1) >"$WORK/schedule.log" 2>&1 || { echo "  FAIL backup schedule"; cat "$WORK/schedule.log"; fails=$((fails + 1)); }
-for _ in $(seq 1 100); do
+# It starts within a minute. The rest is for an engine that is stuck for a
+# while, seen on a desktop: 4 minutes for what takes seconds.
+for (( until = SECONDS + 300; SECONDS < until; )); do
   said="$(cd "$WORK/store" && "$FREEWAY" backup list 2>&1)"; grep -q " B  on schedule" <<<"$said" && break; sleep 1
 done
 (cd "$WORK/store" && "$FREEWAY" backup unschedule) >/dev/null 2>&1
@@ -444,9 +446,14 @@ unnamed="$(docker ps -q --filter label=freeway=1 --filter ancestor=redis:7 | xar
 [ -n "$unnamed" ] || { echo "  FAIL the image has no unnamed volume, so the check below shows nothing"; fails=$((fails + 1)); }
 
 echo "QA: a request in progress during a deploy"
-curl -s --max-time 30 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/slow" >"$WORK/slow.txt" & slow=$!
-sleep 0.5
-(cd "$WORK/api" && "$FREEWAY" deploy >"$WORK/slow.log" 2>&1) || { fails=$((fails + 1)); tail -5 "$WORK/slow.log"; }
+# Where a deploy takes longer than the short request, a long one is tried. The
+# old version is given 30 seconds to finish.
+for secs in 8 25; do
+  curl -s --max-time 60 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/slow/$secs" >"$WORK/slow.txt" & slow=$!
+  sleep 0.5
+  (cd "$WORK/api" && "$FREEWAY" deploy >"$WORK/slow.log" 2>&1) || { fails=$((fails + 1)); tail -5 "$WORK/slow.log"; }
+  kill -0 "$slow" 2>/dev/null && break
+done
 kill -0 "$slow" 2>/dev/null && echo "  ok   the new version is live while the old one still answers" || { echo "  FAIL the request ended before the deploy did, so this shows nothing"; fails=$((fails + 1)); }
 wait "$slow"
 grep -q "slow answer" "$WORK/slow.txt" && echo "  ok   and the old one finishes its answer" || { echo "  FAIL the request got: $(head -c 200 "$WORK/slow.txt")"; fails=$((fails + 1)); }
