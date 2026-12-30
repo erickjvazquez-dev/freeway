@@ -888,8 +888,10 @@ fn still_wanted(st: &AppState, dep_id: &str) -> Result<(), String> {
     }
 }
 
-/// Stop deployments of a service that are still on their way to going live.
+/// Stop deployments of a service that are still on their way to going live,
+/// and replaced ones on their way out.
 pub async fn stop_in_flight(st: &AppState, service_id: &str) {
+    stop_retiring(st, service_id, None).await;
     let in_flight = st
         .db
         .deployments_with_status(&["queued", "building", "deploying"])
@@ -901,6 +903,7 @@ pub async fn stop_in_flight(st: &AppState, service_id: &str) {
 
 /// The same, for one environment only.
 pub async fn stop_in_flight_in(st: &AppState, service_id: &str, env_id: &str) {
+    stop_retiring(st, service_id, Some(env_id)).await;
     let in_flight = st
         .db
         .deployments_with_status(&["queued", "building", "deploying"])
@@ -1209,11 +1212,65 @@ async fn pipeline(
     // If the service was deleted in the instant before that write, nothing
     // would ever stop this app. Failing here stops it.
     still_wanted(st, &dep.id)?;
-    for old in &previous {
-        stop_copies(st, &old.id).await;
-    }
+    retire(st, &previous).await;
     prune_builds(st, &svc.id);
     Ok(())
+}
+
+/// How long a replaced version may take to finish what it is answering.
+const DRAIN: Duration = Duration::from_secs(30);
+/// The same when new requests have to wait for it.
+const DRAIN_WAITED_FOR: Duration = Duration::from_secs(10);
+
+/// Wait until these deployments are answering nothing, for as long as
+/// `limit`. Nothing new is sent to them by now.
+async fn drain(st: &AppState, deployments: &[Deployment], limit: Duration) {
+    let ports: Vec<u16> = deployments
+        .iter()
+        .flat_map(|d| super::sleep::serving(st, d))
+        .map(|(_, port)| port)
+        .collect();
+    let started = Instant::now();
+    while ports.iter().any(|port| st.activity.is_busy(*port)) && started.elapsed() < limit {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Stop the versions a new one has taken over from: they finish what they
+/// are answering, are asked to end, and are then removed.
+async fn retire(st: &AppState, replaced: &[Deployment]) {
+    // Listed first: the service may be deleted while this waits, and what
+    // is known of its copies with it.
+    let mut ids = Vec::new();
+    for old in replaced {
+        for id in copy_ids(st, &old.id) {
+            let of = (old.service_id.clone(), old.environment_id.clone());
+            st.retiring.lock().unwrap().insert(id.clone(), of);
+            ids.push(id);
+        }
+    }
+    drain(st, replaced, DRAIN).await;
+    futures_util::future::join_all(ids.iter().map(|id| st.runtime.retire(id))).await;
+    st.retiring
+        .lock()
+        .unwrap()
+        .retain(|id, _| !ids.contains(id));
+}
+
+/// End replaced versions at once, finished or not: their service is being
+/// deleted, and what they use can only be removed when they are gone.
+async fn stop_retiring(st: &AppState, service_id: &str, env_id: Option<&str>) {
+    let ids: Vec<String> = st
+        .retiring
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, (svc, env))| svc == service_id && env_id.is_none_or(|e| e == env))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in ids {
+        st.runtime.stop(&id).await;
+    }
 }
 
 /// Stop the running version of a service before the next one starts. Two
@@ -1239,6 +1296,7 @@ async fn park(st: &AppState, svc: &Service, env: &Environment, log: &Path) -> Re
         st.db.set_status(&old.id, "asleep", None).map_err(es)?;
     }
     st.rebuild_routes();
+    drain(st, &running, DRAIN_WAITED_FOR).await;
     for old in &running {
         halt(st, &old.id).await;
     }
@@ -1377,6 +1435,18 @@ pub async fn reconcile(st: &Arc<AppState>) {
             "failed",
             Some("the server restarted during this deployment"),
         );
+    }
+    // A replaced version that was still finishing its requests when the server
+    // ended. One this server has no record of may be another server's.
+    for id in st.runtime.containers().await {
+        let dep_id = copy_of(&id).map_or(id.as_str(), |(parent, _)| parent);
+        let over = matches!(
+            st.db.deployment(dep_id),
+            Ok(Some(d)) if matches!(d.status.as_str(), "removed" | "failed" | "crashed")
+        );
+        if over {
+            st.runtime.stop(&id).await;
+        }
     }
     // Stopped for a deployment that was cut off, and not because it was idle.
     for dep in st
@@ -1765,6 +1835,35 @@ mod tests {
             "{}",
             log_of(&st, &id)
         );
+    }
+
+    #[tokio::test]
+    async fn a_replaced_version_is_waited_for_only_so_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = super::super::testing::state(dir.path());
+        let proj = st.db.create_project("shop").unwrap();
+        let env = st.db.environment(&proj.id, "production").unwrap().unwrap();
+        let svc = super::super::testing::service(&st, &proj.id, "web");
+        let dep = st
+            .db
+            .create_deployment(&svc.id, &env.id, "upload", None)
+            .unwrap();
+        st.db.set_port(&dep.id, 4321).unwrap();
+        let old = [st.db.deployment(&dep.id).unwrap().unwrap()];
+        let took = |limit: u64| {
+            let (st, old) = (&st, &old);
+            async move {
+                let started = Instant::now();
+                drain(st, old, Duration::from_millis(limit)).await;
+                started.elapsed()
+            }
+        };
+        assert!(took(20_000).await < Duration::from_secs(5), "it was idle");
+        // A connection that never ends, as a WebSocket may not.
+        let open = st.activity.begin(4321);
+        assert!(took(300).await >= Duration::from_millis(300));
+        drop(open);
+        assert!(took(20_000).await < Duration::from_secs(5));
     }
 
     /// A version stopped for a deployment that the server's own end cut off is

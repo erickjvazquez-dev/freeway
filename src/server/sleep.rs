@@ -72,6 +72,12 @@ impl Activity {
         (s.in_flight == 0).then(|| now.saturating_duration_since(s.last))
     }
 
+    /// Whether the deployment on this port is answering a request now.
+    pub fn is_busy(&self, port: u16) -> bool {
+        let seen = self.seen.lock().unwrap();
+        seen.get(&port).is_some_and(|s| s.in_flight > 0)
+    }
+
     /// Forget ports no deployment answers on any more.
     pub fn keep_only(&self, ports: &[u16]) {
         self.seen
@@ -100,7 +106,7 @@ pub fn due(svc: &Service, idle: Option<Duration>) -> bool {
 
 /// The copies of a deployment that take requests, each with the port it
 /// listens on: all of them, except a first one that was taken out of service.
-fn serving(st: &AppState, dep: &Deployment) -> Vec<(String, u16)> {
+pub fn serving(st: &AppState, dep: &Deployment) -> Vec<(String, u16)> {
     let copies = st.db.copies(&dep.id).unwrap_or_default();
     serving_of(&dep.id, dep.host_port, &copies)
 }
@@ -433,8 +439,10 @@ mod tests {
             Some(Duration::from_secs(120))
         );
 
+        assert!(!activity.is_busy(7000));
         let one = activity.begin(7000);
         let two = activity.begin(7000);
+        assert!(activity.is_busy(7000) && !activity.is_busy(7001));
         assert_eq!(activity.idle_for(7000, later), None);
         drop(one);
         assert_eq!(activity.idle_for(7000, later), None, "one is still open");

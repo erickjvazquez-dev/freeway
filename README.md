@@ -15,7 +15,9 @@ and the command-line client. It stores everything in one SQLite file.
   Node, Python, Rust, Go and static sites; a `Dockerfile` or `Procfile` overrides that.
 - **Deploy an image or a git repository** as a service (`freeway add db --image postgres:16`).
 - **No-downtime deploys.** The new version must start answering before traffic
-  moves to it. If it never does, the old version keeps serving. A service with
+  moves to it. If it never does, the old version keeps serving. The version
+  that is replaced gets up to 30 seconds to finish the requests it is
+  answering, and is then asked to end. A service with
   a volume is the exception: two versions must not have the same data open, so
   the running one is stopped first, HTTP requests wait for the new one, and the
   old one is started again if the new one never answers.

@@ -110,6 +110,7 @@ const http = require("http");
 console.log("boot " + process.pid + " " + Date.now());
 http.createServer((req, res) => {
   if (req.url === "/health") return res.end("ok");
+  if (req.url === "/slow") return setTimeout(() => res.end("slow answer"), 8000);
   if (req.url === "/crash") { console.log("crashing on request"); process.exit(1); }
   res.end(`host=${require("os").hostname()} greeting=${process.env.GREETING} redis=${process.env.REDIS_URL} lines=${(process.env.MULTI || "").split("\n").length} spaced=[${process.env.SPACED}]`);
 }).listen(process.env.PORT, "0.0.0.0");
@@ -397,6 +398,14 @@ wait "$broken"
 [ "$(cat "$WORK/store3.exit")" != 0 ] && echo "  ok   a container that exits at once does not go live" || { echo "  FAIL a container that exits at once went live"; tail -5 "$WORK/store3.log"; fails=$((fails + 1)); }
 said="$(kept "get v")"
 [ "$said" = 42 ] && echo "  ok   and the version before it is back with its data" || { echo "  FAIL after a failed deploy redis said: $said"; tail -5 "$WORK/store3.log"; fails=$((fails + 1)); }
+
+echo "QA: a request in progress during a deploy"
+curl -s --max-time 30 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/slow" >"$WORK/slow.txt" & slow=$!
+sleep 0.5
+(cd "$WORK/api" && "$FREEWAY" deploy >"$WORK/slow.log" 2>&1) || { fails=$((fails + 1)); tail -5 "$WORK/slow.log"; }
+kill -0 "$slow" 2>/dev/null && echo "  ok   the new version is live while the old one still answers" || { echo "  FAIL the request ended before the deploy did, so this shows nothing"; fails=$((fails + 1)); }
+wait "$slow"
+grep -q "slow answer" "$WORK/slow.txt" && echo "  ok   and the old one finishes its answer" || { echo "  FAIL the request got: $(head -c 200 "$WORK/slow.txt")"; fails=$((fails + 1)); }
 
 (cd "$WORK/site" && "$FREEWAY" delete --project --yes >/dev/null 2>&1) || { echo "  FAIL the project could not be deleted"; fails=$((fails + 1)); }
 left=""

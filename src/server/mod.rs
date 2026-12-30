@@ -105,6 +105,9 @@ pub struct AppState {
     /// Services and environments being deleted. Their deployments are cut
     /// short on purpose, which is nothing to raise an alert about.
     leaving: Mutex<HashSet<String>>,
+    /// Replaced versions that are finishing their requests: the id each runs
+    /// under, with its service and environment.
+    pub retiring: Mutex<HashMap<String, (String, String)>>,
     /// One lock per service and environment, so its deployments run one at a time.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -144,6 +147,7 @@ impl AppState {
                 .no_proxy()
                 .build()?,
             leaving: Mutex::default(),
+            retiring: Mutex::default(),
             locks: Mutex::default(),
             shells: Mutex::default(),
             sleeping: RwLock::default(),

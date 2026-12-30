@@ -971,6 +971,33 @@ impl Runtime {
         }
     }
 
+    /// Every container a Freeway server made on this machine, by the id it was
+    /// started under. None for the process runtime.
+    pub async fn containers(&self) -> Vec<String> {
+        if !self.docker {
+            return Vec::new();
+        }
+        let out = Command::new(&self.cli)
+            .args([
+                "ps",
+                "-a",
+                "--filter",
+                "label=freeway=1",
+                "--format",
+                "{{.Names}}",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .await;
+        let names = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        names
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|name| name.trim().strip_prefix("freeway-"))
+            .map(str::to_string)
+            .collect()
+    }
+
     /// What tells one run of an app from the next: when its container last
     /// started, and whether it is waiting to be started again. `None` if it
     /// is not running.
@@ -1016,9 +1043,29 @@ impl Runtime {
         if !self.docker {
             return self.stop(dep_id).await;
         }
+        self.ask_to_end(dep_id, Duration::from_secs(10)).await;
+    }
+
+    /// Stop an app for good, after giving it a moment to end by itself.
+    pub async fn retire(&self, dep_id: &str) {
+        if self.docker {
+            self.ask_to_end(dep_id, STOP_GRACE).await;
+        }
+        self.stop(dep_id).await;
+        self.paused.lock().unwrap().remove(&container_name(dep_id));
+    }
+
+    /// Docker only: the engine tells the app to end, and ends it if it has
+    /// not within `grace`.
+    async fn ask_to_end(&self, dep_id: &str, grace: Duration) {
         self.paused.lock().unwrap().insert(container_name(dep_id));
         let _ = Command::new(&self.cli)
-            .args(["stop", &container_name(dep_id)])
+            .args([
+                "stop",
+                "-t",
+                &grace.as_secs().to_string(),
+                &container_name(dep_id),
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

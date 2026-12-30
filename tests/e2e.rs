@@ -1512,9 +1512,9 @@ fn health_checks_volumes_and_rollback() {
     assert!(!s.cli(&app, &["deploy", "no-such-id"]).status.success());
 }
 
-/// Not a test: the app that `versions_that_share_a_volume_never_run_at_the_same_time`
-/// deploys, so that it needs no other program on the machine. It holds the
-/// port in `lock.txt` and answers every request with `version.txt`.
+/// Not a test: the app that the tests below deploy, so that they need no other
+/// program on the machine. It holds the port in `lock.txt` and answers every
+/// request with `version.txt`, one for `/slow` after three seconds.
 #[test]
 #[ignore = "an app for another test"]
 fn app_that_locks_its_data() {
@@ -1534,13 +1534,60 @@ fn app_that_locks_its_data() {
     std::thread::sleep(Duration::from_millis(700));
     let listener = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
     for mut client in listener.incoming().flatten() {
-        let _ = client.read(&mut [0; 4096]);
-        let _ = write!(
-            client,
-            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{version}",
-            version.len()
-        );
+        let version = version.clone();
+        std::thread::spawn(move || {
+            let mut asked = [0; 4096];
+            let n = client.read(&mut asked).unwrap_or(0);
+            if asked[..n].starts_with(b"GET /slow") {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            let _ = write!(
+                client,
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{version}",
+                version.len()
+            );
+        });
     }
+}
+
+/// A folder with that app in it.
+fn locking_app(s: &Server, name: &str, lock: u16) -> PathBuf {
+    let this = std::env::current_exe().unwrap();
+    s.app(
+        name,
+        &[
+            (
+                "Procfile",
+                &format!(
+                    "web: \"{}\" app_that_locks_its_data --exact --ignored --nocapture\n",
+                    this.display()
+                ),
+            ),
+            ("lock.txt", &lock.to_string()),
+            ("version.txt", "one"),
+        ],
+    )
+}
+
+/// The version that is replaced finishes what it was answering.
+#[test]
+fn a_request_in_progress_survives_a_deploy() {
+    let s = Server::start();
+    s.login();
+    // Any free port: these two versions may run side by side.
+    let app = locking_app(&s, "web", 0);
+    s.ok(&app, &["init", "drain"]);
+    s.ok(&app, &["up"]);
+    std::fs::write(app.join("version.txt"), "two").unwrap();
+    let (slow, during) = std::thread::scope(|scope| {
+        let slow = scope.spawn(|| s.site("web.drain.localhost", "/slow"));
+        std::thread::sleep(Duration::from_millis(200));
+        s.ok(&app, &["up"]);
+        let during = s.site("web.drain.localhost", "/").1;
+        (slow.join().unwrap(), during)
+    });
+    assert_eq!(slow, (200, "one".to_string()));
+    assert_eq!(during, "two", "new requests do not wait for the old one");
 }
 
 /// Two versions of an app must never have the same data open: a database
@@ -1553,23 +1600,9 @@ fn versions_that_share_a_volume_never_run_at_the_same_time() {
         .local_addr()
         .unwrap()
         .port();
-    let this = std::env::current_exe().unwrap();
     let s = Server::start();
     s.login();
-    let app = s.app(
-        "store",
-        &[
-            (
-                "Procfile",
-                &format!(
-                    "web: \"{}\" app_that_locks_its_data --exact --ignored --nocapture\n",
-                    this.display()
-                ),
-            ),
-            ("lock.txt", &lock.to_string()),
-            ("version.txt", "one"),
-        ],
-    );
+    let app = locking_app(&s, "store", lock);
     s.ok(&app, &["init", "keep"]);
     s.ok(&app, &["add", "store"]);
     s.ok(&app, &["link", "keep", "store"]);
@@ -1589,16 +1622,20 @@ fn versions_that_share_a_volume_never_run_at_the_same_time() {
             }
             answers
         });
+        let slow = scope.spawn(|| s.site("store.keep.localhost", "/slow"));
+        std::thread::sleep(Duration::from_millis(200));
         let out = s.cli(&app, &["up"]);
+        let slow = slow.join();
+        // Before anything can fail here: the other thread runs until told.
         done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(slow.unwrap(), (200, "one".to_string()));
         assert!(out.status.success(), "{}", printed(&out));
         asking.join().unwrap()
     });
     assert_eq!(s.site("store.keep.localhost", "/").1, "two");
     let refused: Vec<_> = answers.iter().filter(|a| a.0 != 200).collect();
-    // One that was already on its way to the old version may be cut off.
     assert!(
-        refused.len() <= 1,
+        refused.is_empty(),
         "{} of {}: {refused:?}",
         refused.len(),
         answers.len()
