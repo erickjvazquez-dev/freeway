@@ -1,12 +1,11 @@
 //! The command-line client. It talks to a freeway server over its HTTP API.
 
-use crate::model::*;
+use crate::{model::*, say};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -201,7 +200,7 @@ fn read_link() -> Result<Link> {
 fn write_link(link: &Link) -> Result<()> {
     std::fs::write(LINK_FILE, serde_json::to_string_pretty(link)? + "\n")?;
     if keep_out_of_git(Path::new(".")) {
-        println!("Noted {LINK_FILE} in .git/info/exclude, so git leaves it alone.");
+        say!("Noted {LINK_FILE} in .git/info/exclude, so git leaves it alone.");
     }
     Ok(())
 }
@@ -355,8 +354,7 @@ impl LineFilter {
 /// Print log text, if there is any to print.
 fn show_log(text: String) {
     if !text.is_empty() {
-        print!("{text}");
-        std::io::stdout().flush().ok();
+        crate::out::print(format_args!("{text}"));
     }
 }
 
@@ -405,7 +403,7 @@ fn follow(
 
 fn watch(ctx: &Ctx, dep: &Deployment, detach: bool) -> Result<()> {
     if detach {
-        println!(
+        say!(
             "Deployment {} started. Follow it with `freeway logs -f`.",
             dep.id
         );
@@ -466,7 +464,7 @@ pub fn login(
             token,
         })?,
     )?;
-    println!("Logged in to {server}");
+    say!("Logged in to {server}");
     Ok(())
 }
 
@@ -479,7 +477,7 @@ pub fn init(name: Option<String>) -> Result<()> {
         service: None,
         environment: None,
     })?;
-    println!(
+    say!(
         "Created project {} and linked this folder to it. Deploy with `freeway up`.",
         project.name
     );
@@ -490,11 +488,11 @@ pub fn list() -> Result<()> {
     let client = Client::load()?;
     let projects: Vec<Project> = client.get("/projects")?;
     if projects.is_empty() {
-        println!("No projects yet. Create one with `freeway init`.");
+        say!("No projects yet. Create one with `freeway init`.");
     }
     for p in projects {
         let detail: ProjectDetail = client.get(&format!("/projects/{}", p.id))?;
-        println!("{}", p.name);
+        say!("{}", p.name);
         for s in detail.services {
             let state = s
                 .active
@@ -502,7 +500,7 @@ pub fn list() -> Result<()> {
                 .or(s.latest.as_ref())
                 .map(|d| d.status.as_str())
                 .unwrap_or("not deployed");
-            println!(
+            say!(
                 "  {:<24} {:<13} {}",
                 s.service.name,
                 state,
@@ -541,7 +539,7 @@ pub fn link(project: String, service: Option<String>) -> Result<()> {
         service: service_id,
         environment: None,
     })?;
-    println!(
+    say!(
         "Linked this folder to {}{}",
         detail.project.name,
         service.map(|s| format!(" / {s}")).unwrap_or_default()
@@ -596,9 +594,9 @@ pub fn add(
             &json!({ "set": vars }),
         )?;
     }
-    println!("Added service {name}.");
+    say!("Added service {name}.");
     if template.is_some() {
-        println!(
+        say!(
             "Other services can reach it with a variable such as:  ${{{{{name}.{}}}}}",
             vars.keys()
                 .find(|k| k.ends_with("_URL"))
@@ -632,13 +630,13 @@ pub fn up(env_flag: Option<String>, service: Option<String>, detach: bool) -> Re
             &format!("/projects/{}/services", ctx.link.project),
             &json!({ "name": name }),
         )?;
-        println!("Created service {}.", svc.name);
+        say!("Created service {}.", svc.name);
         ctx.link.service = Some(svc.id);
         write_link(&ctx.link)?;
     }
     let id = ctx.service()?.to_string();
     let tarball = pack(&std::env::current_dir()?)?;
-    println!("Uploading {} KiB...", tarball.len().div_ceil(1024));
+    say!("Uploading {} KiB...", tarball.len().div_ceil(1024));
     let dep: Deployment = ctx.client.send(
         ctx.client
             .http
@@ -702,7 +700,7 @@ pub fn logs(
                     .get(&format!("/services/{}{}", ctx.service()?, ctx.q()))?;
             match status.latest {
                 Some(next) if next.id != id => {
-                    println!("--- deployment {} ---", next.id);
+                    say!("--- deployment {} ---", next.id);
                     id = next.id;
                 }
                 _ => break,
@@ -742,12 +740,12 @@ pub fn variables(ctx: &Ctx, set: Vec<String>, unset: Vec<String>) -> Result<()> 
         ctx.client.get(&path)?
     };
     for (k, v) in &vars {
-        println!("{k}={v}");
+        say!("{k}={v}");
     }
     if changed {
-        println!("Saved. Run `freeway deploy` for the running app to pick this up.");
+        say!("Saved. Run `freeway deploy` for the running app to pick this up.");
     } else if vars.is_empty() {
-        println!("No variables set. Add one with `freeway variables set KEY=value`.");
+        say!("No variables set. Add one with `freeway variables set KEY=value`.");
     }
     Ok(())
 }
@@ -762,20 +760,20 @@ pub fn domain(ctx: &Ctx, host: Option<String>, remove: bool) -> Result<()> {
                 .find(|d| d.host == host)
                 .ok_or_else(|| anyhow!("{host} is not attached to this service"))?;
             let _: Value = ctx.client.delete(&format!("/domains/{}", d.id))?;
-            println!("Removed {host}.");
+            say!("Removed {host}.");
         }
         Some(host) => {
             let d: Domain = ctx.client.post(&base, &json!({ "host": host }))?;
-            println!("Attached {}. Point its DNS at this server.", d.host);
+            say!("Attached {}. Point its DNS at this server.", d.host);
         }
         None => {
             let status: ServiceStatus =
                 ctx.client
                     .get(&format!("/services/{}{}", ctx.service()?, ctx.q()))?;
-            println!("{}", status.url);
+            say!("{}", status.url);
             for d in status.domains {
                 // An older server does not say where a domain is served.
-                println!("{}", if d.url.is_empty() { d.host } else { d.url });
+                say!("{}", if d.url.is_empty() { d.host } else { d.url });
             }
         }
     }
@@ -786,9 +784,9 @@ pub fn status(ctx: &Ctx) -> Result<()> {
     let detail: ProjectDetail =
         ctx.client
             .get(&format!("/projects/{}{}", ctx.link.project, ctx.q()))?;
-    println!("Project {} ({})", detail.project.name, ctx.env);
+    say!("Project {} ({})", detail.project.name, ctx.env);
     if detail.services.is_empty() {
-        println!("  No services yet. Deploy this folder with `freeway up`.");
+        say!("  No services yet. Deploy this folder with `freeway up`.");
     }
     for s in detail.services {
         let linked = if Some(&s.service.id) == ctx.link.service.as_ref() {
@@ -802,7 +800,7 @@ pub fn status(ctx: &Ctx) -> Result<()> {
             .or(s.latest.as_ref())
             .map(|d| d.status.as_str())
             .unwrap_or("not deployed");
-        println!(
+        say!(
             "{linked} {:<24} {:<13} {}",
             s.service.name,
             state,
@@ -818,7 +816,7 @@ pub fn status(ctx: &Ctx) -> Result<()> {
             .filter(|d| d.status == "failed" || d.status == "crashed")
             .and_then(|d| d.error.as_ref())
         {
-            println!("    {e}");
+            say!("    {e}");
         }
     }
     Ok(())
@@ -835,27 +833,27 @@ pub fn set(ctx: &Ctx, input: ServiceInput) -> Result<()> {
         .client
         .patch(&format!("/services/{}", ctx.service()?), &sent)?;
     match (input.tcp_port, svc.tcp_port) {
-        (Some(_), Some(port)) => println!(
+        (Some(_), Some(port)) => say!(
             "Port {port} on the server now reaches {} as plain TCP, within a few seconds. \
              Anyone who can reach that port can connect: give the service a password.",
             svc.name
         ),
-        (Some(_), None) => println!("The public port of {} is closed.", svc.name),
+        (Some(_), None) => say!("The public port of {} is closed.", svc.name),
         _ => {}
     }
     match (input.sleep_after, svc.sleep_after) {
-        (Some(_), Some(minutes)) => println!(
+        (Some(_), Some(minutes)) => say!(
             "{} now sleeps after {minutes} min without a request. The next request wakes it \
              and waits while it starts.",
             svc.name
         ),
-        (Some(_), None) => println!("{} now stays awake.", svc.name),
+        (Some(_), None) => say!("{} now stays awake.", svc.name),
         _ => {}
     }
     if (input.tcp_port.is_some() || input.sleep_after.is_some()) && only_the_port {
         return Ok(());
     }
-    println!(
+    say!(
         "Updated {}. Run `freeway deploy` (or `freeway up`) to apply it.",
         svc.name
     );
@@ -868,29 +866,27 @@ pub fn webhook(ctx: &Ctx, remove: bool, previews: bool) -> Result<()> {
     let path = format!("/services/{}/webhook", ctx.service()?);
     if remove {
         let _: Value = ctx.client.delete(&path)?;
-        println!("Removed. Push notices for this service are refused from now on.");
+        say!("Removed. Push notices for this service are refused from now on.");
         return Ok(());
     }
     let made: Value = ctx.client.post(&path, &json!({ "previews": previews }))?;
-    println!(
+    say!(
         "Payload URL   <this server's public address>{}",
         made["path"].as_str().unwrap_or_default()
     );
-    println!("Content type  application/json");
-    println!(
+    say!("Content type  application/json");
+    say!(
         "Secret        {}",
         made["secret"].as_str().unwrap_or_default()
     );
-    println!();
-    println!("The secret is shown once; running this again replaces it.");
+    say!();
+    say!("The secret is shown once; running this again replaces it.");
     if previews {
-        println!("Add these as a webhook for push and pull request events on the repository.");
-        println!("Each pull request from a branch of the repository is deployed to an environment");
-        println!(
-            "of its own, pr-<number>, with production's variables, and removed when it closes."
-        );
+        say!("Add these as a webhook for push and pull request events on the repository.");
+        say!("Each pull request from a branch of the repository is deployed to an environment");
+        say!("of its own, pr-<number>, with production's variables, and removed when it closes.");
     } else {
-        println!("Add these as a webhook for push events on the repository.");
+        say!("Add these as a webhook for push events on the repository.");
     }
     Ok(())
 }
@@ -951,7 +947,7 @@ pub fn run(ctx: &Ctx, command: Vec<String>) -> Result<()> {
             .unwrap_or_else(|| format!("the server answered {status}"));
         bail!(message);
     }
-    let ok = show_run(std::io::BufReader::new(res), &mut std::io::stdout())?;
+    let ok = show_run(std::io::BufReader::new(res), &mut crate::out::Output)?;
     if !ok {
         bail!("the command failed");
     }
@@ -998,7 +994,7 @@ pub fn shell(ctx: &Ctx, running: bool) -> Result<()> {
     let (base, token) = (ctx.client.base.clone(), ctx.client.token.clone());
     let ended = show_shell(
         std::io::BufReader::new(res),
-        &mut std::io::stdout(),
+        &mut crate::out::Output,
         |session| {
             let (base, token) = (base.clone(), token.clone());
             // Left running at the end: it may be waiting for a line that never comes.
@@ -1094,7 +1090,7 @@ pub fn cron_list(ctx: &Ctx) -> Result<()> {
         ctx.client
             .get(&format!("/services/{}/crons{}", ctx.service()?, ctx.q()))?;
     if crons.is_empty() {
-        println!("No schedules. Add one with: freeway cron add \"0 3 * * *\" -- <command>");
+        say!("No schedules. Add one with: freeway cron add \"0 3 * * *\" -- <command>");
         return Ok(());
     }
     for cron in crons {
@@ -1107,9 +1103,11 @@ pub fn cron_list(ctx: &Ctx) -> Result<()> {
                 ago(crate::server::db::now() - at)
             ),
         };
-        println!(
+        say!(
             "{}  {:<15} {}  ({last})",
-            cron.id, cron.schedule, cron.command
+            cron.id,
+            cron.schedule,
+            cron.command
         );
         if cron.last_ok == Some(false) {
             for line in cron
@@ -1123,7 +1121,7 @@ pub fn cron_list(ctx: &Ctx) -> Result<()> {
                 .into_iter()
                 .rev()
             {
-                println!("    {line}");
+                say!("    {line}");
             }
         }
     }
@@ -1144,16 +1142,18 @@ pub fn cron_add(ctx: &Ctx, schedule: String, command: Vec<String>) -> Result<()>
         &format!("/services/{}/crons{}", ctx.service()?, ctx.q()),
         &json!({ "schedule": schedule, "command": shell_line(&command) }),
     )?;
-    println!(
+    say!(
         "Added schedule {}: {} (UTC) runs {}",
-        made.id, made.schedule, made.command
+        made.id,
+        made.schedule,
+        made.command
     );
     Ok(())
 }
 
 pub fn cron_remove(ctx: &Ctx, id: String) -> Result<()> {
     let _: Value = ctx.client.delete(&format!("/crons/{id}"))?;
-    println!("Removed.");
+    say!("Removed.");
     Ok(())
 }
 
@@ -1244,22 +1244,22 @@ pub fn stats(ctx: &Ctx) -> Result<()> {
         ctx.service()?,
         ctx.q()
     ))?;
-    println!("{}", requests_line(&asked));
+    say!("{}", requests_line(&asked));
     let usage: crate::model::Usage =
         ctx.client
             .get(&format!("/services/{}/usage{}", ctx.service()?, ctx.q()))?;
-    println!("Processor  {:.1}% of one core", usage.cpu_percent);
-    println!(
+    say!("Processor  {:.1}% of one core", usage.cpu_percent);
+    say!(
         "Memory     {} of {}",
         mib(usage.memory_bytes),
         mib(usage.memory_limit_bytes)
     );
-    println!(
+    say!(
         "Network    {} in, {} out since it started",
         amount(usage.network_in_bytes),
         amount(usage.network_out_bytes)
     );
-    println!(
+    say!(
         "Disk       {} read, {} written since it started",
         amount(usage.disk_read_bytes),
         amount(usage.disk_write_bytes)
@@ -1270,7 +1270,7 @@ pub fn stats(ctx: &Ctx) -> Result<()> {
         ctx.q()
     ))?;
     if let Some(line) = last_hour(&past) {
-        println!("{line}");
+        say!("{line}");
     }
     Ok(())
 }
@@ -1280,7 +1280,7 @@ pub fn down(ctx: &Ctx) -> Result<()> {
         &format!("/services/{}/stop{}", ctx.service()?, ctx.q()),
         &json!({}),
     )?;
-    println!("Stopped.");
+    say!("Stopped.");
     Ok(())
 }
 
@@ -1288,7 +1288,7 @@ pub fn token_list() -> Result<()> {
     let tokens: Vec<TokenInfo> = Client::load()?.get("/tokens")?;
     for t in tokens {
         let only = t.project.map(|p| format!("  (project {p} only)"));
-        println!(
+        say!(
             "{}  {:<7} {}{}",
             t.id,
             t.role,
@@ -1305,20 +1305,20 @@ pub fn token_create(name: String, role: String, project: Option<String>) -> Resu
         &json!({ "name": name, "role": role, "project": project }),
     )?;
     let only = made.project.map(|p| format!(", project {p} only"));
-    println!(
+    say!(
         "Created token {} ({}, {}{}). It is shown only this once:",
         made.name,
         made.id,
         made.role,
         only.unwrap_or_default()
     );
-    println!("{}", made.token);
+    say!("{}", made.token);
     Ok(())
 }
 
 pub fn token_revoke(id: String) -> Result<()> {
     let _: Value = Client::load()?.delete(&format!("/tokens/{id}"))?;
-    println!("Revoked. Anything still using that token is now refused.");
+    say!("Revoked. Anything still using that token is now refused.");
     Ok(())
 }
 
@@ -1330,7 +1330,7 @@ pub fn environment(name: Option<String>) -> Result<()> {
         None => {
             let current = link.environment.as_deref().unwrap_or("production");
             for e in detail.environments {
-                println!("{} {}", if e.name == current { "*" } else { " " }, e.name);
+                say!("{} {}", if e.name == current { "*" } else { " " }, e.name);
             }
         }
         Some(name) => {
@@ -1339,11 +1339,11 @@ pub fn environment(name: Option<String>) -> Result<()> {
                     &format!("/projects/{}/environments", link.project),
                     &json!({ "name": name }),
                 )?;
-                println!("Created environment {name}.");
+                say!("Created environment {name}.");
             }
             link.environment = Some(name.clone());
             write_link(&link)?;
-            println!("This folder now uses the {name} environment.");
+            say!("This folder now uses the {name} environment.");
         }
     }
     Ok(())
@@ -1371,7 +1371,7 @@ pub fn delete(ctx: &Ctx, whole_project: bool, yes: bool) -> Result<()> {
         link.service = None;
         write_link(&link)?;
     }
-    println!("Deleted.");
+    say!("Deleted.");
     Ok(())
 }
 

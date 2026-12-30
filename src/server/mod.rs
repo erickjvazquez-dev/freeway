@@ -436,7 +436,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         other => anyhow::bail!("unknown runtime {other:?}: use auto, docker or process"),
     };
     if cfg.runtime == "auto" && !docker {
-        eprintln!(
+        crate::warn!(
             "warning: no container engine answered `{} info`, so apps will run as plain processes \
              with no isolation. Start Docker (or pass --runtime docker) for real use.",
             cfg.container_cli
@@ -465,8 +465,8 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         st.db.insert_token("admin", &hash_token(&token))?;
         let path = st.cfg.data_dir.join("admin-token");
         write_private(&path, &token)?;
-        println!("Created the admin token. It is saved in {}", path.display());
-        println!(
+        crate::note!("Created the admin token. It is saved in {}", path.display());
+        crate::note!(
             "Log in with:  freeway login --data-dir {}",
             st.cfg.data_dir.display()
         );
@@ -510,9 +510,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         st.cfg.data_dir.join("server.json"),
         serde_json::to_string_pretty(&info)?,
     )?;
-    println!("freeway is running ({} runtime)", st.runtime.name());
-    println!("  API and dashboard  http://{api_addr}");
-    println!(
+    crate::note!("freeway is running ({} runtime)", st.runtime.name());
+    crate::note!("  API and dashboard  http://{api_addr}");
+    crate::note!(
         "  Apps               {}",
         st.public_url(&format!("<service>.<project>.{}", st.cfg.base_domain))
     );
@@ -521,7 +521,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let secure = match tls_listener {
         Some(listener) => {
             std::fs::create_dir_all(&certs)?;
-            println!(
+            crate::note!(
                 "  Apps over HTTPS    https://{} (certificates: {})",
                 listener.local_addr()?,
                 certs.display()
@@ -534,10 +534,12 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     };
     if let Some(directory) = st.cfg.acme.clone() {
         if secure.is_some() {
-            println!("  Certificates       from {directory}, for every name an app is served at");
+            crate::note!(
+                "  Certificates       from {directory}, for every name an app is served at"
+            );
             tokio::spawn(acme::run(st.clone(), directory));
         } else {
-            eprintln!("warning: --acme does nothing without --tls-addr; no certificates will be requested");
+            crate::warn!("warning: --acme does nothing without --tls-addr; no certificates will be requested");
         }
     }
     let limits = listen::Limits {
@@ -555,7 +557,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 None => std::future::pending().await,
             }
         } => r?,
-        _ = shutdown_requested(st.cfg.stop_on_stdin_close) => println!("shutting down"),
+        _ = shutdown_requested(st.cfg.stop_on_stdin_close) => crate::note!("shutting down"),
     }
     // What was counted since the last minute is kept over a restart.
     requests::store(&st, db::now());

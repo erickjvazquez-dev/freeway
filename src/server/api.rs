@@ -40,7 +40,7 @@ impl From<rusqlite::Error> for ApiError {
                 return ApiError(StatusCode::CONFLICT, "that name is already in use".into());
             }
         }
-        eprintln!("database error: {e}");
+        crate::warn!("database error: {e}");
         ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
     }
 }
@@ -318,7 +318,7 @@ async fn store_upload(body: Body, part: &std::path::Path, limit: u64) -> Result<
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
     let failed = |e: std::io::Error| {
-        eprintln!("cannot store upload: {e}");
+        crate::warn!("cannot store upload: {e}");
         ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not store the upload".into(),
@@ -384,7 +384,7 @@ pub(super) fn start_deployment(
         Some(part) => {
             let path = part.with_file_name(format!("{}.tgz", dep.id));
             if let Err(e) = std::fs::rename(&part, &path) {
-                eprintln!("cannot store upload: {e}");
+                crate::warn!("cannot store upload: {e}");
                 let _ = std::fs::remove_file(&part);
                 let _ = st
                     .db

@@ -94,7 +94,7 @@ pub async fn settle(st: &Arc<AppState>, open: &mut Open) {
             // Said once, and tried again each time round.
             Err(e) => {
                 if open.refused.insert(port) {
-                    eprintln!("freeway: could not open port {port} for a service: {e}");
+                    crate::warn!("freeway: could not open port {port} for a service: {e}");
                 }
             }
         }

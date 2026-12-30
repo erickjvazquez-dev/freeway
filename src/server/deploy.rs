@@ -203,7 +203,7 @@ async fn check_repo(st: &Arc<AppState>, proj: &Project, svc: &Service) -> bool {
     if !watch.is_empty() {
         if let Some(changed) = changed_paths(st, repo, &deployed, &head).await {
             if !crate::appconfig::touches_watched(&watch, &changed) {
-                println!(
+                crate::note!(
                     "{}/{}: commit {} changes no watched path, not deployed",
                     proj.name,
                     svc.name,

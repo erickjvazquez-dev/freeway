@@ -22,8 +22,13 @@ struct Server {
 
 /// Start a server on the given data folder; returns it with its API and proxy addresses.
 fn spawn_server(data: &Path) -> (Child, String, String) {
+    spawn_server_printing_to(data, Stdio::null)
+}
+
+/// As `spawn_server`, with its output and errors going where `to` says.
+fn spawn_server_printing_to(data: &Path, to: fn() -> Stdio) -> (Child, String, String) {
     let _ = std::fs::remove_file(data.join("server.json"));
-    let child = Command::new(BIN)
+    let mut child = Command::new(BIN)
         .args([
             "server",
             "--api-addr",
@@ -42,10 +47,12 @@ fn spawn_server(data: &Path) -> (Child, String, String) {
         .arg(data)
         // Closing this pipe is how the test asks the server to shut down cleanly.
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(to())
+        .stderr(to())
         .spawn()
         .unwrap();
+    // Where these are pipes, whoever reads them is gone at once.
+    drop((child.stdout.take(), child.stderr.take()));
     let started = Instant::now();
     let info: Value = loop {
         if let Ok(text) = std::fs::read_to_string(data.join("server.json")) {
@@ -1306,6 +1313,54 @@ fn a_start_that_finds_its_port_taken_is_tried_once_more() {
         1,
         "{said}"
     );
+}
+
+/// As in `freeway logs | head -1`: once the reader has what it wants, the
+/// command ends without a word, and does not report success.
+#[test]
+fn a_command_whose_reader_has_left_ends_quietly() {
+    let s = Server::start();
+    s.login();
+    let app = s.app("site", &[("index.html", "hello")]);
+    s.ok(&app, &["init", "pipes"]);
+    s.ok(&app, &["up"]);
+    for args in [
+        &["status"][..],
+        &["logs"],
+        &["list"],
+        &["run", "--", "echo", "hello"],
+    ] {
+        let mut child = Command::new(BIN)
+            .args(args)
+            .current_dir(&app)
+            .env("FREEWAY_CONFIG_DIR", s.dir.path().join("config"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Gone before the server has answered, so before anything is printed.
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args:?}");
+        assert_eq!(out.status.code(), Some(141), "{args:?}");
+    }
+}
+
+/// A server goes on when whatever collected its output has gone, and still
+/// shuts down cleanly.
+#[test]
+fn a_server_outlives_the_reader_of_its_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let (mut child, api, _) = spawn_server_printing_to(&data, Stdio::piped);
+    std::thread::sleep(Duration::from_millis(500));
+    let answer = reqwest::blocking::get(format!("{api}/health"));
+    let status = answer.map(|r| r.status().as_u16()).ok();
+    drop(child.stdin.take());
+    let ended = child.wait().unwrap();
+    assert_eq!(status, Some(200), "the server was gone: {ended:?}");
+    assert!(ended.success(), "it did not shut down cleanly: {ended:?}");
 }
 
 #[test]

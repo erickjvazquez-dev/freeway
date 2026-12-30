@@ -230,9 +230,9 @@ pub async fn run(st: Arc<AppState>, directory: String) {
             }
             let got = tokio::time::timeout(ORDER_LIMIT, issue(&st, &directory, &host)).await;
             match got.unwrap_or_else(|_| Err("it took too long".into())) {
-                Ok(()) => println!("certificate: {host} is now served over HTTPS"),
+                Ok(()) => crate::note!("certificate: {host} is now served over HTTPS"),
                 Err(e) => {
-                    eprintln!("certificate: none for {host} yet, trying again in an hour: {e}");
+                    crate::warn!("certificate: none for {host} yet, trying again in an hour: {e}");
                     failed.insert(host, Instant::now());
                 }
             }

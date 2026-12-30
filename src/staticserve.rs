@@ -189,7 +189,7 @@ impl Site {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StatusCode::NOT_FOUND),
                 Err(e) => {
                     // Said in the app's log, where its owner looks.
-                    eprintln!("could not read {}: {e}", file.display());
+                    crate::warn!("could not read {}: {e}", file.display());
                     Err(StatusCode::INTERNAL_SERVER_ERROR)
                 }
             }
@@ -238,7 +238,7 @@ pub async fn serve(dir: PathBuf) -> anyhow::Result<()> {
         .unwrap_or(8080);
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
-    println!("serving {} on {}", root.display(), listener.local_addr()?);
+    crate::note!("serving {} on {}", root.display(), listener.local_addr()?);
     axum::serve(listener, router(root)).await?;
     Ok(())
 }
@@ -313,7 +313,7 @@ mod tests {
                     "{short} must not be served"
                 );
             }
-            None => eprintln!("this volume has no short names; nothing to check"),
+            None => crate::warn!("this volume has no short names; nothing to check"),
         }
     }
 

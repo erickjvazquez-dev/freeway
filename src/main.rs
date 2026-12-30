@@ -149,7 +149,7 @@ fn print_unit(mut a: ServerArgs) -> anyhow::Result<()> {
         &server_flags(&a, &data_dir),
     )
     .map_err(anyhow::Error::msg)?;
-    print!("{unit}");
+    freeway::out::print(format_args!("{unit}"));
     Ok(())
 }
 
