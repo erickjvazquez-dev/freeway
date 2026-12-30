@@ -14,7 +14,11 @@ type R<T> = rusqlite::Result<T>;
 
 pub struct Db(Mutex<Connection>, Cipher, StatusEvents);
 
+/// The status of an event about a backup.
+pub const BACKUP_FAILED: &str = "backup failed";
+
 /// A deployment that has just failed or crashed: its id and the new status.
+/// Or a backup that failed: its id and `BACKUP_FAILED`.
 pub type StatusEvent = (String, String);
 
 /// Where those are sent. The receiving end waits here until someone takes it,
@@ -98,6 +102,11 @@ CREATE TABLE IF NOT EXISTS backups(
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
   created_at INTEGER NOT NULL, size INTEGER NOT NULL DEFAULT 0,
   kind TEXT NOT NULL, state TEXT NOT NULL, error TEXT);
+CREATE TABLE IF NOT EXISTS backup_schedules(
+  service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+  environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  schedule TEXT NOT NULL, keep INTEGER NOT NULL, last_run INTEGER NOT NULL,
+  PRIMARY KEY(service_id, environment_id));
 CREATE TABLE IF NOT EXISTS second_volumes(
   service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
@@ -1104,6 +1113,55 @@ impl Db {
         )
     }
 
+    /// All of them, or the one of a service in an environment.
+    pub fn backup_schedules(&self, of: Option<(&str, &str)>) -> R<Vec<BackupSchedule>> {
+        let (service_id, env_id) = of.unzip();
+        self.list(
+            "SELECT service_id,environment_id,schedule,keep,last_run FROM backup_schedules
+             WHERE ?1 IS NULL OR (service_id=?1 AND environment_id=?2)",
+            params![service_id, env_id],
+            |r| {
+                Ok(BackupSchedule {
+                    service_id: r.get(0)?,
+                    environment_id: r.get(1)?,
+                    schedule: r.get(2)?,
+                    keep: r.get(3)?,
+                    last_run: r.get(4)?,
+                })
+            },
+        )
+    }
+
+    pub fn set_backup_schedule(&self, s: &BackupSchedule) -> R<()> {
+        self.c().execute(
+            "INSERT OR REPLACE INTO backup_schedules(service_id,environment_id,schedule,keep,last_run)
+             VALUES(?,?,?,?,?)",
+            params![s.service_id, s.environment_id, s.schedule, s.keep, s.last_run],
+        )?;
+        Ok(())
+    }
+
+    /// Note that a scheduled backup was started.
+    pub fn backup_schedule_ran(&self, s: &BackupSchedule, when: i64) -> R<()> {
+        self.c().execute(
+            "UPDATE backup_schedules SET last_run=? WHERE service_id=? AND environment_id=?",
+            params![when, s.service_id, s.environment_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_backup_schedule(&self, service_id: &str, env_id: &str) -> R<usize> {
+        self.c().execute(
+            "DELETE FROM backup_schedules WHERE service_id=? AND environment_id=?",
+            [service_id, env_id],
+        )
+    }
+
+    /// Have an alert sent about a backup that failed.
+    pub fn report_backup(&self, id: &str) {
+        let _ = self.2.tx.send((id.to_string(), BACKUP_FAILED.to_string()));
+    }
+
     /// Whether a service uses its second volume: a restore fills the one that
     /// is not in use and then changes over.
     pub fn uses_second_volume(&self, service_id: &str, env_id: &str) -> R<bool> {
@@ -1335,6 +1393,7 @@ impl Db {
             "domains",
             "backups",
             "second_volumes",
+            "backup_schedules",
         ] {
             c.execute(
                 &format!("DELETE FROM {table} WHERE service_id=? AND environment_id=?"),

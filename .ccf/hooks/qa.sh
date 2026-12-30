@@ -147,6 +147,12 @@ said="$(kept "get v")"
 [ "$said" = 42 ] && echo "  ok   what redis held in memory is there after a redeploy" || { echo "  FAIL after a redeploy redis said: $said"; fails=$((fails + 1)); }
 (cd "$WORK/store" && "$FREEWAY" backup) >"$WORK/backup.log" 2>&1 && grep -q "^Made backup" "$WORK/backup.log" && echo "  ok   a volume is backed up" || { echo "  FAIL backup"; cat "$WORK/backup.log"; fails=$((fails + 1)); }
 backup="$(sed -n 's/^Made backup \([0-9a-f]*\).*/\1/p' "$WORK/backup.log")"
+(cd "$WORK/store" && "$FREEWAY" backup schedule '* * * * *' --keep 1) >"$WORK/schedule.log" 2>&1 || { echo "  FAIL backup schedule"; cat "$WORK/schedule.log"; fails=$((fails + 1)); }
+for _ in $(seq 1 100); do
+  said="$(cd "$WORK/store" && "$FREEWAY" backup list 2>&1)"; grep -q " B  on schedule" <<<"$said" && break; sleep 1
+done
+(cd "$WORK/store" && "$FREEWAY" backup unschedule) >/dev/null 2>&1
+grep -q " B  on schedule" <<<"$said" && echo "  ok   and by itself on a schedule" || { echo "  FAIL no backup on schedule: $said"; fails=$((fails + 1)); }
 kept "set v 7" >/dev/null; kept "set later 1" >/dev/null
 (cd "$WORK/store" && "$FREEWAY" backup restore "$backup") >"$WORK/restore.log" 2>&1 || { echo "  FAIL restore"; cat "$WORK/restore.log"; fails=$((fails + 1)); }
 said="$(kept "get v") $(kept "exists later")"

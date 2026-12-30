@@ -1624,8 +1624,69 @@ async fn make_backup(
 ) -> Res<Backup> {
     let svc = service(&st, &id)?;
     let env = environment(&st, &svc.project_id, &q)?;
-    let made = backup::begin(&st, &svc, &env);
+    let made = backup::begin_by_hand(&st, &svc, &env);
     Ok(Json(made.map_err(|e| ApiError(StatusCode::CONFLICT, e))?))
+}
+
+#[derive(Deserialize)]
+struct BackupScheduleInput {
+    schedule: String,
+    keep: u32,
+}
+
+async fn get_backup_schedule(
+    State(st): St,
+    Path(id): Path<String>,
+    Query(q): Query<EnvQuery>,
+) -> Res<Option<BackupSchedule>> {
+    let svc = service(&st, &id)?;
+    let env = environment(&st, &svc.project_id, &q)?;
+    let mut set = st.db.backup_schedules(Some((&svc.id, &env.id)))?;
+    Ok(Json(set.pop()))
+}
+
+async fn set_backup_schedule(
+    State(st): St,
+    Path(id): Path<String>,
+    Query(q): Query<EnvQuery>,
+    Json(input): Json<BackupScheduleInput>,
+) -> Res<BackupSchedule> {
+    let svc = service(&st, &id)?;
+    let env = environment(&st, &svc.project_id, &q)?;
+    crate::schedule::Schedule::parse(&input.schedule).map_err(bad)?;
+    if !(1..=backup::MAX_SCHEDULED).contains(&input.keep) {
+        return Err(bad(format!(
+            "between 1 and {} scheduled backups can be kept",
+            backup::MAX_SCHEDULED
+        )));
+    }
+    backup::check_schedule(&st, &svc).map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+    let set = BackupSchedule {
+        service_id: svc.id,
+        environment_id: env.id,
+        schedule: input
+            .schedule
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        keep: input.keep,
+        last_run: db::now(),
+    };
+    st.db.set_backup_schedule(&set)?;
+    Ok(Json(set))
+}
+
+async fn delete_backup_schedule(
+    State(st): St,
+    Path(id): Path<String>,
+    Query(q): Query<EnvQuery>,
+) -> Res<Value> {
+    let svc = service(&st, &id)?;
+    let env = environment(&st, &svc.project_id, &q)?;
+    if st.db.delete_backup_schedule(&svc.id, &env.id)? == 0 {
+        return Err(missing("backup schedule"));
+    }
+    Ok(Json(json!({ "deleted": svc.name })))
 }
 
 fn known_backup(st: &AppState, id: &str) -> Result<Backup, ApiError> {
@@ -1745,6 +1806,12 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route(
             "/services/{id}/backups",
             get(list_backups).post(make_backup),
+        )
+        .route(
+            "/services/{id}/backups/schedule",
+            get(get_backup_schedule)
+                .put(set_backup_schedule)
+                .delete(delete_backup_schedule),
         )
         .route("/backups/{id}", delete(delete_backup))
         .route("/backups/{id}/restore", post(restore_backup))

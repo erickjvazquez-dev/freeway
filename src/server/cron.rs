@@ -81,6 +81,7 @@ pub async fn run_forever(st: Arc<AppState>) {
     let running = Running::default();
     loop {
         tick(&st, crate::server::db::now(), &running);
+        super::backup::start_due(&st, crate::server::db::now());
         tokio::time::sleep(Duration::from_secs(30)).await;
     }
 }

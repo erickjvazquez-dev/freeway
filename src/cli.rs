@@ -1322,7 +1322,38 @@ pub fn backup_make(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+fn backup_schedule_path(ctx: &Ctx) -> Result<String> {
+    Ok(format!(
+        "/services/{}/backups/schedule{}",
+        ctx.service()?,
+        ctx.q()
+    ))
+}
+
+pub fn backup_schedule(ctx: &Ctx, schedule: String, keep: u32) -> Result<()> {
+    let set: crate::model::BackupSchedule = ctx.client.put(
+        &backup_schedule_path(ctx)?,
+        &json!({ "schedule": schedule, "keep": keep }),
+    )?;
+    say!(
+        "The volume is backed up at {} (UTC) and the last {} are kept. The app is stopped for each one.",
+        set.schedule,
+        set.keep
+    );
+    Ok(())
+}
+
+pub fn backup_unschedule(ctx: &Ctx) -> Result<()> {
+    let _: Value = ctx.client.delete(&backup_schedule_path(ctx)?)?;
+    say!("No longer backed up on a schedule. The backups that were made stay.");
+    Ok(())
+}
+
 pub fn backup_list(ctx: &Ctx) -> Result<()> {
+    let set: Option<crate::model::BackupSchedule> = ctx.client.get(&backup_schedule_path(ctx)?)?;
+    if let Some(set) = set {
+        say!("On schedule: {} (UTC), keeping {}", set.schedule, set.keep);
+    }
     let kept = backups(ctx)?;
     if kept.is_empty() {
         say!("No backups. Make one with: freeway backup");

@@ -63,12 +63,25 @@ pub struct Backup {
     pub created_at: i64,
     /// Of the compressed file, in bytes.
     pub size: u64,
-    /// Why it was made: `by hand`, or `before restoring <id>`.
+    /// Why it was made: `by hand`, `on schedule` or `before restoring <id>`.
     pub kind: String,
     /// `running`, `ready` or `failed`; `restoring` while its data is put
     /// into a new volume, then `starting` once the service uses that one.
     pub state: String,
     pub error: Option<String>,
+}
+
+/// When a service's volume is backed up by itself.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct BackupSchedule {
+    pub service_id: String,
+    pub environment_id: String,
+    /// Five cron fields, in UTC.
+    pub schedule: String,
+    /// How many of the backups made this way are kept.
+    pub keep: u32,
+    /// When the last one was started, or when this was set.
+    pub last_run: i64,
 }
 
 impl Backup {

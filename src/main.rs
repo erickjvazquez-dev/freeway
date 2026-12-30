@@ -247,6 +247,16 @@ enum CronCmd {
 
 #[derive(Subcommand)]
 enum BackupCmd {
+    /// Back up on a schedule (five cron fields, UTC):
+    /// freeway backup schedule "0 3 * * *" --keep 7
+    Schedule {
+        schedule: String,
+        /// How many of these backups are kept; older ones are deleted
+        #[arg(long, default_value_t = 7)]
+        keep: u32,
+    },
+    /// Stop backing up on a schedule
+    Unschedule,
     /// List the backups of the linked service
     List,
     /// Put the data of a backup back. What is there now is backed up first.
@@ -528,6 +538,10 @@ fn main() {
         }),
         Cmd::Backup { cmd } => ctx().and_then(|c| match cmd {
             None => cli::backup_make(&c),
+            Some(BackupCmd::Schedule { schedule, keep }) => {
+                cli::backup_schedule(&c, schedule, keep)
+            }
+            Some(BackupCmd::Unschedule) => cli::backup_unschedule(&c),
             Some(BackupCmd::List) => cli::backup_list(&c),
             Some(BackupCmd::Restore { id }) => cli::backup_restore(&c, id),
             Some(BackupCmd::Download { id, file }) => cli::backup_download(&c, id, file),

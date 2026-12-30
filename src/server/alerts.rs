@@ -1,7 +1,10 @@
-//! Tells a web address of a project's when one of its deployments fails or a
-//! running service crashes.
+//! Tells a web address of a project's when one of its deployments fails, a
+//! running service crashes or a scheduled backup fails.
 
-use super::{db::StatusEvent, AppState};
+use super::{
+    db::{StatusEvent, BACKUP_FAILED},
+    AppState,
+};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, task::JoinHandle};
@@ -89,7 +92,7 @@ fn about(
     project: &str,
     environment: &str,
     service: &str,
-    deployment: &str,
+    deployment: Option<&str>,
     status: &str,
     error: &str,
 ) -> Value {
@@ -97,8 +100,13 @@ fn about(
     let who = format!("{project}/{service} ({environment})");
     let mut line = if status == "crashed" {
         format!("{who} crashed")
+    } else if status == BACKUP_FAILED {
+        format!("{who}: the scheduled backup failed")
     } else {
-        format!("{who}: deployment {deployment} failed")
+        format!(
+            "{who}: deployment {} failed",
+            deployment.unwrap_or_default()
+        )
     };
     if !error.is_empty() {
         line = format!("{line}: {error}");
@@ -188,9 +196,15 @@ async fn deliver(
 /// The address and message for an event, if its project has an address. Looked
 /// up as the event arrives, before anything can be deleted.
 fn prepare(st: &AppState, (id, status): &StatusEvent) -> Option<(String, String, Value)> {
-    let dep = st.db.deployment(id).ok()??;
-    let svc = st.db.service(&dep.service_id).ok()??;
-    let env = st.db.environment_by_id(&dep.environment_id).ok()??;
+    let (service_id, env_id, deployment, error) = if status == BACKUP_FAILED {
+        let b = st.db.backup(id).ok()??;
+        (b.service_id, b.environment_id, None, b.error)
+    } else {
+        let d = st.db.deployment(id).ok()??;
+        (d.service_id, d.environment_id, Some(d.id), d.error)
+    };
+    let svc = st.db.service(&service_id).ok()??;
+    let env = st.db.environment_by_id(&env_id).ok()??;
     if st.is_leaving(&svc.id) || st.is_leaving(&env.id) {
         return None;
     }
@@ -200,9 +214,9 @@ fn prepare(st: &AppState, (id, status): &StatusEvent) -> Option<(String, String,
         &proj.name,
         &env.name,
         &svc.name,
-        id,
+        deployment.as_deref(),
         status,
-        dep.error.as_deref().unwrap_or_default(),
+        error.as_deref().unwrap_or_default(),
     );
     Some((proj.name, url, body))
 }
@@ -280,7 +294,7 @@ mod tests {
             "shop",
             "production",
             "web",
-            "abc123",
+            Some("abc123"),
             "crashed",
             "the app exited again and again; see its logs",
         );
@@ -299,30 +313,43 @@ mod tests {
                 "error": "the app exited again and again; see its logs",
             })
         );
-        let failed = about("shop", "staging", "web", "abc123", "failed", "exit 3");
+        let backup = about("shop", "production", "db", None, BACKUP_FAILED, "disk full");
+        assert_eq!(
+            backup["text"],
+            "shop/db (production): the scheduled backup failed: disk full"
+        );
+        assert!(backup["deployment"].is_null());
+        let failed = about("shop", "staging", "web", Some("abc123"), "failed", "exit 3");
         assert_eq!(
             failed["text"],
             "shop/web (staging): deployment abc123 failed: exit 3"
         );
-        let silent = about("shop", "production", "web", "abc123", "crashed", "");
+        let silent = about("shop", "production", "web", Some("abc123"), "crashed", "");
         assert_eq!(silent["text"], "shop/web (production) crashed");
 
         // Cut between characters, however many bytes each takes.
         let long = format!("a{}", "é€".repeat(400));
-        let cut = about("s", "e", "w", "d", "failed", &long);
+        let cut = about("s", "e", "w", Some("d"), "failed", &long);
         let error = cut["error"].as_str().unwrap();
         assert_eq!(error.chars().count(), 500);
         assert!(long.starts_with(error));
 
         // Not a ping in Slack; the fields keep the error as it was.
-        let ping = about("s", "e", "w", "d", "failed", "a && b <!channel>");
+        let ping = about("s", "e", "w", Some("d"), "failed", "a && b <!channel>");
         assert_eq!(
             ping["text"],
             "s/w (e): deployment d failed: a &amp;&amp; b &lt;!channel&gt;"
         );
         assert_eq!(ping["error"], "a && b <!channel>");
 
-        let messy = about("s", "e", "w", "d", "failed", "one\r\ntwo\t\u{1b}[31m\0end");
+        let messy = about(
+            "s",
+            "e",
+            "w",
+            Some("d"),
+            "failed",
+            "one\r\ntwo\t\u{1b}[31m\0end",
+        );
         assert_eq!(messy["error"], "one  two  [31m end");
         assert!(!messy["text"].as_str().unwrap().contains('\n'));
     }

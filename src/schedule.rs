@@ -76,6 +76,16 @@ impl Schedule {
         })
     }
 
+    /// True if the schedule fired in a minute after the one that holds
+    /// `before`, up to and with the one that holds `now`. Looks back at most
+    /// `LOOK_BACK` minutes.
+    pub fn fired_since(&self, before: i64, now: i64) -> bool {
+        const LOOK_BACK: i64 = 62 * 24 * 60;
+        let now = now.div_euclid(60);
+        let first = (before.div_euclid(60) + 1).max(now - LOOK_BACK);
+        (first..=now).rev().any(|minute| self.fires_at(minute * 60))
+    }
+
     /// True if the schedule fires in the minute that holds `unix_seconds`.
     pub fn fires_at(&self, unix_seconds: i64) -> bool {
         let (month, day, weekday, hour, minute) = civil(unix_seconds);
@@ -206,6 +216,23 @@ mod tests {
         );
         // Both day fields set: either is enough, as in cron.
         assert!(fires("0 3 1 * 6", sat) && fires("0 3 26 * 1", sat) && !fires("0 3 1 * 1", sat));
+    }
+
+    #[test]
+    fn a_time_that_was_missed_is_still_found() {
+        let nightly = Schedule::parse("0 3 * * *").unwrap();
+        let three = at(2026, 12, 26, 3, 0);
+        assert!(nightly.fired_since(three - 60, three));
+        assert!(nightly.fired_since(three - 60, three + 5 * 3600));
+        assert!(
+            !nightly.fired_since(three, three + 59),
+            "once in its minute"
+        );
+        assert!(!nightly.fired_since(three, three + 86_399));
+        assert!(nightly.fired_since(three, three + 86_400));
+        assert!(!nightly.fired_since(three + 60, three), "a clock set back");
+        let yearly = Schedule::parse("0 0 1 1 *").unwrap();
+        assert!(!yearly.fired_since(0, three), "too long ago to matter");
     }
 
     #[test]

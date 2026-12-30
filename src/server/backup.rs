@@ -2,8 +2,12 @@
 //! disk is complete, and kept in the data folder as compressed archives.
 
 use super::{deploy, runtime, sleep, AppState};
-use crate::model::{Backup, Deployment, Environment, Service};
+use crate::{
+    model::{Backup, Deployment, Environment, Service},
+    schedule::Schedule,
+};
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use tokio::sync::Semaphore;
 
 /// The most backups made by hand that are kept for a service in one
 /// environment. The next one is refused: none is deleted unasked.
@@ -11,7 +15,16 @@ pub const MAX_KEPT: usize = 20;
 /// How many of the ones made before a restore are kept.
 const MAX_BEFORE_RESTORE: usize = 3;
 
+/// The most scheduled backups that can be kept.
+pub const MAX_SCHEDULED: u32 = 60;
+/// How many that failed are still listed.
+const MAX_FAILED: usize = 3;
+/// How many are made at the same time, as many schedules say 3 at night.
+static AT_ONCE: Semaphore = Semaphore::const_new(2);
+
 const BY_HAND: &str = "by hand";
+const ON_SCHEDULE: &str = "on schedule";
+const BEFORE_RESTORE: &str = "before restoring";
 
 fn es(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -39,24 +52,73 @@ fn refusal(docker: bool, svc: &Service, kept: &[Backup]) -> Option<&'static str>
     }
 }
 
+/// Whether a service's backups can be put on a schedule.
+pub fn check_schedule(st: &AppState, svc: &Service) -> Result<(), String> {
+    refusal(st.runtime.is_docker(), svc, &[]).map_or(Ok(()), |why| Err(why.into()))
+}
+
+/// Start every scheduled backup that is due at `now`, also one whose time
+/// passed while the server was off.
+pub fn start_due(st: &Arc<AppState>, now: i64) {
+    for s in st.db.backup_schedules(None).unwrap_or_default() {
+        let due = Schedule::parse(&s.schedule).is_ok_and(|t| t.fired_since(s.last_run, now));
+        let (true, Ok(Some(svc)), Ok(Some(env))) = (
+            due,
+            st.db.service(&s.service_id),
+            st.db.environment_by_id(&s.environment_id),
+        ) else {
+            continue;
+        };
+        // One that is going on is waited for; anything else is a failure.
+        let kept = st.db.backups(&svc.id, &env.id).unwrap_or_default();
+        if kept.iter().any(Backup::is_busy) || st.db.backup_schedule_ran(&s, now).is_err() {
+            continue;
+        }
+        if let Err(why) = begin(st, &svc, &env, ON_SCHEDULE) {
+            if let Ok(b) = st.db.add_backup(&svc.id, &env.id, ON_SCHEDULE, "running") {
+                finish(st, &b, "failed", Some(&why));
+                forget_old(st, &svc, &env);
+            }
+        }
+    }
+}
+
+/// Start a backup that someone asked for.
+pub fn begin_by_hand(
+    st: &Arc<AppState>,
+    svc: &Service,
+    env: &Environment,
+) -> Result<Backup, String> {
+    begin(st, svc, env, BY_HAND)
+}
+
 /// Start a backup. It goes on by itself; its state says how it went.
-pub fn begin(st: &Arc<AppState>, svc: &Service, env: &Environment) -> Result<Backup, String> {
+fn begin(
+    st: &Arc<AppState>,
+    svc: &Service,
+    env: &Environment,
+    kind: &str,
+) -> Result<Backup, String> {
     let kept = st.db.backups(&svc.id, &env.id).map_err(es)?;
     if let Some(why) = refusal(st.runtime.is_docker(), svc, &kept) {
         return Err(why.into());
     }
-    let by_hand = kept.iter().filter(|b| b.kind == BY_HAND).count();
-    if by_hand >= MAX_KEPT {
+    let by_hand = kept
+        .iter()
+        .filter(|b| b.kind == BY_HAND && b.state != "failed")
+        .count();
+    if kind == BY_HAND && by_hand >= MAX_KEPT {
         return Err(format!(
-            "this service has {MAX_KEPT} backups, which is the most that are kept: remove one first"
+            "this service has {MAX_KEPT} backups made by hand, which is the most that are kept: remove one first"
         ));
     }
     let backup = st
         .db
-        .add_backup(&svc.id, &env.id, BY_HAND, "running")
+        .add_backup(&svc.id, &env.id, kind, "running")
         .map_err(es)?;
     let (st, svc, env, made) = (st.clone(), svc.clone(), env.clone(), backup.clone());
     tokio::spawn(async move {
+        let _turn = AT_ONCE.acquire().await;
         let lock = st.deploy_lock(&svc.id, &env.id);
         let _held = lock.lock().await;
         let why = "==> Stopping for a backup of the volume. Requests wait.";
@@ -76,6 +138,7 @@ pub fn begin(st: &Arc<AppState>, svc: &Service, env: &Environment) -> Result<Bac
                 finish(&st, &made, "failed", Some(&e));
             }
         }
+        forget_old(&st, &svc, &env);
     });
     Ok(backup)
 }
@@ -192,7 +255,7 @@ async fn save_before(
     if !st.runtime.has_volume(volume).await {
         return Ok(());
     }
-    let kind = format!("before restoring {}", restored.id);
+    let kind = format!("{BEFORE_RESTORE} {}", restored.id);
     let backup = st
         .db
         .add_backup(&svc.id, &env.id, &kind, "running")
@@ -397,6 +460,9 @@ fn finish(st: &AppState, backup: &Backup, state: &str, error: Option<&str>) {
             let _ = std::fs::remove_file(file(st, backup));
             let _ = std::fs::remove_dir(folder(st, &backup.service_id));
         }
+        Ok(_) if state == "failed" && backup.kind == ON_SCHEDULE => {
+            st.db.report_backup(&backup.id);
+        }
         Ok(_) => {}
         Err(e) => crate::warn!("backup {}: its state could not be noted: {e}", backup.id),
     }
@@ -407,14 +473,29 @@ fn forget(st: &AppState, backup: &Backup) {
     let _ = st.db.delete_backup(&backup.id);
 }
 
-/// Of the backups made before a restore, keep the newest few.
+/// Forget the oldest backups that nobody made by hand, and all but the last
+/// few notes of failed ones.
 fn forget_old(st: &AppState, svc: &Service, env: &Environment) {
     let kept = st.db.backups(&svc.id, &env.id).unwrap_or_default();
-    for old in kept
+    let ready = |b: &&Backup| b.state == "ready";
+    // Without a schedule its backups stay, until someone removes them.
+    let scheduled = match st.db.backup_schedules(Some((&svc.id, &env.id))) {
+        Ok(s) => s.first().map_or(usize::MAX, |s| s.keep as usize),
+        Err(_) => usize::MAX,
+    };
+    let old = kept
         .iter()
-        .filter(|b| b.kind != BY_HAND && !b.is_busy())
+        .filter(ready)
+        .filter(|b| b.kind.starts_with(BEFORE_RESTORE))
         .skip(MAX_BEFORE_RESTORE)
-    {
+        .chain(
+            kept.iter()
+                .filter(ready)
+                .filter(|b| b.kind == ON_SCHEDULE)
+                .skip(scheduled),
+        )
+        .chain(kept.iter().filter(|b| b.state == "failed").skip(MAX_FAILED));
+    for old in old {
         forget(st, old);
     }
 }
@@ -468,7 +549,9 @@ mod tests {
         svc.volume_path = None;
         assert!(refusal(true, &svc, &[]).unwrap().contains("no volume"));
         // This server runs apps as processes.
-        assert!(begin(&st, &svc, &env).unwrap_err().contains("docker"));
+        assert!(begin_by_hand(&st, &svc, &env)
+            .unwrap_err()
+            .contains("docker"));
     }
 
     #[tokio::test]
@@ -590,6 +673,99 @@ mod tests {
         assert!(st.db.backup(&by_hand.id).unwrap().is_none());
         remove_all_in(&st, &svc.id, &env.id);
         assert!(st.db.backups(&svc.id, &env.id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_backup_that_cannot_be_made_is_noted_once_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = testing::state(dir.path());
+        let (svc, env) = with_volume(&st);
+        let mut events = st.db.status_events().unwrap();
+        // 2026-12-26 03:00:00 UTC.
+        let three = 1_798_254_000;
+        let plan = crate::model::BackupSchedule {
+            service_id: svc.id.clone(),
+            environment_id: env.id.clone(),
+            schedule: "0 3 * * *".into(),
+            keep: 2,
+            last_run: three - 3600,
+        };
+        st.db.set_backup_schedule(&plan).unwrap();
+        let listed = || st.db.backups(&svc.id, &env.id).unwrap();
+        start_due(&st, three - 60);
+        assert!(listed().is_empty(), "not yet");
+
+        // One that is going on is waited for, not counted as this one.
+        let busy = st
+            .db
+            .add_backup(&svc.id, &env.id, BY_HAND, "running")
+            .unwrap();
+        start_due(&st, three);
+        assert_eq!(listed().len(), 1);
+        st.db.delete_backup(&busy.id).unwrap();
+
+        // This server runs apps as processes, so it fails. Hours late, and once.
+        start_due(&st, three + 7200);
+        start_due(&st, three + 7230);
+        let made = listed();
+        assert_eq!(made.len(), 1);
+        assert_eq!(
+            (made[0].kind.as_str(), made[0].state.as_str()),
+            (ON_SCHEDULE, "failed")
+        );
+        assert!(made[0].error.as_ref().unwrap().contains("docker"));
+        assert_eq!(
+            events.try_recv().unwrap(),
+            (
+                made[0].id.clone(),
+                crate::server::db::BACKUP_FAILED.to_string()
+            )
+        );
+        assert!(events.try_recv().is_err());
+        for day in 1..6 {
+            start_due(&st, three + day * 86_400);
+        }
+        assert_eq!(listed().len(), MAX_FAILED);
+    }
+
+    #[test]
+    fn as_many_scheduled_backups_are_kept_as_was_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = testing::state(dir.path());
+        let (svc, env) = with_volume(&st);
+        let add = |kind, state| st.db.add_backup(&svc.id, &env.id, kind, state).unwrap().id;
+        let hand = add(BY_HAND, "ready");
+        let nightly: Vec<String> = (0..4).map(|_| add(ON_SCHEDULE, "ready")).collect();
+        let failed = add(ON_SCHEDULE, "failed");
+        let ids = || -> HashSet<String> {
+            let kept = st.db.backups(&svc.id, &env.id).unwrap();
+            kept.into_iter().map(|b| b.id).collect()
+        };
+        forget_old(&st, &svc, &env);
+        assert_eq!(ids().len(), 6, "no schedule, so nothing says how many");
+        let mut plan = crate::model::BackupSchedule {
+            service_id: svc.id.clone(),
+            environment_id: env.id.clone(),
+            schedule: "0 3 * * *".into(),
+            keep: 2,
+            last_run: 0,
+        };
+        st.db.set_backup_schedule(&plan).unwrap();
+        forget_old(&st, &svc, &env);
+        // A failed one does not push out a good one.
+        let left = HashSet::from([hand, nightly[2].clone(), nightly[3].clone(), failed]);
+        assert_eq!(ids(), left);
+
+        plan.keep = 5;
+        st.db.set_backup_schedule(&plan).unwrap();
+        assert_eq!(st.db.backup_schedules(None).unwrap(), [plan]);
+        assert!(st
+            .db
+            .backup_schedules(Some((&svc.id, "other")))
+            .unwrap()
+            .is_empty());
+        assert_eq!(st.db.delete_backup_schedule(&svc.id, &env.id).unwrap(), 1);
+        assert!(st.db.backup_schedules(None).unwrap().is_empty());
     }
 
     #[test]
