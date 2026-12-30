@@ -136,6 +136,29 @@ impl Cache {
     }
 }
 
+/// How often a file that another program holds is tried, and how far apart.
+const HELD_TRIES: u32 = 10;
+const HELD_WAIT: Duration = Duration::from_millis(50);
+
+/// Read a file that is known to be there. On Windows another program (a virus
+/// scanner looking at a file just written) can hold it so that nobody else
+/// may open it for a moment, so that is waited out. Blocks.
+fn read_present(file: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+    let held =
+        |e: &std::io::Error| cfg!(windows) && matches!(e.raw_os_error(), Some(32) | Some(33));
+    let mut tries = 1;
+    loop {
+        match std::fs::read(file) {
+            Err(e) if held(&e) && tries < HELD_TRIES => {
+                tries += 1;
+                std::thread::sleep(HELD_WAIT);
+            }
+            done => return done,
+        }
+    }
+}
+
 pub struct Site {
     root: PathBuf,
     cache: Mutex<Cache>,
@@ -149,28 +172,37 @@ impl Site {
         }
     }
 
-    /// The body and content type for a request path, or `None` for "not found".
-    async fn load(self: &Arc<Self>, path: &str) -> Option<(Bytes, &'static str)> {
+    /// The body and content type for a request path, or the status to answer
+    /// with: "not found" only for a file that is not there.
+    async fn load(self: &Arc<Self>, path: &str) -> Result<(Bytes, &'static str), StatusCode> {
         let hit = self.cache.lock().unwrap().get(path, Instant::now());
         if let Some(c) = hit {
-            return Some((c.body, c.content_type));
+            return Ok((c.body, c.content_type));
         }
         let (site, owned) = (self.clone(), path.to_string());
         // Path checks and the read are blocking file-system calls.
         let (body, content_type) = tokio::task::spawn_blocking(move || {
-            let file = resolve(&site.root, &owned)?;
-            let body = Bytes::from(std::fs::read(&file).ok()?);
-            Some((body, content_type(&file)))
+            let file = resolve(&site.root, &owned).ok_or(StatusCode::NOT_FOUND)?;
+            match read_present(&file) {
+                Ok(body) => Ok((Bytes::from(body), content_type(&file))),
+                // Gone since it was looked up.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StatusCode::NOT_FOUND),
+                Err(e) => {
+                    // Said in the app's log, where its owner looks.
+                    eprintln!("could not read {}: {e}", file.display());
+                    Err(StatusCode::INTERNAL_SERVER_ERROR)
+                }
+            }
         })
         .await
-        .ok()??;
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
         let entry = Cached {
             body: body.clone(),
             content_type,
             read_at: Instant::now(),
         };
         self.cache.lock().unwrap().put(path, entry);
-        Some((body, content_type))
+        Ok((body, content_type))
     }
 }
 
@@ -179,7 +211,7 @@ async fn handle(State(site): State<Arc<Site>>, req: Request<Body>) -> Response {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     match site.load(req.uri().path()).await {
-        Some((body, content_type)) => (
+        Ok((body, content_type)) => (
             [
                 (header::CONTENT_TYPE, content_type),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
@@ -187,7 +219,8 @@ async fn handle(State(site): State<Arc<Site>>, req: Request<Body>) -> Response {
             body,
         )
             .into_response(),
-        None => (StatusCode::NOT_FOUND, "Not found").into_response(),
+        Err(StatusCode::NOT_FOUND) => (StatusCode::NOT_FOUND, "Not found").into_response(),
+        Err(status) => (status, "The file could not be read").into_response(),
     }
 }
 
@@ -282,6 +315,55 @@ mod tests {
             }
             None => eprintln!("this volume has no short names; nothing to check"),
         }
+    }
+
+    /// The status and body the site in `root` answers a path with.
+    #[cfg(windows)]
+    async fn asked(root: &std::path::Path, path: &str) -> (StatusCode, String) {
+        use tower::ServiceExt;
+        let req = Request::get(path).body(Body::empty()).unwrap();
+        let res = router(root.canonicalize().unwrap())
+            .oneshot(req)
+            .await
+            .unwrap();
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_file_another_program_holds_is_not_reported_missing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new.txt");
+        std::fs::write(&file, "here").unwrap();
+        // Opened so that nobody else may read it, as a virus scanner may do
+        // with a file that has just been written.
+        let hold = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&file)
+                .unwrap()
+        };
+        // Let go of after a moment: the request waits for that.
+        let held = hold();
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(held);
+        });
+        let answer = asked(dir.path(), "/new.txt").await;
+        letting_go.join().unwrap();
+        assert_eq!(answer, (StatusCode::OK, "here".into()));
+        // Never let go of: an error, not "no such file".
+        let held = hold();
+        let (status, _) = asked(dir.path(), "/new.txt").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        drop(held);
+        assert_eq!(asked(dir.path(), "/none").await.0, StatusCode::NOT_FOUND);
     }
 
     fn entry(len: usize, read_at: Instant) -> Cached {
