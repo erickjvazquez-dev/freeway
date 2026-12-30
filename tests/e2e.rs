@@ -1282,7 +1282,25 @@ fn apps_do_not_outlive_a_server_that_was_killed() {
         active_port(&s, "orphans", "site"),
         active_port(&s, "orphans", "custom"),
     ];
-    assert!(ports.iter().all(|p| listening(*p)));
+    for (port, app, name) in [(ports[0], &site, "site"), (ports[1], &custom, "custom")] {
+        let tried = Instant::now();
+        let first = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_millis(500),
+        );
+        // Seen to fail once (2026-12-30), so a failure says what it can.
+        if let Err(e) = first {
+            let took = tried.elapsed();
+            let again = listening(port);
+            let answer = s.site(&format!("{name}.orphans.localhost"), "/");
+            panic!(
+                "{name} did not accept a connection on port {port}: {e} after {took:?}; \
+                 tried again: {again}; through the proxy: {answer:?}; port now: {}; log:\n{}",
+                active_port(&s, "orphans", name),
+                printed(&s.cli(app, &["logs"]))
+            );
+        }
+    }
 
     // Kill the server with no chance to clean up.
     s.child.kill().unwrap();
