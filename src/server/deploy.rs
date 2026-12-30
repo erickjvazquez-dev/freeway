@@ -309,7 +309,12 @@ fn plan_launch(
 ) -> Result<Launch, String> {
     let host_port = free_port()?;
     let derived = st.derived(artifact);
-    let internal_port = svc.port.or(derived.port).unwrap_or(8080);
+    // For an image from a registry it was noted when this was deployed.
+    let internal_port = svc
+        .port
+        .or(derived.port)
+        .or_else(|| st.derived(&dep.id).port)
+        .unwrap_or(8080);
     // The service's own start command wins over the app's file.
     let start_command = svc.start_command.clone().or(derived.start_command);
     let docker = st.runtime.is_docker();
@@ -443,6 +448,13 @@ pub async fn usage_of(st: &AppState, dep_id: &str) -> Option<crate::model::Usage
 pub async fn stop_copies(st: &AppState, dep_id: &str) {
     for id in copy_ids(st, dep_id) {
         st.runtime.stop(&id).await;
+    }
+}
+
+/// The same for a service that is being deleted: its data goes with it.
+async fn discard_copies(st: &AppState, dep_id: &str) {
+    for id in copy_ids(st, dep_id) {
+        st.runtime.discard(&id).await;
     }
 }
 
@@ -897,7 +909,7 @@ pub async fn stop_in_flight(st: &AppState, service_id: &str) {
         .deployments_with_status(&["queued", "building", "deploying"])
         .unwrap_or_default();
     for dep in in_flight.iter().filter(|d| d.service_id == service_id) {
-        stop_copies(st, &dep.id).await;
+        discard_copies(st, &dep.id).await;
     }
 }
 
@@ -912,7 +924,7 @@ pub async fn stop_in_flight_in(st: &AppState, service_id: &str, env_id: &str) {
         .iter()
         .filter(|d| d.service_id == service_id && d.environment_id == env_id)
     {
-        stop_copies(st, &dep.id).await;
+        discard_copies(st, &dep.id).await;
     }
 }
 
@@ -1046,13 +1058,7 @@ async fn pipeline(
             if svc.volume_path.is_none() {
                 let folders = crate::appconfig::data_folders(&src);
                 if let Some(first) = folders.first() {
-                    logline(
-                        &log,
-                        &format!(
-                            "==> Note: this app keeps data in {} but the service has no volume, so that data is lost at the next deploy. To keep it: freeway set --volume {first}",
-                            folders.join(", ")
-                        ),
-                    );
+                    logline(&log, &no_volume_note(&folders.join(", "), first));
                 }
             }
             if !derived.is_empty() {
@@ -1120,6 +1126,9 @@ async fn pipeline(
     if svc.volume_path.is_some() {
         park(st, &svc, &env, &log).await?;
         still_wanted(st, &dep.id)?;
+    }
+    if docker && svc.port.is_none() && !super::runtime::built_here(&artifact) {
+        note_image_port(st, &dep.id, &artifact, &log).await?;
     }
     logline(&log, "==> Starting");
     // The service's own settings win over what the app's files say.
@@ -1194,6 +1203,16 @@ async fn pipeline(
         n = last + 1;
     }
 
+    // An app built from source was told of this before it was built, if its
+    // own Dockerfile says so.
+    if svc.volume_path.is_none() {
+        let folders = st.runtime.declared_volumes(&artifact).await;
+        let told = std::fs::read_to_string(&log).is_ok_and(|text| text.contains(NO_VOLUME));
+        if let (Some(first), false) = (folders.first(), told) {
+            logline(&log, &no_volume_note(&folders.join(", "), first));
+        }
+    }
+
     // Healthy: send traffic to it, then stop what it replaces.
     let previous = st
         .db
@@ -1215,6 +1234,49 @@ async fn pipeline(
     retire(st, &previous).await;
     prune_builds(st, &svc.id);
     Ok(())
+}
+
+/// An image from a registry says which port its app listens on. It is noted
+/// for the deployment, unless there are several to choose from: requests sent
+/// to the wrong one would be worse than a deployment that says what it needs.
+async fn note_image_port(
+    st: &AppState,
+    dep_id: &str,
+    image: &str,
+    log: &Path,
+) -> Result<(), String> {
+    match st.runtime.exposed_ports(image, log).await?.as_slice() {
+        [] => {}
+        [port] => {
+            logline(log, &format!("==> Port {port}, as the image says"));
+            let noted = crate::appconfig::Derived {
+                port: Some(*port),
+                ..Default::default()
+            };
+            let text = serde_json::to_string(&noted).map_err(es)?;
+            std::fs::write(st.derived_path(dep_id), text).map_err(es)?;
+        }
+        several => {
+            let list: Vec<String> = several.iter().map(u16::to_string).collect();
+            logline(
+                log,
+                &format!(
+                    "==> Note: the image names several ports ({}). The app is expected on 8080; to choose another: freeway set --port N",
+                    list.join(", ")
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+const NO_VOLUME: &str = "but the service has no volume";
+
+/// What a deploy log says about data that the next deploy will not have.
+fn no_volume_note(folders: &str, first: &str) -> String {
+    format!(
+        "==> Note: this app keeps data in {folders} {NO_VOLUME}, so that data is lost at the next deploy. To keep it: freeway set --volume {first}"
+    )
 }
 
 /// How long a replaced version may take to finish what it is answering.
@@ -1269,7 +1331,7 @@ async fn stop_retiring(st: &AppState, service_id: &str, env_id: Option<&str>) {
         .map(|(id, _)| id.clone())
         .collect();
     for id in ids {
-        st.runtime.stop(&id).await;
+        st.runtime.discard(&id).await;
     }
 }
 
@@ -1409,13 +1471,14 @@ pub async fn stop_service(st: &AppState, service_id: &str, env_id: Option<&str>)
         let _ = st.db.set_status(&dep.id, "removed", None);
         st.rebuild_routes();
         // Data that is being deleted needs no saving.
-        if keeps_data(st, service_id)
-            && !st.is_leaving(service_id)
-            && !st.is_leaving(&dep.environment_id)
-        {
-            halt(st, &dep.id).await;
+        if st.is_leaving(service_id) || st.is_leaving(&dep.environment_id) {
+            discard_copies(st, &dep.id).await;
+        } else {
+            if keeps_data(st, service_id) {
+                halt(st, &dep.id).await;
+            }
+            stop_copies(st, &dep.id).await;
         }
-        stop_copies(st, &dep.id).await;
         logline(&st.log_path(&dep.id), "==> Stopped");
     }
     st.rebuild_routes();

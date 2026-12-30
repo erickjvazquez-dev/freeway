@@ -217,6 +217,28 @@ fn run_of(line: &str) -> Option<String> {
     line.starts_with("true ").then(|| line.to_string())
 }
 
+/// The names in one of an image's lists (volumes, ports), which the engine
+/// prints as a map with empty values, or `null`.
+fn names_of(json: &str) -> Vec<String> {
+    let listed: Option<std::collections::BTreeMap<String, serde_json::Value>> =
+        serde_json::from_str(json).unwrap_or_default();
+    listed.unwrap_or_default().into_keys().collect()
+}
+
+/// The TCP ports in an image's port list, such as `{"5432/tcp":{}}` or `null`.
+fn tcp_ports_of(json: &str) -> Vec<u16> {
+    let mut ports: Vec<u16> = names_of(json)
+        .iter()
+        .filter_map(|p| match p.split_once('/') {
+            Some((port, "tcp")) => port.parse().ok(),
+            Some(_) => None,
+            None => p.parse().ok(),
+        })
+        .collect();
+    ports.sort_unstable();
+    ports
+}
+
 /// Whether an app was up all the time from `before` to `after`. The engine
 /// calls a container running while it waits to start it again; it is not up.
 pub fn same_run(before: &str, after: Option<&str>) -> bool {
@@ -822,7 +844,7 @@ impl Runtime {
         if ran.is_err() {
             // Out of time, or stopped: the client was stopped, the container may not have been.
             let _ = Command::new(&self.cli)
-                .args(["rm", "-f", &name])
+                .args(["rm", "-f", "-v", &name])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -932,10 +954,75 @@ impl Runtime {
         Ok(())
     }
 
+    /// Stop an app at once and remove its container. An image can declare
+    /// folders of its own that get an unnamed volume. Those go too if the
+    /// service has a volume, as its owner has said where the data is. If it
+    /// has none they are left: they may hold the only copy of something.
     pub async fn stop(&self, dep_id: &str) {
+        let all = self.docker && {
+            let mounts = self
+                .inspected(
+                    "{{range .Mounts}}{{.Name}} {{end}}",
+                    &container_name(dep_id),
+                )
+                .await;
+            mounts
+                .split_whitespace()
+                .any(|name| is_ours("volume", name))
+        };
+        self.end_app(dep_id, all).await;
+    }
+
+    /// Stop an app whose service is being deleted, with its data.
+    pub async fn discard(&self, dep_id: &str) {
+        self.end_app(dep_id, true).await;
+    }
+
+    /// What the engine says about something, or nothing if it cannot say.
+    async fn inspected(&self, format: &str, what: &str) -> String {
+        let out = Command::new(&self.cli)
+            .args(["inspect", "-f", format, what])
+            .stdin(Stdio::null())
+            .output()
+            .await;
+        out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    }
+
+    /// The folders an image says it keeps data in.
+    pub async fn declared_volumes(&self, image: &str) -> Vec<String> {
+        if !self.docker {
+            return Vec::new();
+        }
+        names_of(&self.inspected("{{json .Config.Volumes}}", image).await)
+    }
+
+    /// The TCP ports an image says its app listens on. The image is fetched
+    /// first if it is not on this machine.
+    pub async fn exposed_ports(&self, image: &str, log: &Path) -> Result<Vec<u16>, String> {
+        let format = "{{json .Config.ExposedPorts}}";
+        let mut said = self.inspected(format, image).await;
+        if said.trim().is_empty() {
+            logline(log, &format!("==> Fetching {image}"));
+            let mut c = Command::new(&self.cli);
+            c.args(["pull", "--quiet", image]);
+            self.run_logged(c, log, "fetching the image", Duration::from_secs(900))
+                .await?;
+            said = self.inspected(format, image).await;
+        }
+        Ok(tcp_ports_of(&said))
+    }
+
+    async fn end_app(&self, dep_id: &str, unnamed_volumes: bool) {
         if self.docker {
-            let _ = Command::new(&self.cli)
-                .args(["rm", "-f", &container_name(dep_id)])
+            let mut c = Command::new(&self.cli);
+            c.args(["rm", "-f"]);
+            if unnamed_volumes {
+                // Only the unnamed ones: a volume with a name stays.
+                c.arg("-v");
+            }
+            let _ = c
+                .arg(container_name(dep_id))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1284,6 +1371,28 @@ async fn end(mut proc: Proc) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_folders_an_image_keeps_data_in_are_read() {
+        assert_eq!(
+            names_of("{\"/data/db\":{},\"/data/configdb\":{}}\n"),
+            ["/data/configdb", "/data/db"]
+        );
+        for none in ["null\n", "{}", "", "not json"] {
+            assert!(names_of(none).is_empty(), "{none}");
+        }
+    }
+
+    #[test]
+    fn the_tcp_ports_an_image_names_are_read() {
+        assert_eq!(tcp_ports_of("{\"6379/tcp\":{}}\n"), [6379]);
+        assert_eq!(
+            tcp_ports_of("{\"33060/tcp\":{},\"3306/tcp\":{},\"53/udp\":{}}"),
+            [3306, 33060]
+        );
+        assert!(tcp_ports_of("null").is_empty());
+        assert!(tcp_ports_of("{\"99999/tcp\":{},\"x/tcp\":{}}").is_empty());
+    }
 
     #[test]
     fn an_app_that_was_started_again_in_between_was_not_up_all_the_time() {

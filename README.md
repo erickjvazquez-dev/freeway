@@ -13,7 +13,7 @@ and the command-line client. It stores everything in one SQLite file.
 
 - **Deploy a folder** with `freeway up`. freeway works out how to build and start
   Node, Python, Rust, Go and static sites; a `Dockerfile` or `Procfile` overrides that.
-- **Deploy an image or a git repository** as a service (`freeway add db --image postgres:16`).
+- **Deploy an image or a git repository** as a service (`freeway add web --image nginx:1`). The port is the one the image names; with several, or none, `--port` says which.
 - **No-downtime deploys.** The new version must start answering before traffic
   moves to it. If it never does, the old version keeps serving. The version
   that is replaced gets up to 30 seconds to finish the requests it is
@@ -29,7 +29,7 @@ and the command-line client. It stores everything in one SQLite file.
 - **Volumes**, **deploy logs**, **rollback** to an earlier build.
 - **Deploy on push**: a service created from a repository is deployed again when its branch gets a new commit. The server checks every minute (`--repo-poll`), so it works on a machine the git host cannot reach. With `watchPatterns` in `railway.toml`, a commit that changes none of those paths is skipped. For a deploy the moment you push, `freeway webhook` prints an address and a secret to add as a webhook on GitHub; the server must be reachable from GitHub for that. A push notice is accepted only with a valid signature (HMAC-SHA256), and its contents are not trusted: it only makes the server check the repository at once.
 - **Builds survive a flaky network**: an image build that fails on a network error (a dropped download, a registry rate limit) is tried again twice; a build that fails because the app is broken is not.
-- **Data that would be lost is pointed out**: if an app's Dockerfile declares a data folder and the service has no volume, the deploy log says so and gives the command to add one.
+- **Data that would be lost is pointed out**: if an app's Dockerfile or image declares a data folder and the service has no volume, the deploy log says so and gives the command to add one.
 - **Automatic HTTPS**: `freeway server --tls-addr 0.0.0.0:443 --proxy-addr 0.0.0.0:80 --acme letsencrypt` gets a certificate for every name an app is served at and renews it in the last third of its life. The name must point at the server and port 80 must reach it (the HTTP-01 check). `--acme` also takes `letsencrypt-staging` or the address of any ACME directory; `--acme-ca-file` trusts a private one. A name that fails is tried again an hour later. Once a name has a certificate, plain-HTTP requests for it are sent on to HTTPS (`--keep-http` turns that off), and `freeway status` and `freeway domain` show its `https://` address.
 - **Or your own certificates**: put `<host>.crt` (certificate chain) and `<host>.key` in `<data-dir>/certs`; `_.example.com.crt` covers every name one level under `example.com`. A replaced pair is picked up without a restart.
 - **Limits and usage**: `freeway set --memory 512 --cpus 1` caps what a service may use (containers only; swap is capped with memory, so the limit is a real one), and `freeway stats` shows what it is using against that limit, with the network and disk traffic since it started.

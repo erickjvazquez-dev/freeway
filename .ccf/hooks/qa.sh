@@ -399,6 +399,12 @@ wait "$broken"
 said="$(kept "get v")"
 [ "$said" = 42 ] && echo "  ok   and the version before it is back with its data" || { echo "  FAIL after a failed deploy redis said: $said"; tail -5 "$WORK/store3.log"; fails=$((fails + 1)); }
 
+echo "QA: an image that keeps data, without a volume"
+(cd "$WORK/site" && "$FREEWAY" add plain --image redis:7 >"$WORK/plain.log" 2>&1) || { fails=$((fails + 1)); tail -5 "$WORK/plain.log"; }
+grep -q "keeps data in /data but the service has no volume" "$WORK/plain.log" && echo "  ok   the deploy log says the data is not kept" || { echo "  FAIL no note about the data"; tail -5 "$WORK/plain.log"; fails=$((fails + 1)); }
+unnamed="$(docker ps -q --filter label=freeway=1 --filter ancestor=redis:7 | xargs docker inspect --format '{{range .Mounts}}{{.Name}}{{"\n"}}{{end}}' | grep -E '^[0-9a-f]{64}$' | sort)"
+[ -n "$unnamed" ] || { echo "  FAIL the image has no unnamed volume, so the check below shows nothing"; fails=$((fails + 1)); }
+
 echo "QA: a request in progress during a deploy"
 curl -s --max-time 30 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/slow" >"$WORK/slow.txt" & slow=$!
 sleep 0.5
@@ -417,6 +423,9 @@ done
 [ "$left" = "images $images_before volumes $volumes_before networks $networks_before containers $containers_before" ] \
   && echo "  ok   deleting the project removes its images, volumes, networks and containers" \
   || { echo "  FAIL after the delete: $left; before the run: images $images_before volumes $volumes_before networks $networks_before containers $containers_before"; fails=$((fails + 1)); }
+
+left="$(docker volume ls -q | grep -cxF "${unnamed:-none}")"
+[ "$left" = 0 ] && echo "  ok   and its unnamed volume" || { echo "  FAIL $left unnamed volume(s) left after the delete"; fails=$((fails + 1)); }
 
 dashboard_result || fails=$((fails + 1))
 wait "$ACME" || fails=$((fails + 1))
