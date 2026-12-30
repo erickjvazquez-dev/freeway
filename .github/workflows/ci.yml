@@ -42,6 +42,11 @@ jobs:
         with:
           node-version: 22
       - run: ./.ccf/hooks/qa.sh
+      # The unit that `server --print-unit` prints, under the runner's own
+      # systemd: the server is killed and restarted with an app deployed.
+      - run: ./.ccf/hooks/unit-qa.sh
+        env:
+          UNIT_QA_REQUIRE: "1"
 
   audit:
     runs-on: ubuntu-latest
