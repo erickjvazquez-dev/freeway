@@ -600,7 +600,7 @@ fn random_secret() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-const TEMPLATES: &str = "postgres, mysql, mongodb and redis";
+const TEMPLATES: &str = "postgres, mysql, mongodb, redis and s3";
 
 /// What a template sets up.
 struct Database {
@@ -675,6 +675,25 @@ fn database(template: &str, host: &str, secret: impl Fn() -> String) -> Option<D
                 ("REDIS_PASSWORD", pw),
             ],
         ),
+        // Files over the S3 protocol, kept as plain files. What is known about
+        // each one goes in a folder beside them and not in file attributes,
+        // which a backup would lose. A bucket's name cannot start with a dot,
+        // so none is hidden by the health check.
+        "s3" => (
+            "versity/versitygw:v1.12.0",
+            7070,
+            "/data",
+            Some(
+                "mkdir -p /data/objects /data/about && chown nobody /data/objects /data/about \
+                 && exec su -s /bin/sh nobody -c 'exec versitygw --port :7070 --health /.health \
+                 posix --sidecar /data/about /data/objects'",
+            ),
+            vec![
+                ("S3_URL", format!("http://{host}:7070")),
+                ("ROOT_ACCESS_KEY_ID", "app".into()),
+                ("ROOT_SECRET_ACCESS_KEY", pw),
+            ],
+        ),
         _ => return None,
     };
     Some(Database {
@@ -702,6 +721,9 @@ pub fn add(
             input.image = Some(t.image.into());
             input.port = Some(t.port);
             input.volume_path = Some(t.volume.into());
+            if wanted == "s3" {
+                input.healthcheck_path = Some("/.health".into());
+            }
             if let Some(start) = t.start {
                 input.start_command = Some(start.into());
             }
@@ -1749,8 +1771,10 @@ pub fn environment(name: Option<String>) -> Result<()> {
 pub fn delete(ctx: &Ctx, whole_project: bool, yes: bool) -> Result<()> {
     let what = if whole_project {
         "the whole project and all of its services"
-    } else {
+    } else if read_link()?.service == ctx.link.service {
         "the linked service"
+    } else {
+        "the service named with -s"
     };
     if !yes {
         bail!("this deletes {what}, including its deployments and variables. Run it again with --yes to confirm.");
@@ -1764,9 +1788,12 @@ pub fn delete(ctx: &Ctx, whole_project: bool, yes: bool) -> Result<()> {
         let _: Value = ctx
             .client
             .delete(&format!("/services/{}", ctx.service()?))?;
-        let mut link = ctx.link.clone();
-        link.service = None;
-        write_link(&link)?;
+        // With `-s` it can be another one than this folder's own.
+        let mut link = read_link()?;
+        if link.service == ctx.link.service {
+            link.service = None;
+            write_link(&link)?;
+        }
     }
     say!("Deleted.");
     Ok(())
@@ -1809,12 +1836,16 @@ mod tests {
                 .map(|(_, v)| v)
                 .collect();
             assert_eq!(urls.len(), 1, "{name}");
-            let at = format!(":secret1@db:{}", t.port);
+            // An S3 client is given the keys by themselves.
+            let (at, key) = match name {
+                "s3" => (format!("//db:{}", t.port), "SECRET_ACCESS_KEY"),
+                _ => (format!(":secret1@db:{}", t.port), "PASSWORD"),
+            };
             assert!(urls[0].contains(&at), "{name}: {}", urls[0]);
             assert!(
                 t.vars
                     .iter()
-                    .any(|(k, v)| k.ends_with("PASSWORD") && v == "secret1"),
+                    .any(|(k, v)| k.ends_with(key) && v == "secret1"),
                 "{name}"
             );
             assert!(t.image.contains(':'), "{name} names no version");

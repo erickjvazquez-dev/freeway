@@ -83,7 +83,7 @@ From my knowledge of Railway, not checked against its current documentation. "Ye
 | Deploy logs | Yes: followed live from the CLI across deployments and in the dashboard; `freeway logs --grep TEXT [-i]` shows only the lines with a text and the dashboard has a search box over the log (plain text, one deployment at a time) |
 | Private networking between services | Yes on docker (network alias) |
 | Config in the repository (railway.toml) | Partly: health check only |
-| Database templates | Yes: postgres, mysql, mongodb, redis |
+| Database templates | Yes: postgres, mysql, mongodb, redis, s3 |
 | Custom domains | Yes |
 | Automatic HTTPS for app domains | Yes: certificates from Let's Encrypt or any ACME authority, renewed automatically (`--acme`); tested against a test authority, not yet against Let's Encrypt itself. HTTP is redirected to HTTPS once a name has a certificate. No wildcard certificates (needs DNS-01) |
 | Deploy on git push (GitHub) | Partly: the server checks each repository every minute and deploys a new commit; and `freeway webhook` gives a signed endpoint for instant deploys (GitHub signature format only) |
@@ -119,7 +119,8 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [x] A replaced version was ended with a kill, so requests it was still answering were cut off. It now gets up to 30 s to finish them (10 s for a service with a volume, whose new requests are waiting), then a signal to end and 5 s, and only then is it removed. A WebSocket that stays open is cut at the end of that time. If the server dies in between, the replaced container is removed at the next start.
 - [x] `freeway add db --image redis:7` waited two minutes and failed: without `--port` the app was expected on 8080. The port the image names is now used when there is exactly one; with several the log lists them.
 - [x] Images that declare a volume of their own left an unnamed one behind on every deploy. With a volume set on the service, or when the service is deleted, they now go with the container. A service with no volume keeps them, as they may hold the only copy of its data, and its deploy log says that the data is lost to the next deploy and how to keep it (it said so only for apps built from a Dockerfile). Those of earlier deploys stay when such a service is deleted.
-- [ ] A minio template, if its image is still maintained (not checked).
+- [x] File storage: an `s3` template with VersityGW. Not minio: its images were withdrawn and its project archived (checked 2026-12-30). What was looked at before choosing is in docs/quality.md. The version is pinned; look for a newer one now and then.
+- [x] CMD-1 A start command, and one-off commands, were given to the image's entry point as arguments, so an image whose entry point is a program ignored them or failed. They take its place now, as on Railway.
 - [x] Roles: read-only and deploy-only tokens (`freeway token create NAME --role read|deploy`). The check is one function over method and path that refuses what it does not know; the last token that may do everything cannot be revoked.
 - [x] Tokens scoped to one project: `freeway token create NAME --project P [--role R]`. Such a token sees and changes only that project, cannot make projects or manage tokens, and goes when the project is deleted. Paths with percent-encoding are refused to every limited token, so a name cannot read one way to the check and another way to the handler.
 - [x] Metrics per service (requests, status codes, CPU, memory) in the dashboard. Requests, 4xx, 5xx and answer times are counted by the proxy on both runtimes, kept a day, shown by `freeway stats`, `GET /services/{id}/requests/history` and the service page; CPU and memory are for containers only.

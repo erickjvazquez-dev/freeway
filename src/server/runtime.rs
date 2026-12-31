@@ -436,6 +436,16 @@ async fn signal_group(signal: &str, group: &str) {
         .await;
 }
 
+/// The last part of an engine's `run`: the image, and the command to run in
+/// it. That takes the place of the image's own entry point, as on Railway: one
+/// that is a program and not a script would take the command for its options.
+fn in_image(c: &mut Command, image: &str, command: Option<&str>) {
+    match command {
+        Some(command) => c.args(["--entrypoint", "sh", image, "-c", command]),
+        None => c.arg(image),
+    };
+}
+
 fn container_name(dep_id: &str) -> String {
     format!("freeway-{dep_id}")
 }
@@ -880,7 +890,7 @@ impl Runtime {
         }
         c.args(["--network", &l.network]);
         let env_file = with_settings(&mut c, &l)?;
-        c.arg(&l.artifact).args(["sh", "-c", command]);
+        in_image(&mut c, &l.artifact, Some(command));
         let ran = self
             .run_fed_until(c, &l.log, "the command", limit, stop, input)
             .await;
@@ -928,10 +938,7 @@ impl Runtime {
             &format!("127.0.0.1:{}:{}", l.host_port, l.internal_port),
         ]);
         let env_file = with_settings(&mut c, &l)?;
-        c.arg(&l.artifact);
-        if let Some(start) = &l.start {
-            c.args(["sh", "-c", start]);
-        }
+        in_image(&mut c, &l.artifact, l.start.as_deref());
         let started = self
             .run_logged(c, &l.log, "container start", Duration::from_secs(300))
             .await;
@@ -1765,6 +1772,22 @@ async fn end(mut proc: Proc) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_takes_the_place_of_the_images_entry_point() {
+        let said = |command| {
+            let mut c = Command::new("docker");
+            in_image(&mut c, "app:1", command);
+            let args = c.as_std().get_args();
+            args.map(|a| a.to_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said(None), ["app:1"]);
+        assert_eq!(
+            said(Some("run it")),
+            ["--entrypoint", "sh", "app:1", "-c", "run it"]
+        );
+    }
 
     #[test]
     fn what_was_freed_is_read_from_the_last_line() {

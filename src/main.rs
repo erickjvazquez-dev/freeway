@@ -377,7 +377,7 @@ enum Cmd {
         service: Option<String>,
     },
     /// Add a service: an image, a repository, or a template (postgres, mysql, mongodb,
-    /// redis).
+    /// redis, s3).
     Add {
         name: String,
         #[arg(long)]

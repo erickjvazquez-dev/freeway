@@ -851,7 +851,7 @@ fn the_cli_lists_links_and_adds_services() {
 
     let out = s.cli(&third, &["add", "x", "--template", "oracle"]);
     assert!(
-        printed(&out).contains("the templates are postgres, mysql, mongodb and redis"),
+        printed(&out).contains("the templates are postgres, mysql, mongodb, redis and s3"),
         "{}",
         printed(&out)
     );
@@ -933,6 +933,15 @@ fn the_cli_lists_links_and_adds_services() {
     assert!(!out.contains("Created"), "{out}");
 
     // Deleting needs --yes, then really deletes.
+    // Another service of the project: this folder stays linked to its own.
+    s.ok(&other, &["add", "spare"]);
+    let out = printed(&s.cli(&other, &["-s", "spare", "delete"]));
+    assert!(out.contains("the service named with -s"), "{out}");
+    let before = std::fs::read_to_string(other.join(".freeway.json")).unwrap();
+    s.ok(&other, &["-s", "spare", "delete", "--yes"]);
+    let after = std::fs::read_to_string(other.join(".freeway.json")).unwrap();
+    assert_eq!(before, after);
+
     let out = s.cli(&other, &["delete"]);
     assert!(
         printed(&out).contains("Run it again with --yes"),

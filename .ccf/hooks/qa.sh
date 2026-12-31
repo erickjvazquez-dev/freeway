@@ -144,6 +144,23 @@ said="$(cd "$WORK/site" && "$FREEWAY" -s cache run -- redis-cli -h cache ping 2>
 grep -q NOAUTH <<<"$said" && echo "  ok   redis refuses a client without the password" || { echo "  FAIL redis without the password said: $said"; fails=$((fails + 1)); }
 said="$(cd "$WORK/site" && "$FREEWAY" -s cache run -- 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli -h cache ping' 2>&1)"
 grep -q PONG <<<"$said" && echo "  ok   and answers one that has it" || { echo "  FAIL redis with the password said: $said"; fails=$((fails + 1)); }
+echo "QA: s3 template"
+# Its image has an entry point that is not a shell, which the start command and
+# one-off commands have to take the place of.
+(cd "$WORK/site" && "$FREEWAY" add files --template s3 >"$WORK/s3.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/s3.log"; }
+s3key="$(cd "$WORK/site" && "$FREEWAY" -s files variables | sed -n 's/^ROOT_SECRET_ACCESS_KEY=//p' | tr -d '\r')"
+s3() { local key="$1" path="$2"; shift 2; curl -s -m 20 --resolve "files.qa.localhost:$PROXY:127.0.0.1" --aws-sigv4 aws:amz:us-east-1:s3 --user "app:$key" "$@" "http://files.qa.localhost:$PROXY$path"; }
+s3 "$s3key" /photos -X PUT; s3 "$s3key" /photos/a/b.txt -X PUT -H 'content-type: text/x-mine' --data-binary first
+said="$(s3 "$s3key" /photos/a/b.txt -w ' %{http_code} %{content_type}') $(s3 wrong /photos/a/b.txt -o /dev/null -w '%{http_code}')"
+[ "$said" = "first 200 text/x-mine 403" ] && echo "  ok   a file is stored, and refused to a wrong key" || { echo "  FAIL s3 said: $said"; fails=$((fails + 1)); }
+said="$(cd "$WORK/site" && "$FREEWAY" -s files run -- 'echo one-off $((6 * 7))' 2>&1)"
+grep -q "one-off 42" <<<"$said" && echo "  ok   a one-off command runs in an image with an entry point of its own" || { echo "  FAIL one-off: $said"; fails=$((fails + 1)); }
+said="$(cd "$WORK/site" && "$FREEWAY" -s files backup 2>&1)"; id="$(sed -n 's/^Made backup \([0-9a-f]*\).*/\1/p' <<<"$said")"
+s3 "$s3key" /photos/a/b.txt -X PUT --data-binary second
+said="$(cd "$WORK/site" && "$FREEWAY" -s files backup restore "$id" 2>&1)"
+said="$(s3 "$s3key" /photos/a/b.txt -w ' %{http_code} %{content_type}')"
+[ "$said" = "first 200 text/x-mine" ] && echo "  ok   a restored file has its type as well" || { echo "  FAIL after the restore s3 said: $said"; fails=$((fails + 1)); }
+(cd "$WORK/site" && "$FREEWAY" -s files delete --yes >/dev/null 2>&1)
 # A database through a redeploy and then a deploy that cannot start. That one
 # takes the whole time limit, so it runs beside the checks below and is looked
 # at under "a deploy that fails gives the data back".

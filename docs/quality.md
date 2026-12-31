@@ -311,6 +311,23 @@ together compete for too little memory or processor.
 | 2026-12-25 | 218 | 1 (RUSTSEC-2026-0459, SQLite in `libsqlite3-sys` 0.30.1, medium) | upgraded `rusqlite` 0.32 to 0.44 |
 | 2026-12-25 | 217 | 0 | after the upgrade |
 
+## Images that templates use
+
+A template only names an image; nothing of it is in Freeway. For `s3`
+(2026-12-30) three were compared:
+
+| Image | Verdict |
+|---|---|
+| minio | not used: official images withdrawn, project archived, holes left open |
+| SeaweedFS 4 | not used: two critical advisories of 2026-11-09 (admin access without a login) name no fixed version, several other ports are open by default, and it reports usage |
+| VersityGW 1.12.0 | used: Apache-2.0, one port, no start without keys, every published advisory fixed in this version or before |
+
+Its 104 libraries and packages were looked up in the OSV database. Found: six
+advisories in Go 1.27.4 (published a day after the release; five let a client
+waste memory or processor time, one is about outgoing requests through a
+proxy), and four in BusyBox tools that no request reaches. None exposes data.
+The template runs it as `nobody`.
+
 ## Security review
 
 An independent review of the whole codebase by a separate Claude agent
