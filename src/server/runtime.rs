@@ -2814,8 +2814,9 @@ mod tests {
             "i=0; while [ $i -lt 4000 ]; do echo line-$i-0123456789012345678901234567890123456789; i=$((i+1)); done"
         };
         // The command prints about 200 KiB and must still finish: output past the cap is read and dropped.
+        // The time only ends a hang: with the processor full, 60 s was once too short.
         runtime(4096)
-            .run_logged(shell(noisy), &log, "noisy step", Duration::from_secs(60))
+            .run_logged(shell(noisy), &log, "noisy step", Duration::from_secs(300))
             .await
             .unwrap();
         let text = std::fs::read_to_string(&log).unwrap();

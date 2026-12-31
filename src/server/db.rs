@@ -43,6 +43,9 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// How many of a project's activities are kept.
+const ACTIVITY_KEPT: u32 = 5000;
+
 pub fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
 }
@@ -103,6 +106,10 @@ CREATE TABLE IF NOT EXISTS requests(
   at INTEGER NOT NULL, requests INTEGER NOT NULL, client_errors INTEGER NOT NULL,
   server_errors INTEGER NOT NULL, total_us INTEGER NOT NULL, slowest_us INTEGER NOT NULL,
   times TEXT);
+CREATE TABLE IF NOT EXISTS activity(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, who TEXT NOT NULL,
+  what TEXT NOT NULL, project_id TEXT, project TEXT, outcome TEXT);
+CREATE INDEX IF NOT EXISTS activity_by_project ON activity(project_id, id);
 CREATE INDEX IF NOT EXISTS requests_by_service ON requests(service_id, environment_id, at);
 CREATE TABLE IF NOT EXISTS copies(
   deployment_id TEXT NOT NULL REFERENCES deployments(id) ON DELETE CASCADE,
@@ -471,14 +478,76 @@ impl Db {
         self.token_role(hash).is_some()
     }
 
-    /// The role of the token with this hash and the project it is limited
-    /// to, if there is such a token.
-    pub fn token_grant(&self, hash: &str) -> Option<(String, Option<String>)> {
+    /// The role of the token with this hash, the project it is limited to and
+    /// its name, if there is such a token.
+    pub fn token_grant(&self, hash: &str) -> Option<(String, Option<String>, String)> {
         self.c()
             .query_row(
-                "SELECT role, project_id FROM tokens WHERE hash=?",
+                "SELECT role, project_id, name FROM tokens WHERE hash=?",
                 [hash],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Note something that was done. The project is kept by id and by name, so
+    /// that this outlives it. Each project has its own share of the space: what
+    /// is done in one cannot push out what is known of another.
+    pub fn add_activity(&self, entry: &Activity, project_id: Option<&str>) -> R<()> {
+        let c = self.c();
+        c.execute(
+            "INSERT INTO activity(at,who,what,project_id,project,outcome) VALUES(?,?,?,?,?,?)",
+            params![
+                entry.at,
+                entry.who,
+                entry.what,
+                project_id,
+                entry.project,
+                entry.outcome
+            ],
+        )?;
+        c.execute(
+            "DELETE FROM activity WHERE project_id IS ?1 AND id <=
+             (SELECT id FROM activity WHERE project_id IS ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+            params![project_id, ACTIVITY_KEPT],
+        )?;
+        Ok(())
+    }
+
+    /// What was done in one project, or everywhere, newest first.
+    pub fn activity(&self, project_id: Option<&str>, limit: u32) -> R<Vec<Activity>> {
+        self.list(
+            "SELECT at,who,what,project,outcome FROM activity
+             WHERE ?1 IS NULL OR project_id=?1 ORDER BY id DESC LIMIT ?2",
+            params![project_id, limit],
+            |r| {
+                Ok(Activity {
+                    at: r.get(0)?,
+                    who: r.get(1)?,
+                    what: r.get(2)?,
+                    project: r.get(3)?,
+                    outcome: r.get(4)?,
+                })
+            },
+        )
+    }
+
+    /// The service a custom domain, a schedule or a backup belongs to.
+    pub fn service_of(&self, table: &str, id: &str) -> Option<String> {
+        let table = match table {
+            "domains" => "domains",
+            "crons" => "crons",
+            "backups" => "backups",
+            _ => return None,
+        };
+        self.c()
+            .query_row(
+                // sql-ok: the table is one of the constants above
+                &format!("SELECT service_id FROM {table} WHERE id=?"),
+                [id],
+                |r| r.get(0),
             )
             .optional()
             .ok()
@@ -1723,9 +1792,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             db.token_grant("hash-shop"),
-            Some(("admin".into(), Some(proj.id.clone())))
+            Some(("admin".into(), Some(proj.id.clone()), "shop-admin".into()))
         );
-        assert_eq!(db.token_grant("hash-two"), Some(("admin".into(), None)));
+        assert_eq!(
+            db.token_grant("hash-two"),
+            Some(("admin".into(), None, "laptop".into()))
+        );
         assert_eq!(db.token_grant("hash-nobody"), None);
         let listed = db.tokens().unwrap();
         let shown = listed.iter().find(|t| t.id == scoped).unwrap();
@@ -1737,6 +1809,33 @@ mod tests {
             .insert_token_for("shop-admin", "hash-shop", "admin", None)
             .unwrap();
         assert_eq!(db.revoke_token(&again).unwrap(), Some(true));
+        // What was done in a project outlives it, and one project's activity
+        // pushes out only its own.
+        let note = |what: &str, project: Option<&str>| {
+            let entry = Activity {
+                at: 1,
+                who: "laptop".into(),
+                what: what.into(),
+                project: project.map(str::to_string),
+                outcome: None,
+            };
+            db.add_activity(&entry, project).unwrap();
+        };
+        note("first", Some("gone"));
+        note("server", None);
+        db.c().execute_batch("BEGIN").unwrap();
+        for n in 0..=ACTIVITY_KEPT {
+            note(&n.to_string(), Some("busy"));
+        }
+        db.c().execute_batch("COMMIT").unwrap();
+        let busy = db.activity(Some("busy"), u32::MAX).unwrap();
+        assert_eq!(busy.len() as u32, ACTIVITY_KEPT);
+        assert_eq!(busy[0].what, ACTIVITY_KEPT.to_string());
+        assert_eq!(busy.last().unwrap().what, "1");
+        assert_eq!(db.activity(Some("gone"), 9).unwrap().len(), 1);
+        let all = db.activity(None, u32::MAX).unwrap();
+        assert_eq!(all.len() as u32, ACTIVITY_KEPT + 2);
+        assert_eq!(all.last().unwrap().what, "first");
         // Opened again: the column is there and is not added twice.
         drop(db);
         let db = Db::open(&path, cipher(1)).unwrap();

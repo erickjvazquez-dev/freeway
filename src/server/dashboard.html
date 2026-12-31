@@ -83,10 +83,12 @@ async function ask(method, path, body) {
     body: body && !file ? JSON.stringify(body) : body,
   });
   if (res.status === 401) { signOut(); throw new Error("That token was not accepted."); }
-  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "Request failed (" + res.status + ")");
+  if (!res.ok) throw Object.assign(new Error((await res.json().catch(() => ({}))).error || "Request failed (" + res.status + ")"), { status: res.status });
   return res;
 }
 async function api(method, path, body) { return (await ask(method, path, body)).json().catch(() => ({})); }
+// What this token may not see is null, and the rest of the page is still shown.
+const ifAllowed = (asked) => asked.catch((e) => { if (e.status === 403) return null; throw e; });
 const q = () => "?environment=" + encodeURIComponent(envName);
 function act(fn) { return async (ev) => { ev && ev.preventDefault && ev.preventDefault(); fail(); try { await fn(ev); } catch (e) { fail(e); } }; }
 function pill(status) { return el("span", { class: "pill " + (status || "none") }, status || "not deployed"); }
@@ -367,11 +369,13 @@ async function projectView(id) {
       location.hash = "#/s/" + s.id;
     }) }, name, src, el("button", { class: "btn" }, "Add")),
     await sharedCard(d.project.id),
-    alertsCard(d.project.id));
+    alertsCard(d.project.id),
+    await activityCard(d.project.id));
 }
 
 async function sharedCard(id) {
-  const at = "/projects/" + id + "/variables" + q(), vars = await api("GET", at);
+  const at = "/projects/" + id + "/variables" + q(), vars = await ifAllowed(api("GET", at));
+  if (!vars) return [];
   const k = el("input", { placeholder: "KEY", required: true, "aria-label": "Shared variable name" }), v = el("input", { placeholder: "value", class: "grow", "aria-label": "Shared variable value" });
   return [el("h2", null, "Shared variables"), el("div", { class: "card", id: "shared" },
     el("table", null, Object.entries(vars).map(([key, val]) => el("tr", null,
@@ -382,10 +386,19 @@ async function sharedCard(id) {
     el("p", { class: "dim" }, "Any service in this environment can use one as ${{shared.KEY}} in its own variables. Changes apply on its next deploy."))];
 }
 
+async function activityCard(id) {
+  const done = await ifAllowed(api("GET", "/projects/" + id + "/activity?limit=20"));
+  if (!done) return [];
+  return [el("h2", null, "Activity"), el("div", { class: "card", id: "activity" },
+    done.length ? el("table", { class: "lines" }, done.map((a) => el("tr", null,
+      el("td", { class: "dim" }, when(a.at)), el("td", null, a.who + " " + a.what + (a.outcome ? " (" + a.outcome + ")" : ""))))) :
+      el("p", { class: "dim" }, "Nothing has been noted yet."))];
+}
+
 async function serviceView(id) {
   const s = await api("GET", "/services/" + id + q());
   const [vars, deps, proj, usage, asked, built] = await Promise.all([
-    api("GET", "/services/" + id + "/variables" + q()),
+    ifAllowed(api("GET", "/services/" + id + "/variables" + q())),
     api("GET", "/services/" + id + "/deployments" + q()),
     api("GET", "/projects/" + s.service.project_id + q()),
     api("GET", "/services/" + id + "/usage/history" + q()).catch(() => []),
@@ -438,7 +451,7 @@ async function serviceView(id) {
     requestsCard(asked),
     usageCard(usage),
     el("h2", null, "Variables"),
-    el("div", { class: "card" },
+    !vars ? el("p", { class: "dim" }, "This token may not see variables.") : el("div", { class: "card" },
       el("table", null, Object.entries(vars).map(([key, val]) => el("tr", null,
         el("td", null, el("code", null, key)), el("td", null, el("code", null, val)),
         el("td", { style: "width:4rem;text-align:right" }, el("button", { class: "link", onclick: act(async () => { await api("PUT", "/services/" + id + "/variables" + q(), { unset: [key] }); route(); }) }, "Remove"))))),

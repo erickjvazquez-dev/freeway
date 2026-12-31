@@ -560,6 +560,15 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<AlertsCmd>,
     },
+    /// Show who did what in the project: the token's name, newest first.
+    Activity {
+        /// Every project of the server, also deleted ones, and its tokens.
+        #[arg(long)]
+        all: bool,
+        /// How many to show, 1000 at most.
+        #[arg(long, default_value_t = 30)]
+        limit: u32,
+    },
     /// Show the last hour's requests and what the linked service is using right now.
     Stats,
     /// Stop the linked service.
@@ -694,6 +703,8 @@ fn main() {
             Some(BackupCmd::Upload { file }) => cli::backup_upload(&c, file),
             Some(BackupCmd::Remove { id }) => cli::backup_remove(&c, id),
         }),
+        Cmd::Activity { all: true, limit } => cli::activity_everywhere(limit),
+        Cmd::Activity { limit, .. } => ctx().and_then(|c| cli::activity(&c, limit)),
         Cmd::Alerts { cmd } => ctx().and_then(|c| match cmd {
             None => cli::alerts_show(&c),
             Some(AlertsCmd::Set { url }) => cli::alerts_set(&c, url),

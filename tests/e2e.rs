@@ -1266,6 +1266,30 @@ fn tokens_can_be_created_listed_and_revoked() {
         .status
         .success());
 
+    // Who did it is on record, and not what the tokens are.
+    let done = s.ok(&root, &["activity", "--all"]);
+    assert!(
+        done.contains("admin          created the token ci"),
+        "{done}"
+    );
+    assert!(
+        done.contains("admin          revoked the token ci"),
+        "{done}"
+    );
+    assert!(!done.contains("freeway_"), "{done}");
+    let one = s.ok(&root, &["activity", "--all", "--limit", "1"]);
+    assert_eq!(one.lines().count(), 1, "{one}");
+    let app = s.app("noted", &[("index.html", "hi")]);
+    s.ok(&app, &["init", "noted"]);
+    s.ok(&app, &["up"]);
+    let done = s.ok(&app, &["activity"]);
+    let last = done.lines().next().unwrap();
+    assert!(
+        last.contains("admin") && last.contains("deployed noted"),
+        "{done}"
+    );
+    assert!(!done.contains("token"), "only this project's: {done}");
+
     // The admin token can be replaced: make another, then revoke the admin one.
     let out = s.ok(&root, &["token", "create", "laptop"]);
     let laptop = out

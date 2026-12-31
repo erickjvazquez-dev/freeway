@@ -429,9 +429,24 @@ for _ in $(seq 1 60); do
   curl -s --max-time 5 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/health" | grep -q "^ok$" && { back=1; break; }
 done
 [ "$back" = "1" ] && echo "  ok   the engine started it again" || { echo "  FAIL the crashed container did not come back"; fails=$((fails + 1)); }
-sleep 3
+# The copying asks the engine a few things first, which takes longer on a busy
+# machine. Late is fine and the time is printed; missing is not.
+back_at=$(date +%s)
+for _ in $(seq 1 40); do
+  boots="$(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null | grep -c "^boot ")"
+  [ "$boots" -gt "$boots_before" ] && break
+  sleep 1
+done
+# Not twice either: what is copied late must not be copied again.
+sleep 2
 boots="$(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null | grep -c "^boot ")"
-[ "$boots" = "$((boots_before + 1))" ] && echo "  ok   output after the restart is in the logs" || { echo "  FAIL wanted $((boots_before + 1)) boot lines in the logs, found $boots"; (cd "$WORK/api" && "$FREEWAY" logs | tail -8); fails=$((fails + 1)); }
+echo "       (the output was there after about $(( $(date +%s) - back_at - 2 )) s)"
+[ "$boots" = "$((boots_before + 1))" ] && echo "  ok   output after the restart is in the logs" || {
+  echo "  FAIL wanted $((boots_before + 1)) boot lines in the logs, found $boots"; fails=$((fails + 1))
+  (cd "$WORK/api" && "$FREEWAY" logs | tail -8)
+  echo "--- the engine's own copy:"; docker logs --timestamps --tail 12 "$api_container" 2>&1
+  docker inspect "$api_container" --format 'finished {{.State.FinishedAt}} started {{.State.StartedAt}} restarts {{.RestartCount}}'
+}
 
 echo "QA: a container that keeps crashing"
 state=""

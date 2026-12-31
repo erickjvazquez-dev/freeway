@@ -1544,6 +1544,40 @@ pub fn alerts_test(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// What was done in the linked project, and with which token.
+pub fn activity(ctx: &Ctx, limit: u32) -> Result<()> {
+    let path = format!("/projects/{}/activity?limit={limit}", ctx.link.project);
+    show_activity(&ctx.client.get::<Vec<_>>(&path)?, false)
+}
+
+/// The same for every project of the server, also those deleted since.
+pub fn activity_everywhere(limit: u32) -> Result<()> {
+    let path = format!("/activity?limit={limit}");
+    show_activity(&Client::load()?.get::<Vec<_>>(&path)?, true)
+}
+
+fn show_activity(done: &[crate::model::Activity], everywhere: bool) -> Result<()> {
+    if done.is_empty() {
+        say!("Nothing has been noted yet.");
+    }
+    let now = crate::server::db::now();
+    for act in done {
+        let project = match (&act.project, everywhere) {
+            (Some(name), true) => format!("{name}: "),
+            _ => String::new(),
+        };
+        let outcome = act.outcome.as_ref().map(|how| format!(" ({how})"));
+        say!(
+            "{:<12} {:<14} {project}{}{}",
+            format!("{} ago", ago(now - act.at)),
+            act.who,
+            act.what,
+            outcome.unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 pub fn cron_remove(ctx: &Ctx, id: String) -> Result<()> {
     let _: Value = ctx.client.delete(&format!("/crons/{id}"))?;
     say!("Removed.");

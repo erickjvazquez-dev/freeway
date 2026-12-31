@@ -154,22 +154,33 @@ async fn auth(State(st): St, req: Request, next: Next) -> Response {
         .and_then(|h| h.strip_prefix("Bearer "));
     // Tokens are looked up by hash, so the comparison leaks nothing about a near miss.
     match token.and_then(|t| st.db.token_grant(&hash_token(t))) {
-        Some((role, _)) if !may(&role, req.method(), req.uri().path()) => ApiError(
+        Some((role, ..)) if !may(&role, req.method(), req.uri().path()) => ApiError(
             StatusCode::FORBIDDEN,
             format!("this token ({role}) may not do that; it takes a token that may do everything"),
         )
         .into_response(),
-        Some((_, Some(project))) if !within(&st, &project, req.method(), req.uri().path()) => {
+        Some((_, Some(project), _)) if !within(&st, &project, req.method(), req.uri().path()) => {
             ApiError(
                 StatusCode::FORBIDDEN,
                 "this token is for one project only, and that is outside it".into(),
             )
             .into_response()
         }
-        Some((_, project)) => {
+        Some((_, project, who)) => {
             let mut req = req;
             req.extensions_mut().insert(Scope(project));
-            next.run(req).await
+            // Worked out first: what is deleted cannot be named afterwards.
+            match act_of(&st, req.method(), req.uri()) {
+                None => next.run(req).await,
+                Some(act) => {
+                    let noting = Noting {
+                        st: st.clone(),
+                        who,
+                        act: Some(act),
+                    };
+                    noting.finish(next.run(req).await).await
+                }
+            }
         }
         None => {
             if let Some(ip) = ip {
@@ -180,13 +191,230 @@ async fn auth(State(st): St, req: Request, next: Next) -> Response {
     }
 }
 
+/// What a request does, in words, and to which project.
+#[derive(Debug)]
+struct Act {
+    what: String,
+    project: Option<Project>,
+    /// It makes something, whose name is in the answer.
+    makes: bool,
+}
+
+/// What a request will have done if it succeeds; none for one that only
+/// looks. Variables' names and values are never part of it, nor are commands:
+/// either can hold a secret.
+fn act_of(st: &AppState, method: &axum::http::Method, uri: &axum::http::Uri) -> Option<Act> {
+    let path = uri.path();
+    let path = path.strip_prefix("/api/v1").unwrap_or(path);
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let looks = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
+    // A backup taken away is all of a service's data, so that is noted. What is
+    // typed into a shell is not: that it was opened is.
+    if (looks && !matches!(parts[..], ["backups", _, "download"])) || parts[0] == "shells" {
+        return None;
+    }
+    let deployment = match parts[..] {
+        ["deployments", id, ..] => st.db.deployment(id).ok().flatten(),
+        _ => None,
+    };
+    let service_id = match parts[..] {
+        ["services", id, ..] => Some(id.to_string()),
+        ["deployments", ..] => deployment.as_ref().map(|d| d.service_id.clone()),
+        [table, id, ..] => st.db.service_of(table, id),
+        _ => None,
+    };
+    let svc = service_id.and_then(|id| st.db.service(&id).ok().flatten());
+    let project = match (&svc, &parts[..]) {
+        (Some(svc), _) => st.db.project(&svc.project_id).ok().flatten(),
+        (None, ["projects", key, ..]) => st.db.project(key).ok().flatten(),
+        _ => None,
+    };
+    let environment = match &deployment {
+        Some(d) => st
+            .db
+            .environment_by_id(&d.environment_id)
+            .ok()
+            .flatten()
+            .map(|e| e.name),
+        None => Query::<EnvQuery>::try_from_uri(uri)
+            .ok()
+            .and_then(|q| q.0.environment),
+    };
+    let mut makes = false;
+    let mut of_service = true;
+    let words = match (method.as_str(), &parts[..]) {
+        ("POST", ["services", _, "deploy" | "upload"]) => "deployed",
+        ("POST", ["deployments", _, "redeploy"]) => "deployed an earlier version of",
+        ("POST", ["services", _, "stop"]) => "stopped",
+        ("POST", ["services", _, "run"]) => "ran a command in",
+        ("POST", ["services", _, "shell"]) => "opened a shell in",
+        ("PATCH", ["services", _]) => "changed the settings of",
+        ("DELETE", ["services", _]) => "deleted the service",
+        ("PUT", ["services", _, "variables"]) => "changed the variables of",
+        ("PUT", ["services", _, "branch"]) => "changed the branch of",
+        ("POST", ["services", _, "webhook"]) => "made a webhook for",
+        ("DELETE", ["services", _, "webhook"]) => "removed the webhook of",
+        ("POST", ["services", _, "domains"]) => "added a domain to",
+        ("DELETE", ["domains", _]) => "removed a domain from",
+        ("POST", ["services", _, "crons"]) => "added a scheduled command to",
+        ("DELETE", ["crons", _]) => "removed a scheduled command from",
+        ("POST", ["services", _, "backups"]) => "backed up",
+        ("POST", ["services", _, "backups", "upload"]) => "uploaded a backup for",
+        ("PUT", ["services", _, "backups", "schedule"]) => "scheduled backups of",
+        ("DELETE", ["services", _, "backups", "schedule"]) => "ended the scheduled backups of",
+        ("POST", ["backups", _, "restore"]) => "restored a backup of",
+        ("GET" | "HEAD", ["backups", _, "download"]) => "downloaded a backup of",
+        ("DELETE", ["backups", _]) => "removed a backup of",
+        (method, parts) => {
+            of_service = false;
+            match (method, parts) {
+                ("POST", ["projects"]) => {
+                    makes = true;
+                    "created the project"
+                }
+                ("POST", ["projects", _, "services"]) => {
+                    makes = true;
+                    "added the service"
+                }
+                ("POST", ["projects", _, "environments"]) => {
+                    makes = true;
+                    "created the environment"
+                }
+                ("POST", ["tokens"]) => {
+                    makes = true;
+                    "created the token"
+                }
+                ("DELETE", ["tokens", _]) => "revoked the token",
+                ("DELETE", ["projects", _]) => "deleted the project",
+                ("PUT", ["projects", _, "variables"]) => "changed the shared variables",
+                ("PUT", ["projects", _, "alerts"]) => "set where alerts go",
+                ("DELETE", ["projects", _, "alerts"]) => "turned alerts off",
+                ("PUT", ["projects", _, "alerts", "limits"]) => "changed the alert limits",
+                ("POST", ["projects", _, "alerts", "test"]) => "sent a test alert",
+                // Something added later without words of its own is still noted.
+                _ => "changed something",
+            }
+        }
+    };
+    let mut what = words.to_string();
+    match (&parts[..], &svc) {
+        (["tokens", id], _) => {
+            let tokens = st.db.tokens().unwrap_or_default();
+            if let Some(token) = tokens.into_iter().find(|t| t.id == *id) {
+                what = format!("{what} {}", token.name);
+            }
+        }
+        (_, Some(svc)) if of_service => what = format!("{what} {}", svc.name),
+        _ => {}
+    }
+    if let Some(name) = environment.filter(|name| name != "production") {
+        what = format!("{what} in {name}");
+    }
+    Some(Act {
+        what,
+        project,
+        makes,
+    })
+}
+
+/// Notes what a request did once it is answered. If the client goes away
+/// before that, the work may be done all the same, so that is noted as well:
+/// hanging up must not be a way to stay out of the list.
+struct Noting {
+    st: Arc<AppState>,
+    who: String,
+    act: Option<Act>,
+}
+
+impl Noting {
+    async fn finish(mut self, res: Response) -> Response {
+        let status = res.status();
+        // Refused or mistaken: nothing was done.
+        if status.is_client_error() {
+            self.act = None;
+            return res;
+        }
+        let makes = self.act.as_ref().is_some_and(|act| act.makes);
+        if !makes || !status.is_success() {
+            self.note((!status.is_success()).then_some("failed"));
+            return res;
+        }
+        // Small answers of this server's own, with the new thing's name.
+        let (head, body) = res.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+            return ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the answer could not be put together".into(),
+            )
+            .into_response();
+        };
+        let made: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        if let (Some(act), Some(name)) = (&mut self.act, made["name"].as_str()) {
+            if act.what == "created the project" {
+                let id = made["id"].as_str().unwrap_or_default();
+                act.project = self.st.db.project(id).ok().flatten();
+            } else {
+                act.what = format!("{} {name}", act.what);
+            }
+        }
+        self.note(None);
+        Response::from_parts(head, bytes.into())
+    }
+
+    fn note(&mut self, outcome: Option<&str>) {
+        let Some(act) = self.act.take() else { return };
+        let entry = Activity {
+            at: db::now(),
+            who: self.who.clone(),
+            what: act.what,
+            project: act.project.as_ref().map(|p| p.name.clone()),
+            outcome: outcome.map(str::to_string),
+        };
+        let id = act.project.as_ref().map(|p| p.id.as_str());
+        if let Err(e) = self.st.db.add_activity(&entry, id) {
+            crate::warn!("could not note what {} did: {e}", entry.who);
+        }
+    }
+}
+
+impl Drop for Noting {
+    fn drop(&mut self) {
+        self.note(Some("cut off"));
+    }
+}
+
+#[derive(Deserialize)]
+struct ActivityQuery {
+    limit: Option<u32>,
+}
+
+impl ActivityQuery {
+    fn limit(&self) -> u32 {
+        self.limit.unwrap_or(50).min(1000)
+    }
+}
+
+async fn get_activity(
+    State(st): St,
+    Path(key): Path<String>,
+    Query(q): Query<ActivityQuery>,
+) -> Res<Vec<Activity>> {
+    let proj = project(&st, &key)?;
+    Ok(Json(st.db.activity(Some(&proj.id), q.limit())?))
+}
+
+async fn get_all_activity(State(st): St, Query(q): Query<ActivityQuery>) -> Res<Vec<Activity>> {
+    Ok(Json(st.db.activity(None, q.limit())?))
+}
+
 /// The roles a token can have.
 pub const ROLES: [&str; 3] = ["admin", "deploy", "read"];
 
 /// Whether a token with this role may make this request.
 ///
 /// `admin` may do everything. `read` may look, but not at variables (they
-/// hold secrets), at what is in a backup, or at the list of tokens. `deploy` may do what `read` may,
+/// hold secrets), at what is in a backup, at the list of tokens, or at who did
+/// what. `deploy` may do what `read` may,
 /// and also deploy: upload a folder, deploy again, or roll back. Anything
 /// this function does not know is refused to all but `admin`.
 pub fn may(role: &str, method: &axum::http::Method, path: &str) -> bool {
@@ -204,7 +432,11 @@ pub fn may(role: &str, method: &axum::http::Method, path: &str) -> bool {
     let looks = *method == Method::GET
         && !matches!(
             parts[..],
-            ["tokens"] | ["services" | "projects", _, "variables"] | ["backups", ..]
+            ["tokens"]
+                | ["activity"]
+                | ["projects", _, "activity"]
+                | ["services" | "projects", _, "variables"]
+                | ["backups", ..]
         );
     let deploys = *method == Method::POST
         && matches!(
@@ -2001,6 +2233,8 @@ pub fn router(st: Arc<AppState>) -> Router {
     let api = Router::new()
         .route("/tokens", get(list_tokens).post(create_token))
         .route("/tokens/{id}", delete(revoke_token))
+        .route("/activity", get(get_all_activity))
+        .route("/projects/{id}/activity", get(get_activity))
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{id}", get(get_project).delete(delete_project))
         .route("/projects/{id}/environments", post(create_environment))
@@ -2149,6 +2383,8 @@ mod tests {
             format!("/backups/{their_backup}/download"),
             format!("/api/v1/backups/{their_backup}/restore"),
             "/tokens".into(),
+            "/activity".into(),
+            "/projects/other/activity".into(),
             "/tokens/abc".into(),
             "/".into(),
             "/somethingnew/abc".into(),
@@ -2662,6 +2898,205 @@ mod tests {
             status(store_upload(chunks(&[&[0x1f, 0x8b]]), &nowhere, 10).await),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[tokio::test]
+    async fn what_is_done_is_noted_with_the_token_that_did_it() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let st = testing::state(dir.path());
+        for (name, role) in [("boss", "admin"), ("viewer", "read"), ("ci", "deploy")] {
+            st.db
+                .insert_token_as(name, &hash_token(name), role)
+                .unwrap();
+        }
+        let app = router(st.clone());
+        let ask = |token: &str, method: &str, path: &str, body: &str| {
+            let req = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1{path}"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status().as_u16();
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&body).unwrap_or_default(),
+                )
+            }
+        };
+        let made = ask("boss", "POST", "/projects", r#"{"name":"shop"}"#).await;
+        assert_eq!((made.0, &made.1["name"]), (200, &json!("shop")));
+        let svc = ask(
+            "boss",
+            "POST",
+            "/projects/shop/services",
+            r#"{"name":"web"}"#,
+        )
+        .await;
+        let id = svc.1["id"].as_str().unwrap().to_string();
+        ask(
+            "boss",
+            "POST",
+            "/projects/shop/environments",
+            r#"{"name":"staging"}"#,
+        )
+        .await;
+        let secret = r#"{"set":{"S3CRET_NAME":"s3cret-value"}}"#;
+        let vars = format!("/services/{id}/variables?environment=staging");
+        assert_eq!(ask("boss", "PUT", &vars, secret).await.0, 200);
+        assert_eq!(
+            ask("boss", "PUT", "/projects/shop/variables", secret)
+                .await
+                .0,
+            200
+        );
+        // Looking, being refused and getting it wrong do nothing, so they are not noted.
+        assert_eq!(ask("viewer", "GET", "/projects/shop", "").await.0, 200);
+        assert_eq!(ask("viewer", "PUT", &vars, secret).await.0, 403);
+        assert_eq!(
+            ask("boss", "POST", "/projects", r#"{"name":"no good!"}"#)
+                .await
+                .0,
+            400
+        );
+        let token = ask("boss", "POST", "/tokens", r#"{"name":"temp"}"#).await.1;
+        let revoke = format!("/tokens/{}", token["id"].as_str().unwrap());
+        assert_eq!(ask("boss", "DELETE", &revoke, "").await.0, 200);
+
+        let lines = |v: Value| -> Vec<String> {
+            serde_json::from_value::<Vec<Activity>>(v)
+                .unwrap()
+                .into_iter()
+                .map(|a| format!("{} {}", a.who, a.what))
+                .collect()
+        };
+        let of_shop = lines(ask("boss", "GET", "/projects/shop/activity", "").await.1);
+        assert_eq!(
+            of_shop,
+            [
+                "boss changed the shared variables",
+                "boss changed the variables of web in staging",
+                "boss created the environment staging",
+                "boss added the service web",
+                "boss created the project",
+            ]
+        );
+        assert_eq!(ask("boss", "DELETE", "/projects/shop", "").await.0, 200);
+        // The project is gone; what was done in it is not.
+        let (_, all) = ask("boss", "GET", "/activity?limit=3", "").await;
+        assert_eq!(all[0]["project"], "shop");
+        assert_eq!(
+            lines(all.clone()),
+            [
+                "boss deleted the project",
+                "boss revoked the token temp",
+                "boss created the token temp",
+            ]
+        );
+        let everything = ask("boss", "GET", "/activity", "").await.1.to_string();
+        let new_token = token["token"].as_str().unwrap();
+        for hidden in ["S3CRET_NAME", "s3cret-value", new_token] {
+            assert!(!everything.contains(hidden), "{everything}");
+        }
+        // Who did what is for tokens that may do everything.
+        for who in ["viewer", "ci"] {
+            assert_eq!(ask(who, "GET", "/activity", "").await.0, 403);
+            assert_eq!(ask(who, "GET", "/projects/shop/activity", "").await.0, 403);
+        }
+
+        // A client that hangs up, and a request that fails half-way.
+        let act = |what: &str| {
+            Some(Act {
+                what: what.into(),
+                project: None,
+                makes: false,
+            })
+        };
+        let noting = |what: &str| Noting {
+            st: st.clone(),
+            who: "boss".into(),
+            act: act(what),
+        };
+        drop(noting("hung up"));
+        let failed = StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        noting("broke").finish(failed).await;
+        let last = st.db.activity(None, 2).unwrap();
+        assert_eq!(last[0].outcome.as_deref(), Some("failed"));
+        assert_eq!(last[1].outcome.as_deref(), Some("cut off"));
+        assert_eq!((&*last[0].what, &*last[1].what), ("broke", "hung up"));
+    }
+
+    #[test]
+    fn everything_that_changes_something_has_words_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = testing::state(dir.path());
+        let proj = st.db.create_project("shop").unwrap();
+        let env = st.db.environment(&proj.id, "production").unwrap().unwrap();
+        let web = testing::service(&st, &proj.id, "web").id;
+        let dep = st
+            .db
+            .create_deployment(&web, &env.id, "upload", None)
+            .unwrap()
+            .id;
+        let domain = st.db.add_domain(&web, &env.id, "a.example.com").unwrap().id;
+        let backup = st
+            .db
+            .add_backup(&web, &env.id, "by hand", "ready")
+            .unwrap()
+            .id;
+        let words = |method: &str, path: &str| {
+            let method = axum::http::Method::from_bytes(method.as_bytes()).unwrap();
+            let act = act_of(&st, &method, &path.parse().unwrap());
+            act.map(|act| (act.what, act.project.map(|p| p.name)))
+        };
+        // Read from this file, so that a new route cannot be forgotten.
+        let source = include_str!("api.rs");
+        let routes = source.split("pub fn router(").nth(1).unwrap();
+        let routes = routes.split(".layer(").next().unwrap();
+        let mut seen = 0;
+        for route in routes.split(".route(").skip(1) {
+            let path = route.split('"').nth(1).unwrap();
+            let item = match path.split('/').nth(1).unwrap() {
+                "services" => &web,
+                "deployments" => &dep,
+                "domains" => &domain,
+                "backups" => &backup,
+                _ => "shop",
+            };
+            let path = path.replace("{id}", item).replace("{session}", "x");
+            for method in ["post", "put", "patch", "delete"] {
+                let called = [format!("{method}("), format!("{method}::{method}(")];
+                if !called.iter().any(|c| route.contains(c.as_str())) || path.starts_with("/shells")
+                {
+                    continue;
+                }
+                seen += 1;
+                let (what, project) = words(&method.to_uppercase(), &path).unwrap();
+                assert_ne!(what, "changed something", "{method} {path}");
+                let of_service = !path.starts_with("/projects") && !path.starts_with("/tokens");
+                if of_service && !path.starts_with("/crons") {
+                    assert!(what.ends_with(" web"), "{method} {path}: {what}");
+                    assert_eq!(project.as_deref(), Some("shop"), "{method} {path}");
+                }
+            }
+        }
+        assert!(seen > 25, "{seen}");
+        let taken = words("GET", &format!("/api/v1/backups/{backup}/download")).unwrap();
+        assert_eq!(
+            taken,
+            ("downloaded a backup of web".into(), Some("shop".into()))
+        );
+        assert_eq!(words("GET", "/projects"), None);
+        assert_eq!(words("POST", "/shells/x/input"), None);
+        assert_eq!(words("POST", "/new/thing").unwrap().0, "changed something");
     }
 
     #[tokio::test]

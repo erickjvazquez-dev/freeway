@@ -244,6 +244,20 @@ try {
   for (let i = 0; i < 30 && (await shared()).includes("SHOWN"); i++) await sleep(100);
   expect(!(await shared()).includes("SHOWN"), "and removed");
   await until("Save limits");
+  const did = await ev("document.querySelector('#activity')?.innerText || ''");
+  expect(did.includes("admin changed the shared variables") && !did.includes("SHOWN"), "the project page says who did what, without the variable's name");
+  // With a token that may only look, both pages still open, without what it may not see.
+  const quiet = problems.length;
+  const admin = await ev("(async()=>{const t=token;token=(await api('POST','/tokens',{name:'viewer',role:'read'})).token;await route();return t})()");
+  expect(await until("Save limits") && !(await ev("!!document.querySelector('#shared') || !!document.querySelector('#activity')")), "a token that may only look still opens the project page");
+  const projectPage = await ev("location.hash");
+  await ev("(async()=>{const p=await api('GET','/projects/'+location.hash.split('/')[2]);location.hash='#/s/'+p.services[0].service.id})()");
+  expect(await until("This token may not see variables.") && (await text()).includes("Deployments"), "and the service page");
+  // The browser reports each refusal by itself: shared variables, activity, variables.
+  const refused = problems.splice(quiet);
+  expect(refused.length === 3 && refused.every((p) => p.includes("status of 403")), "with those three refusals and no other error" + (refused.length === 3 ? "" : ": " + refused.join("; ")));
+  await ev(`token=${JSON.stringify(admin)};location.hash='${projectPage}'`);
+  await until("Save limits");
   const alerts = () => ev("document.querySelector('#alerts').innerText");
   const field = (label) => `document.querySelector('#alerts [aria-label="${label}"]')`;
   const values = () => ev("[...document.querySelectorAll('#alerts input[type=number]')].map((i) => i.value).join()");

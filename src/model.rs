@@ -405,6 +405,20 @@ pub struct LogChunk {
     pub status: String,
 }
 
+/// Something that was done through the API, and with which token.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Activity {
+    pub at: i64,
+    /// The token's name, as it was then.
+    pub who: String,
+    pub what: String,
+    /// The project's name as it was then; none for what belongs to no project.
+    pub project: Option<String>,
+    /// How it ended, if not well: `failed` or `cut off`.
+    #[serde(default)]
+    pub outcome: Option<String>,
+}
+
 /// An API token as listed: never the token itself, which is not stored.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TokenInfo {
