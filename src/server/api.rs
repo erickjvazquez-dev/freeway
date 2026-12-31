@@ -154,21 +154,33 @@ async fn auth(State(st): St, req: Request, next: Next) -> Response {
         .and_then(|h| h.strip_prefix("Bearer "));
     // Tokens are looked up by hash, so the comparison leaks nothing about a near miss.
     match token.and_then(|t| st.db.token_grant(&hash_token(t))) {
-        Some((role, ..)) if !may(&role, req.method(), req.uri().path()) => ApiError(
-            StatusCode::FORBIDDEN,
-            format!("this token ({role}) may not do that; it takes a token that may do everything"),
+        // Said plainly: whoever asks held the real token.
+        Some(grant) if grant.ended(db::now()) => ApiError(
+            StatusCode::UNAUTHORIZED,
+            "this token has expired; ask for a new one".into(),
         )
         .into_response(),
-        Some((_, Some(project), _)) if !within(&st, &project, req.method(), req.uri().path()) => {
-            ApiError(
-                StatusCode::FORBIDDEN,
-                "this token is for one project only, and that is outside it".into(),
-            )
-            .into_response()
-        }
-        Some((_, project, who)) => {
+        Some(grant) if !may(&grant.role, req.method(), req.uri().path()) => ApiError(
+            StatusCode::FORBIDDEN,
+            format!(
+                "this token ({}) may not do that; it takes a token that may do everything",
+                grant.role
+            ),
+        )
+        .into_response(),
+        Some(db::Grant {
+            project: Some(project),
+            ..
+        }) if !within(&st, &project, req.method(), req.uri().path()) => ApiError(
+            StatusCode::FORBIDDEN,
+            "this token is for one project only, and that is outside it".into(),
+        )
+        .into_response(),
+        Some(grant) => {
             let mut req = req;
-            req.extensions_mut().insert(Scope(project));
+            let who = grant.name.clone();
+            req.extensions_mut().insert(Scope(grant.project.clone()));
+            req.extensions_mut().insert(grant);
             // Worked out first: what is deleted cannot be named afterwards.
             match act_of(&st, req.method(), req.uri()) {
                 None => next.run(req).await,
@@ -709,9 +721,35 @@ struct TokenInput {
     role: Option<String>,
     /// The one project the token is for, by name or id; all when left out.
     project: Option<String>,
+    /// For how many seconds it works; for good when left out.
+    expires_in: Option<i64>,
 }
 
-async fn create_token(State(st): St, Json(input): Json<TokenInput>) -> Res<NewToken> {
+/// The longest a token that ends may last: ten years.
+const LONGEST_TOKEN: i64 = 10 * 366 * 86_400;
+
+/// When a new token ends. One that ends cannot make one that outlasts it:
+/// somebody let in for a day would otherwise let themselves in for good.
+fn token_end(asked: Option<i64>, maker_ends: Option<i64>, now: i64) -> Result<Option<i64>, String> {
+    let asked = match asked {
+        Some(s) if !(60..=LONGEST_TOKEN).contains(&s) => {
+            return Err("a token lasts at least a minute and at most ten years".into())
+        }
+        asked => asked.map(|s| now + s),
+    };
+    match (asked, maker_ends) {
+        (Some(at), Some(end)) if at > end => Err(
+            "the token you are using ends before that, and cannot make one that outlasts it".into(),
+        ),
+        (asked, end) => Ok(asked.or(end)),
+    }
+}
+
+async fn create_token(
+    State(st): St,
+    axum::Extension(maker): axum::Extension<db::Grant>,
+    Json(input): Json<TokenInput>,
+) -> Res<NewToken> {
     validate::name(&input.name).map_err(bad)?;
     let role = input.role.unwrap_or_else(|| "admin".into());
     if !ROLES.contains(&role.as_str()) {
@@ -721,12 +759,14 @@ async fn create_token(State(st): St, Json(input): Json<TokenInput>) -> Res<NewTo
         Some(key) => Some(project(&st, key)?),
         None => None,
     };
+    let expires_at = token_end(input.expires_in, maker.expires_at, db::now()).map_err(bad)?;
     let token = super::new_token();
     let id = st.db.insert_token_for(
         &input.name,
         &hash_token(&token),
         &role,
         only.as_ref().map(|p| p.id.as_str()),
+        expires_at,
     )?;
     Ok(Json(NewToken {
         id,
@@ -734,6 +774,7 @@ async fn create_token(State(st): St, Json(input): Json<TokenInput>) -> Res<NewTo
         token,
         role,
         project: only.map(|p| p.name),
+        expires_at,
     }))
 }
 
@@ -2901,6 +2942,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_token_that_ends_stops_working_and_makes_none_that_outlasts_it() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let st = testing::state(dir.path());
+        let ends = db::now() + 3600;
+        for (name, at) in [
+            ("lasting", None),
+            ("brief", Some(ends)),
+            ("over", Some(db::now())),
+        ] {
+            st.db
+                .insert_token_for(name, &hash_token(name), "admin", None, at)
+                .unwrap();
+        }
+        let app = router(st.clone());
+        let make = |with: &str, body: Value| {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/tokens")
+                .header("authorization", format!("Bearer {with}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status().as_u16();
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, serde_json::from_slice::<Value>(&body).unwrap())
+            }
+        };
+        let (status, said) = make("over", json!({"name": "x"})).await;
+        assert_eq!(status, 401);
+        assert!(
+            said["error"].as_str().unwrap().contains("has expired"),
+            "{said}"
+        );
+        // For good only when asked by one that lasts.
+        let (_, made) = make("lasting", json!({"name": "a"})).await;
+        assert_eq!(made["expires_at"], Value::Null);
+        let (_, made) = make("brief", json!({"name": "b"})).await;
+        assert_eq!(made["expires_at"], ends);
+        let (_, made) = make("brief", json!({"name": "c", "expires_in": 60})).await;
+        assert!(made["expires_at"].as_i64().unwrap() < ends);
+        for (with, seconds) in [
+            ("brief", 7200),
+            ("lasting", 59),
+            ("lasting", -1),
+            ("lasting", LONGEST_TOKEN + 1),
+            ("lasting", i64::MAX),
+        ] {
+            let (status, said) = make(with, json!({"name": "d", "expires_in": seconds})).await;
+            assert_eq!(status, 400, "{with} {seconds}: {said}");
+        }
+        assert_eq!(st.db.tokens().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
     async fn what_is_done_is_noted_with_the_token_that_did_it() {
         use tower::ServiceExt;
         let dir = tempfile::tempdir().unwrap();
@@ -3299,7 +3400,7 @@ mod tests {
             ("freeway_theirs", "read", Some(other.id.as_str())),
         ] {
             st.db
-                .insert_token_for(token, &hash_token(token), role, only)
+                .insert_token_for(token, &hash_token(token), role, only, None)
                 .unwrap();
         }
         let now = db::now();

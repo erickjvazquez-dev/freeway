@@ -1861,31 +1861,73 @@ pub fn down(ctx: &Ctx) -> Result<()> {
 
 pub fn token_list() -> Result<()> {
     let tokens: Vec<TokenInfo> = Client::load()?.get("/tokens")?;
+    let now = crate::server::db::now();
     for t in tokens {
-        let only = t.project.map(|p| format!("  (project {p} only)"));
-        say!(
-            "{}  {:<7} {}{}",
-            t.id,
-            t.role,
-            t.name,
-            only.unwrap_or_default()
-        );
+        say!("{}", token_line(&t, now));
     }
     Ok(())
 }
 
-pub fn token_create(name: String, role: String, project: Option<String>) -> Result<()> {
+fn token_line(t: &TokenInfo, now: i64) -> String {
+    let used = match t.used_at {
+        Some(at) => format!("used {} ago", ago(now - at)),
+        None => "never used".into(),
+    };
+    let only = t.project.as_ref().map(|p| format!("  (project {p} only)"));
+    let ends = t.expires_at.map(|at| match at - now {
+        left if left <= 0 => "  (expired)".to_string(),
+        left => format!("  (expires in {})", ago(left)),
+    });
+    format!(
+        "{}  {:<7} {:<16} {}{}{}",
+        t.id,
+        t.role,
+        used,
+        t.name,
+        only.unwrap_or_default(),
+        ends.unwrap_or_default()
+    )
+}
+
+/// A length of time as typed: a number of minutes, hours or days (`45m`,
+/// `12h`, `30d`), in seconds.
+pub fn length_of_time(typed: &str) -> Result<i64, String> {
+    let wrong = || "give a number of minutes, hours or days, such as 45m, 12h or 30d".to_string();
+    let unit = match typed.chars().last() {
+        Some('m') => 60,
+        Some('h') => 3600,
+        Some('d') => 86_400,
+        _ => return Err(wrong()),
+    };
+    let n: u32 = typed[..typed.len() - 1].parse().map_err(|_| wrong())?;
+    Ok(i64::from(n) * unit)
+}
+
+pub fn token_create(
+    name: String,
+    role: String,
+    project: Option<String>,
+    expires_in: Option<i64>,
+) -> Result<()> {
     let made: NewToken = Client::load()?.post(
         "/tokens",
-        &json!({ "name": name, "role": role, "project": project }),
+        &json!({ "name": name, "role": role, "project": project, "expires_in": expires_in }),
     )?;
     let only = made.project.map(|p| format!(", project {p} only"));
+    let left = made.expires_at.map(|at| at - crate::server::db::now());
+    // A server from before tokens could end makes one that does not.
+    if expires_in.is_some() && left.is_none() {
+        let _: Value = Client::load()?.delete(&format!("/tokens/{}", made.id))?;
+        bail!("this server is too old to make a token that expires, so none was made; update it first");
+    }
+    let ends = left.map(|s| format!(", expires in {}", ago(s)));
     say!(
-        "Created token {} ({}, {}{}). It is shown only this once:",
+        "Created token {} ({}, {}{}{}). It is shown only this once:",
         made.name,
         made.id,
         made.role,
-        only.unwrap_or_default()
+        only.unwrap_or_default(),
+        ends.unwrap_or_default()
     );
     say!("{}", made.token);
     Ok(())
@@ -1958,6 +2000,51 @@ pub fn delete(ctx: &Ctx, whole_project: bool, yes: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_length_of_time_is_minutes_hours_or_days() {
+        for (typed, seconds) in [("45m", 2700), ("12h", 43_200), ("30d", 2_592_000)] {
+            assert_eq!(length_of_time(typed), Ok(seconds));
+        }
+        for wrong in [
+            "",
+            "d",
+            "30",
+            "-1d",
+            "1.5h",
+            "30 d",
+            "30é",
+            "99999999999d",
+            "1w",
+        ] {
+            assert!(length_of_time(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_listed_token_says_when_it_was_used_and_when_it_ends() {
+        let mut t = TokenInfo {
+            id: "abc".into(),
+            name: "ci".into(),
+            created_at: 0,
+            role: "deploy".into(),
+            project: None,
+            expires_at: None,
+            used_at: None,
+        };
+        assert_eq!(token_line(&t, 1000), "abc  deploy  never used       ci");
+        t.used_at = Some(700);
+        t.expires_at = Some(1000 + 3 * 86_400);
+        t.project = Some("shop".into());
+        let line = token_line(&t, 1000);
+        assert!(line.contains("used 5 min ago"), "{line}");
+        assert!(
+            line.ends_with("ci  (project shop only)  (expires in 3 days)"),
+            "{line}"
+        );
+        t.expires_at = Some(1000);
+        assert!(token_line(&t, 1000).ends_with("(expired)"));
+    }
 
     #[test]
     fn a_token_is_in_the_clear_only_on_plain_http_to_another_machine() {

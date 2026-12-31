@@ -1266,6 +1266,17 @@ fn tokens_can_be_created_listed_and_revoked() {
         .status
         .success());
 
+    // One for a while only.
+    let out = s.ok(&root, &["token", "create", "guest", "--expires", "2h"]);
+    assert!(out.contains("expires in 2 h"), "{out}");
+    let listing = s.ok(&root, &["token", "list"]);
+    let of = |name: &str| listing.lines().find(|l| l.contains(name)).unwrap();
+    assert!(of("guest").contains("never used"), "{listing}");
+    assert!(of("guest").contains("(expires in"), "{listing}");
+    assert!(of("admin ").contains("used "), "{listing}");
+    let bad = s.cli(&root, &["token", "create", "guest2", "--expires", "soon"]);
+    assert!(!bad.status.success());
+
     // Who did it is on record, and not what the tokens are.
     let done = s.ok(&root, &["activity", "--all"]);
     assert!(

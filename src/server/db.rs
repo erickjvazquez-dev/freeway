@@ -43,6 +43,22 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// What a token allows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Grant {
+    pub role: String,
+    /// The one project it is for; none means all.
+    pub project: Option<String>,
+    pub name: String,
+    pub expires_at: Option<i64>,
+}
+
+impl Grant {
+    pub fn ended(&self, now: i64) -> bool {
+        self.expires_at.is_some_and(|at| at <= now)
+    }
+}
+
 /// How many of a project's activities are kept.
 const ACTIVITY_KEPT: u32 = 5000;
 
@@ -317,6 +333,16 @@ impl Db {
                 "ALTER TABLE tokens ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE CASCADE",
             )?;
         }
+        // Nor did they end, or say when they were last used.
+        for column in ["expires_at", "used_at"] {
+            let has = conn
+                .prepare("SELECT 1 FROM pragma_table_info('tokens') WHERE name=?")?
+                .exists([column])?;
+            if !has {
+                // sql-ok: the column is one of the constants above
+                conn.execute_batch(&format!("ALTER TABLE tokens ADD COLUMN {column} INTEGER"))?;
+            }
+        }
         // Databases made before resource limits lack their columns.
         for (column, kind) in [
             ("memory_mb", "INTEGER"),
@@ -416,28 +442,31 @@ impl Db {
     }
 
     pub fn insert_token_as(&self, name: &str, hash: &str, role: &str) -> R<String> {
-        self.insert_token_for(name, hash, role, None)
+        self.insert_token_for(name, hash, role, None, None)
     }
 
-    /// A token with a role, for one project only when `project_id` is given.
+    /// A token with a role, for one project only when `project_id` is given,
+    /// and until `expires_at` when that is.
     pub fn insert_token_for(
         &self,
         name: &str,
         hash: &str,
         role: &str,
         project_id: Option<&str>,
+        expires_at: Option<i64>,
     ) -> R<String> {
         let id = new_id();
         self.c().execute(
-            "INSERT INTO tokens(id,name,hash,created_at,role,project_id) VALUES(?,?,?,?,?,?)",
-            params![id, name, hash, now(), role, project_id],
+            "INSERT INTO tokens(id,name,hash,created_at,role,project_id,expires_at)
+             VALUES(?,?,?,?,?,?,?)",
+            params![id, name, hash, now(), role, project_id, expires_at],
         )?;
         Ok(id)
     }
 
     pub fn tokens(&self) -> R<Vec<TokenInfo>> {
         self.list(
-            "SELECT t.id, t.name, t.created_at, t.role, p.name FROM tokens t
+            "SELECT t.id, t.name, t.created_at, t.role, p.name, t.expires_at, t.used_at FROM tokens t
              LEFT JOIN projects p ON p.id = t.project_id ORDER BY t.created_at, t.id",
             [],
             |r| {
@@ -447,6 +476,8 @@ impl Db {
                     created_at: r.get(2)?,
                     role: r.get(3)?,
                     project: r.get(4)?,
+                    expires_at: r.get(5)?,
+                    used_at: r.get(6)?,
                 })
             },
         )
@@ -465,10 +496,12 @@ impl Db {
         }
         // One statement, so two revocations at once cannot remove the last two.
         // What must be left is a token that may do everything: one that can
-        // only read, or is for one project, could never make another.
+        // only read, or is for one project, could never make another, and one
+        // that ends would leave nobody a way in when it does.
         let removed = c.execute(
-            "DELETE FROM tokens WHERE id=? AND (role != 'admin' OR project_id IS NOT NULL
-               OR (SELECT COUNT(*) FROM tokens WHERE role = 'admin' AND project_id IS NULL) > 1)",
+            "DELETE FROM tokens WHERE id=? AND (role != 'admin' OR project_id IS NOT NULL OR expires_at IS NOT NULL
+               OR (SELECT COUNT(*) FROM tokens
+                   WHERE role = 'admin' AND project_id IS NULL AND expires_at IS NULL) > 1)",
             [id],
         )?;
         Ok(Some(removed == 1))
@@ -478,18 +511,36 @@ impl Db {
         self.token_role(hash).is_some()
     }
 
-    /// The role of the token with this hash, the project it is limited to and
-    /// its name, if there is such a token.
-    pub fn token_grant(&self, hash: &str) -> Option<(String, Option<String>, String)> {
-        self.c()
+    /// What the token with this hash allows, if there is such a token. It may
+    /// have ended: that is for the caller to look at. Notes that it was used.
+    pub fn token_grant(&self, hash: &str) -> Option<Grant> {
+        let c = self.c();
+        let (grant, used_at) = c
             .query_row(
-                "SELECT role, project_id, name FROM tokens WHERE hash=?",
+                "SELECT role, project_id, name, expires_at, used_at FROM tokens WHERE hash=?",
                 [hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    let grant = Grant {
+                        role: r.get(0)?,
+                        project: r.get(1)?,
+                        name: r.get(2)?,
+                        expires_at: r.get(3)?,
+                    };
+                    Ok((grant, r.get::<_, Option<i64>>(4)?))
+                },
             )
             .optional()
             .ok()
-            .flatten()
+            .flatten()?;
+        // To the minute, so that not every request is a write.
+        let now = now();
+        if !grant.ended(now) && used_at.is_none_or(|at| now - at >= 60) {
+            let _ = c.execute(
+                "UPDATE tokens SET used_at=? WHERE hash=?",
+                params![now, hash],
+            );
+        }
+        Some(grant)
     }
 
     /// Note something that was done. The project is kept by id and by name, so
@@ -578,11 +629,8 @@ impl Db {
 
     /// What the token with this hash may do, if there is such a token.
     pub fn token_role(&self, hash: &str) -> Option<String> {
-        self.c()
-            .query_row("SELECT role FROM tokens WHERE hash=?", [hash], |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
+        let grant = self.token_grant(hash)?;
+        (!grant.ended(now())).then_some(grant.role)
     }
 
     // Projects and environments.
@@ -1788,16 +1836,19 @@ mod tests {
         // it does not count as the last one, and it goes with its project.
         let proj = db.create_project("shop").unwrap();
         let scoped = db
-            .insert_token_for("shop-admin", "hash-shop", "admin", Some(&proj.id))
+            .insert_token_for("shop-admin", "hash-shop", "admin", Some(&proj.id), None)
             .unwrap();
+        let grant = |project: Option<&str>, name: &str| Grant {
+            role: "admin".into(),
+            project: project.map(str::to_string),
+            name: name.into(),
+            expires_at: None,
+        };
         assert_eq!(
             db.token_grant("hash-shop"),
-            Some(("admin".into(), Some(proj.id.clone()), "shop-admin".into()))
+            Some(grant(Some(&proj.id), "shop-admin"))
         );
-        assert_eq!(
-            db.token_grant("hash-two"),
-            Some(("admin".into(), None, "laptop".into()))
-        );
+        assert_eq!(db.token_grant("hash-two"), Some(grant(None, "laptop")));
         assert_eq!(db.token_grant("hash-nobody"), None);
         let listed = db.tokens().unwrap();
         let shown = listed.iter().find(|t| t.id == scoped).unwrap();
@@ -1806,9 +1857,41 @@ mod tests {
         db.delete_project(&proj.id).unwrap();
         assert_eq!(db.token_grant("hash-shop"), None);
         let again = db
-            .insert_token_for("shop-admin", "hash-shop", "admin", None)
+            .insert_token_for("shop-admin", "hash-shop", "admin", None, None)
             .unwrap();
         assert_eq!(db.revoke_token(&again).unwrap(), Some(true));
+        // One that ends is no lasting way in either: it does not count, and
+        // may always be revoked. Looking a token up notes that it was used,
+        // but not once it has ended.
+        let left = db.tokens().unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        let (soon, past) = (now() + 1000, now() - 1);
+        let brief = db
+            .insert_token_for("brief", "hash-brief", "admin", None, Some(soon))
+            .unwrap();
+        db.insert_token_for("ended", "hash-ended", "admin", None, Some(past))
+            .unwrap();
+        assert_eq!(db.revoke_token(&left[0].id).unwrap(), Some(false));
+        assert!(!db.token_grant("hash-brief").unwrap().ended(now()));
+        assert!(db.token_grant("hash-ended").unwrap().ended(now()));
+        let used = |name: &str| {
+            let all = db.tokens().unwrap();
+            all.into_iter().find(|t| t.name == name).unwrap().used_at
+        };
+        assert!(used("brief").is_some_and(|at| now() - at < 5));
+        assert_eq!(used("ended"), None);
+        let set = |at: i64| {
+            db.c()
+                .execute("UPDATE tokens SET used_at=? WHERE id=?", params![at, brief])
+                .unwrap();
+            db.token_grant("hash-brief").unwrap();
+            used("brief").unwrap()
+        };
+        let recent = now() - 30;
+        assert_eq!(set(recent), recent, "not written again within the minute");
+        assert!(set(now() - 61) > recent);
+        assert_eq!(db.revoke_token(&brief).unwrap(), Some(true));
+
         // What was done in a project outlives it, and one project's activity
         // pushes out only its own.
         let note = |what: &str, project: Option<&str>| {

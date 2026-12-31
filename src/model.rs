@@ -431,6 +431,13 @@ pub struct TokenInfo {
     /// The name of the one project the token is for; none means all of them.
     #[serde(default)]
     pub project: Option<String>,
+    /// When it stops working; none means never.
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    /// When it was last used, to the minute; none means not yet, or not since
+    /// the server began to note it.
+    #[serde(default)]
+    pub used_at: Option<i64>,
 }
 
 fn admin() -> String {
@@ -447,6 +454,9 @@ pub struct NewToken {
     pub role: String,
     #[serde(default)]
     pub project: Option<String>,
+    /// When it stops working; none means never.
+    #[serde(default)]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

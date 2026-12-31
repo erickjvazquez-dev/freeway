@@ -388,7 +388,7 @@ fn number_or_off(given: &str) -> Result<u32, String> {
 
 #[derive(Subcommand)]
 enum TokenCmd {
-    /// List the tokens that can use this server
+    /// List the tokens of this server, when each was last used and when it ends
     List,
     /// Create a token, for a teammate or for CI. It is shown once.
     Create {
@@ -402,6 +402,10 @@ enum TokenCmd {
         /// make projects, or manage tokens.
         #[arg(long)]
         project: Option<String>,
+        /// Stop accepting it after this long, such as 45m, 12h or 30d. Without
+        /// this it works until it is revoked.
+        #[arg(long, value_name = "TIME", value_parser = cli::length_of_time)]
+        expires: Option<i64>,
     },
     /// Revoke a token by its id
     Revoke { id: String },
@@ -753,7 +757,8 @@ fn main() {
                 name,
                 role,
                 project,
-            } => cli::token_create(name, role, project),
+                expires,
+            } => cli::token_create(name, role, project, expires),
             TokenCmd::Revoke { id } => cli::token_revoke(id),
         },
         Cmd::Delete { project, yes } => ctx().and_then(|c| cli::delete(&c, project, yes)),
