@@ -296,6 +296,29 @@ fn deploy_update_configure_and_stop() {
     let out = s.ok(&app, &["variables", "set", "GREETING=hello world", "A=1"]);
     assert!(out.contains("GREETING=hello world"), "{out}");
     s.ok(&app, &["variables", "unset", "A"]);
+    // A command here gets them as the app does, and its exit code comes back.
+    std::fs::write(
+        app.join(".env.test"),
+        "FROM_FILE='x y'\nREF=[${{FROM_FILE}}]\n",
+    )
+    .unwrap();
+    let out = s.ok(&app, &["variables", "import", ".env.test"]);
+    assert!(
+        out.contains("FROM_FILE, REF") && !out.contains("x y"),
+        "{out}"
+    );
+    let show = if cfg!(windows) {
+        "echo %REF% %FREEWAY_SERVICE_NAME%"
+    } else {
+        "echo \"$REF $FREEWAY_SERVICE_NAME\""
+    };
+    let out = s.ok(&app, &["run", "--local", "--", show]);
+    assert!(out.contains("[x y] "), "{out}");
+    let git = s.ok(&app, &["run", "--local", "--", "git", "--version"]);
+    assert!(git.contains("git version"), "{git}");
+    let left = s.cli(&app, &["run", "--local", "--", "exit 7"]);
+    assert_eq!(left.status.code(), Some(7));
+    s.ok(&app, &["variables", "unset", "FROM_FILE", "REF"]);
     let out = s.ok(&app, &["variables"]);
     assert!(
         out.contains("GREETING=hello world") && !out.contains("A=1"),

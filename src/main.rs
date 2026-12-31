@@ -267,6 +267,11 @@ impl From<ServiceFlags> for ServiceInput {
 enum VarCmd {
     /// Set variables: KEY=value ...
     Set { pairs: Vec<String> },
+    /// Set all the variables of a .env file.
+    Import {
+        #[arg(default_value = ".env")]
+        file: PathBuf,
+    },
     /// Remove variables.
     Unset { keys: Vec<String> },
 }
@@ -522,6 +527,10 @@ enum Cmd {
     /// Run one command in the linked service's live build, with its
     /// variables and volume: freeway run -- npm run migrate
     Run {
+        /// On this computer instead, with the service's variables but not
+        /// its volume or network: freeway run --local -- npm run dev
+        #[arg(long)]
+        local: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
@@ -653,6 +662,7 @@ fn main() {
         Cmd::Variables { shared, cmd } => ctx().and_then(|c| match cmd {
             None => cli::variables(&c, shared, vec![], vec![]),
             Some(VarCmd::Set { pairs }) => cli::variables(&c, shared, pairs, vec![]),
+            Some(VarCmd::Import { file }) => cli::import_variables(&c, shared, &file),
             Some(VarCmd::Unset { keys }) => cli::variables(&c, shared, vec![], keys),
         }),
         Cmd::Domain { host, remove } => ctx().and_then(|c| cli::domain(&c, host, remove)),
@@ -660,7 +670,11 @@ fn main() {
         Cmd::Set { flags } => ctx().and_then(|c| cli::set(&c, flags.into())),
         Cmd::Branch { name, remove } => ctx().and_then(|c| cli::branch(&c, name, remove)),
         Cmd::Webhook { remove, previews } => ctx().and_then(|c| cli::webhook(&c, remove, previews)),
-        Cmd::Run { command } => ctx().and_then(|c| cli::run(&c, command)),
+        Cmd::Run {
+            local: true,
+            command,
+        } => ctx().and_then(|c| cli::run_local(&c, command)),
+        Cmd::Run { command, .. } => ctx().and_then(|c| cli::run(&c, command)),
         Cmd::Shell { running } => ctx().and_then(|c| cli::shell(&c, running)),
         Cmd::Connect => ctx().and_then(|c| cli::connect(&c)),
         Cmd::Cron { cmd } => ctx().and_then(|c| match cmd {

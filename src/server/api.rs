@@ -59,6 +59,14 @@ struct EnvQuery {
 }
 
 #[derive(Deserialize)]
+struct VariablesQuery {
+    environment: Option<String>,
+    /// As the app gets them: references looked up, and freeway's own added.
+    #[serde(default)]
+    resolved: bool,
+}
+
+#[derive(Deserialize)]
 struct ShellQuery {
     environment: Option<String>,
     /// Open the shell inside the running container, not in a new one.
@@ -1493,10 +1501,21 @@ fn remove_deployment_files(st: &Arc<AppState>, service_id: &str, ids: Vec<String
 async fn get_variables(
     State(st): St,
     Path(id): Path<String>,
-    Query(q): Query<EnvQuery>,
+    Query(q): Query<VariablesQuery>,
 ) -> Res<BTreeMap<String, String>> {
     let svc = service(&st, &id)?;
+    let resolved = q.resolved;
+    let q = EnvQuery {
+        environment: q.environment,
+    };
     let env = environment(&st, &svc.project_id, &q)?;
+    if resolved {
+        let proj = project(&st, &svc.project_id)?;
+        let port = svc.port.unwrap_or(8080);
+        let all = deploy::resolve_env(&st, &svc, &proj, &env, port)
+            .map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+        return Ok(Json(all.into_iter().collect()));
+    }
     Ok(Json(st.db.variables(&svc.id, &env.id)?))
 }
 

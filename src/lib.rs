@@ -5,6 +5,7 @@ pub mod appconfig;
 pub mod cli;
 pub mod detect;
 pub mod fsutil;
+pub mod local;
 pub mod model;
 pub mod out;
 pub mod project_file;

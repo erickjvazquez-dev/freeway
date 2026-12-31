@@ -99,6 +99,8 @@ freeway logs [-f] [--grep TEXT [-i]]  log of the latest deployment; -f follows i
 freeway variables [--shared] [set K=V ... | unset K ...]   --shared: one value for all services of the environment, used as ${{shared.K}}
 freeway set --start CMD --build CMD --port N --healthcheck /path --volume /data --memory MiB --cpus N
 freeway stats                      requests in the last hour; processor, memory, network and disk in use right now
+freeway variables import [FILE]    set every variable of a .env file
+freeway run --local -- CMD         run a command on this computer with the service's variables, as in `freeway run --local -- npm run dev`
 freeway run -- CMD                 run one command in the live build, with its variables and volume; output shows as it is printed
 freeway connect                    the linked database's own client, signed in (psql, mysql, mongosh, redis-cli); `freeway connect < seed.sql` runs a script
 freeway shell [--running]          a shell in a new container of the live build, or with --running inside the running container, in a real terminal with the docker runtime

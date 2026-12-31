@@ -871,12 +871,44 @@ pub fn logs(
     Ok(())
 }
 
-pub fn variables(ctx: &Ctx, shared: bool, set: Vec<String>, unset: Vec<String>) -> Result<()> {
-    let path = if shared {
+fn variables_path(ctx: &Ctx, shared: bool) -> Result<String> {
+    Ok(if shared {
         format!("/projects/{}/variables{}", ctx.link.project, ctx.q())
     } else {
         format!("/services/{}/variables{}", ctx.service()?, ctx.q())
-    };
+    })
+}
+
+/// Set every variable a `.env` file has. The values are not shown.
+pub fn import_variables(ctx: &Ctx, shared: bool, file: &Path) -> Result<()> {
+    let shown = file.display();
+    let text = std::fs::read_to_string(file).with_context(|| format!("could not read {shown}"))?;
+    let set = crate::local::read_env(&text).with_context(|| format!("{shown} is not right"))?;
+    if set.is_empty() {
+        bail!("{shown} has no variables");
+    }
+    let path = variables_path(ctx, shared)?;
+    let _: Value = ctx.client.put(&path, &json!({ "set": set }))?;
+    let names: Vec<&str> = set.keys().map(String::as_str).collect();
+    say!("Saved {} from {shown}: {}", names.len(), names.join(", "));
+    say!("A running app picks them up on its next deploy.");
+    Ok(())
+}
+
+/// Run a command on this computer with the variables the service would have.
+pub fn run_local(ctx: &Ctx, command: Vec<String>) -> Result<()> {
+    let path = format!("/services/{}/variables{}", ctx.service()?, ctx.q());
+    let mut all: BTreeMap<String, String> = ctx.client.get(&format!("{path}&resolved=true"))?;
+    // The port is this computer's to say.
+    if std::env::var_os("PORT").is_some() {
+        all.remove("PORT");
+    }
+    eprintln!("Running here, with the variables of {}.", ctx.env);
+    crate::local::run(&command, all)
+}
+
+pub fn variables(ctx: &Ctx, shared: bool, set: Vec<String>, unset: Vec<String>) -> Result<()> {
+    let path = variables_path(ctx, shared)?;
     let changed = !set.is_empty() || !unset.is_empty();
     let vars: BTreeMap<String, String> = if changed {
         let mut pairs = BTreeMap::new();
