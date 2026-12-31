@@ -1151,6 +1151,38 @@ pub fn run(ctx: &Ctx, command: Vec<String>) -> Result<()> {
 /// A shell in the linked service's live build: lines typed here are run
 /// there, and what they print is shown as it comes.
 pub fn shell(ctx: &Ctx, running: bool) -> Result<()> {
+    let (inside, note) = if running {
+        (
+            "&running=true",
+            "A shell inside the running container: what you change here, the app sees. \
+             Type exit to leave.",
+        )
+    } else {
+        (
+            "",
+            "A shell in a new container of the live build, with its variables and volume; \
+             not the running container (`--running` for that). Type exit to leave.",
+        )
+    };
+    if let Some(why) = open(ctx, inside, note)? {
+        eprintln!("The shell ended: {why}");
+    }
+    Ok(())
+}
+
+/// The linked database's own client, signed in: psql, mysql, mongosh or
+/// redis-cli, whichever its image has. Reads a script when given one.
+pub fn connect(ctx: &Ctx) -> Result<()> {
+    let note = "Connecting inside the database's own container. \\q or exit leaves.";
+    if let Some(why) = open(ctx, "&client=true", note)? {
+        bail!("the database client ended: {why}");
+    }
+    Ok(())
+}
+
+/// Open a shell or another program on the server, join it to this terminal
+/// until it ends, and return why it ended if that was not of itself.
+fn open(ctx: &Ctx, what: &str, note: &str) -> Result<Option<String>> {
     use std::io::IsTerminal;
     let slow = http_builder()?.timeout(Duration::from_secs(3700)).build()?;
     let here = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -1161,7 +1193,7 @@ pub fn shell(ctx: &Ctx, running: bool) -> Result<()> {
             ctx.client.base,
             ctx.service()?,
             ctx.q(),
-            if running { "&running=true" } else { "" },
+            what,
             size.map_or(String::new(), |(rows, cols)| format!(
                 "&rows={rows}&cols={cols}"
             ))
@@ -1177,16 +1209,8 @@ pub fn shell(ctx: &Ctx, running: bool) -> Result<()> {
             .unwrap_or_else(|| format!("the server answered {status}"));
         bail!(message);
     }
-    if running {
-        eprintln!(
-            "A shell inside the running container: what you change here, the app sees. \
-             Type exit to leave."
-        );
-    } else {
-        eprintln!(
-            "A shell in a new container of the live build, with its variables and volume; \
-             not the running container (`--running` for that). Type exit to leave."
-        );
+    if here {
+        eprintln!("{note}");
     }
     let (base, token) = (ctx.client.base.clone(), ctx.client.token.clone());
     // Held to the end, however that comes: then the terminal is put back.
@@ -1222,10 +1246,7 @@ pub fn shell(ctx: &Ctx, running: bool) -> Result<()> {
         },
     )?;
     drop(raw);
-    if let Some(why) = ended {
-        eprintln!("The shell ended: {why}");
-    }
-    Ok(())
+    Ok(ended)
 }
 
 /// Send each line read to the shell, then say that no more will come.

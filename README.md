@@ -100,6 +100,7 @@ freeway variables [set K=V ... | unset K ...]
 freeway set --start CMD --build CMD --port N --healthcheck /path --volume /data --memory MiB --cpus N
 freeway stats                      requests in the last hour; processor, memory, network and disk in use right now
 freeway run -- CMD                 run one command in the live build, with its variables and volume; output shows as it is printed
+freeway connect                    the linked database's own client, signed in (psql, mysql, mongosh, redis-cli); `freeway connect < seed.sql` runs a script
 freeway shell [--running]          a shell in a new container of the live build, or with --running inside the running container, in a real terminal with the docker runtime
 freeway cron [add "0 3 * * *" -- CMD | remove ID]   commands on a schedule (UTC)
 freeway backup [schedule "0 3 * * *" --keep N | unschedule | list | restore ID | download ID FILE | upload FILE | remove ID]   back up the service's volume

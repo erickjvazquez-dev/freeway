@@ -892,6 +892,7 @@ impl Runtime {
     pub async fn open_terminal(
         &self,
         l: &Launch,
+        program: Option<&str>,
         size: super::engine::Size,
     ) -> Result<super::engine::Terminal, String> {
         let container = match &l.inside {
@@ -915,7 +916,7 @@ impl Runtime {
             }
         };
         let mark = format!("FREEWAY_SHELL={}", l.dep_id);
-        super::engine::Terminal::open(&self.cli, &container, &mark, size).await
+        super::engine::Terminal::open(&self.cli, &container, &mark, program, size).await
     }
 
     /// Stop everything a terminal's shell started.

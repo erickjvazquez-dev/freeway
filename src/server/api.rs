@@ -64,6 +64,9 @@ struct ShellQuery {
     /// Open the shell inside the running container, not in a new one.
     #[serde(default)]
     running: bool,
+    /// Not a shell but the database's own client, in the running container.
+    #[serde(default)]
+    client: bool,
     /// The size of the terminal to open it in, if there is to be one.
     rows: Option<u16>,
     cols: Option<u16>,
@@ -830,7 +833,8 @@ async fn open_shell(
     Query(q): Query<ShellQuery>,
 ) -> Result<Response, ApiError> {
     let svc = service(&st, &id)?;
-    let running = q.running;
+    let running = q.running || q.client;
+    let program = q.client.then_some(deploy::DATABASE_CLIENT);
     let size = q.rows.zip(q.cols);
     let q = EnvQuery {
         environment: q.environment,
@@ -844,15 +848,17 @@ async fn open_shell(
     }
     .map_err(conflict)?;
     let body = match size.filter(|_| st.runtime.is_docker()) {
-        Some(size) => match deploy::open_terminal(&st, &plan, size)
+        Some(size) => match deploy::open_terminal(&st, &plan, program, size)
             .await
             .map_err(conflict)?
         {
             Some(lines) => Body::from_stream(lines),
             // An engine that cannot: a shell without one, as before.
-            None => Body::from_stream(deploy::open_shell(st.clone(), plan).map_err(conflict)?),
+            None => {
+                Body::from_stream(deploy::open_shell(st.clone(), plan, program).map_err(conflict)?)
+            }
         },
-        None => Body::from_stream(deploy::open_shell(st.clone(), plan).map_err(conflict)?),
+        None => Body::from_stream(deploy::open_shell(st.clone(), plan, program).map_err(conflict)?),
     };
     Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
 }

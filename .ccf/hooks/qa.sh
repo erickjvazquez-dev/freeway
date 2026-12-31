@@ -194,6 +194,10 @@ said="$(cd "$WORK/site" && "$FREEWAY" -s cache run -- redis-cli -h cache ping 2>
 grep -q NOAUTH <<<"$said" && echo "  ok   redis refuses a client without the password" || { echo "  FAIL redis without the password said: $said"; fails=$((fails + 1)); }
 said="$(cd "$WORK/site" && "$FREEWAY" -s cache run -- 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli -h cache ping' 2>&1)"
 grep -q PONG <<<"$said" && echo "  ok   and answers one that has it" || { echo "  FAIL redis with the password said: $said"; fails=$((fails + 1)); }
+said="$(cd "$WORK/site" && echo 'client list' | "$FREEWAY" -s cache connect 2>&1)"
+grep -q "cmd=client" <<<"$said" && ! grep -q NOAUTH <<<"$said" && echo "  ok   freeway connect opens its client, signed in" || { echo "  FAIL connect to redis said: $said"; fails=$((fails + 1)); }
+said="$(cd "$WORK/site" && echo x | "$FREEWAY" connect 2>&1)"; code=$?
+grep -q "no database client" <<<"$said" && [ "$code" != 0 ] && echo "  ok   and says so where there is none" || { echo "  FAIL connect to an app: exit $code, $said"; fails=$((fails + 1)); }
 echo "QA: a project from a file"
 mkdir -p "$WORK/file"
 cat >"$WORK/file/freeway.toml" <<'TOML'

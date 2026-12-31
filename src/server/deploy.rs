@@ -663,6 +663,30 @@ pub fn plan_run(
     Ok(plan)
 }
 
+/// Opens the client that comes with a database's image, signed in as the
+/// image's variables say. No password goes on a command line, which other
+/// users of the machine can read.
+pub const DATABASE_CLIENT: &str = r#"has() { command -v "$1" >/dev/null 2>&1; }
+if has psql; then
+  export PGPASSWORD="$POSTGRES_PASSWORD"
+  exec psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-${POSTGRES_USER:-postgres}}"
+elif has mariadb || has mysql; then
+  user="${MYSQL_USER:-$MARIADB_USER}" password="${MYSQL_PASSWORD:-$MARIADB_PASSWORD}"
+  [ -n "$user" ] || { user=root password="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"; }
+  export MYSQL_PWD="$password"
+  has mariadb && client=mariadb || client=mysql
+  exec "$client" -u "$user" ${MYSQL_DATABASE:-$MARIADB_DATABASE}
+elif has mongosh; then
+  [ -n "$MONGO_INITDB_ROOT_USERNAME" ] || exec mongosh
+  exec mongosh --nodb --shell --eval 'db = connect("mongodb://" + encodeURIComponent(process.env.MONGO_INITDB_ROOT_USERNAME) + ":" + encodeURIComponent(process.env.MONGO_INITDB_ROOT_PASSWORD) + "@127.0.0.1:27017/" + (process.env.MONGO_INITDB_DATABASE || "test") + "?authSource=admin"); 0'
+elif has redis-cli || has valkey-cli; then
+  [ -z "$REDIS_PASSWORD" ] || export REDISCLI_AUTH="$REDIS_PASSWORD"
+  has redis-cli && exec redis-cli
+  exec valkey-cli
+fi
+echo "this service's container has no database client that freeway knows (psql, mysql, mariadb, mongosh, redis-cli, valkey-cli)" >&2
+exit 1"#;
+
 /// As `plan_run`, for a command inside the container that is serving the
 /// service now. Only with a container engine, and only while it is up.
 pub async fn plan_inside(
@@ -839,6 +863,7 @@ pub const SHELLS_AT_ONCE: usize = 16;
 pub fn open_shell(
     st: Arc<AppState>,
     plan: crate::server::runtime::Launch,
+    program: Option<&str>,
 ) -> Result<impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>>, String> {
     use futures_util::StreamExt;
     let session = uuid::Uuid::new_v4().simple().to_string();
@@ -849,7 +874,7 @@ pub fn open_shell(
         futures_util::stream::once(
             async move { Ok(axum::body::Bytes::from(format!("{first}\n"))) },
         );
-    let command = st.runtime.shell_command().to_string();
+    let command = program.unwrap_or(st.runtime.shell_command()).to_string();
     Ok(first.chain(run_streaming(
         st,
         plan,
@@ -865,6 +890,7 @@ pub fn open_shell(
 pub async fn open_terminal(
     st: &Arc<AppState>,
     plan: &crate::server::runtime::Launch,
+    program: Option<&str>,
     size: super::engine::Size,
 ) -> Result<
     Option<impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>>>,
@@ -875,7 +901,7 @@ pub async fn open_terminal(
     let (typed, mut input) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let (sizes, mut resized) = tokio::sync::watch::channel(size);
     take_shell(st, &session, typed)?;
-    let opened = st.runtime.open_terminal(plan, size).await;
+    let opened = st.runtime.open_terminal(plan, program, size).await;
     let mut terminal = match opened {
         Ok(terminal) => terminal,
         Err(why) => {

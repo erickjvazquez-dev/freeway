@@ -99,14 +99,21 @@ async fn ask(
 }
 
 impl Terminal {
-    /// Run a shell in a terminal of this size in a running container, with
-    /// `mark` (`NAME=value`) in its environment.
-    pub async fn open(cli: &str, container: &str, mark: &str, size: Size) -> Result<Self, String> {
+    /// Run `program`, or else a shell, in a terminal of this size in a
+    /// running container, with `mark` (`NAME=value`) in its environment.
+    pub async fn open(
+        cli: &str,
+        container: &str,
+        mark: &str,
+        program: Option<&str>,
+        size: Size,
+    ) -> Result<Self, String> {
+        let shell = "command -v bash >/dev/null 2>&1 && exec bash; exec sh";
         let host = address(cli).await?;
         let wanted = json!({
             "AttachStdin": true, "AttachStdout": true, "AttachStderr": true, "Tty": true,
             "Env": [mark, "TERM=xterm-256color"],
-            "Cmd": ["sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash; exec sh"],
+            "Cmd": ["sh", "-c", program.unwrap_or(shell)],
         });
         let made = ask(
             &host,
@@ -183,7 +190,7 @@ mod tests {
         ] {
             assert!(connect(host).await.is_err(), "{host}");
         }
-        let missing = Terminal::open("no-such-engine", "x", "A=b", (24, 80)).await;
+        let missing = Terminal::open("no-such-engine", "x", "A=b", None, (24, 80)).await;
         assert!(missing.is_err());
     }
 }

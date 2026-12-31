@@ -528,6 +528,9 @@ enum Cmd {
         #[arg(long)]
         running: bool,
     },
+    /// Open the linked database's own client, signed in: psql, mysql,
+    /// mongosh or redis-cli. Takes a script too: freeway connect < seed.sql
+    Connect,
     /// List the linked service's scheduled commands, or change them.
     Cron {
         #[command(subcommand)]
@@ -655,6 +658,7 @@ fn main() {
         Cmd::Webhook { remove, previews } => ctx().and_then(|c| cli::webhook(&c, remove, previews)),
         Cmd::Run { command } => ctx().and_then(|c| cli::run(&c, command)),
         Cmd::Shell { running } => ctx().and_then(|c| cli::shell(&c, running)),
+        Cmd::Connect => ctx().and_then(|c| cli::connect(&c)),
         Cmd::Cron { cmd } => ctx().and_then(|c| match cmd {
             None => cli::cron_list(&c),
             Some(CronCmd::Add { schedule, command }) => cli::cron_add(&c, schedule, command),
