@@ -687,8 +687,12 @@ impl Runtime {
                             "==> The container stopped. The engine starts it again (restart {n})."
                         ),
                     ),
+                    // The engine itself was away, as while it is updated. The
+                    // container may well be there: go on from where this ended.
+                    None if engine_was_away(&cli).await => continue,
                     // Removed: there is nothing more to copy.
-                    None => return,
+                    None if restart_count(&cli, &name).await.is_none() => return,
+                    None => continue,
                 }
                 // Stopped from outside, with "docker stop": the engine will
                 // not start it again, so there is nothing to wait for.
@@ -747,7 +751,8 @@ impl Runtime {
     }
 
     /// True if the container CLI can reach a running engine.
-    pub async fn engine_available(cli: &str) -> bool {
+    /// Whether the container engine answers.
+    pub async fn engine(cli: &str) -> Engine {
         let probe = Command::new(cli)
             .arg("info")
             .stdin(Stdio::null())
@@ -755,7 +760,11 @@ impl Runtime {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .status();
-        matches!(tokio::time::timeout(Duration::from_secs(10), probe).await, Ok(Ok(s)) if s.success())
+        match tokio::time::timeout(Duration::from_secs(10), probe).await {
+            Ok(Ok(status)) if status.success() => Engine::Answers,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Engine::NoCommand,
+            _ => Engine::Silent,
+        }
     }
 
     pub async fn build_image(
@@ -1817,6 +1826,16 @@ fn changes_the_engine_command(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
+/// What became of asking the container engine whether it is there.
+#[derive(Debug, PartialEq)]
+pub enum Engine {
+    Answers,
+    /// Its command is there, and says the engine is not running.
+    Silent,
+    /// There is no such command.
+    NoCommand,
+}
+
 /// The most times in a row a container may stop soon after starting.
 pub const MAX_FLAPS: u32 = 5;
 /// A container that ran this long before stopping starts the count again.
@@ -1945,6 +1964,16 @@ async fn restart_count(cli: &str, name: &str) -> Option<u64> {
         return None;
     }
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// Wait until the engine answers. True if it did not at first.
+async fn engine_was_away(cli: &str) -> bool {
+    let mut away = false;
+    while Runtime::engine(cli).await != Engine::Answers {
+        away = true;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    away
 }
 
 /// Stop one app and wait until it is gone.

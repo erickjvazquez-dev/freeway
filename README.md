@@ -148,7 +148,7 @@ works on Linux and macOS runners, which must be able to reach the server.
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: erickjvazquez-dev/freeway@main
+- uses: erickjvazquez-dev/freeway@v0.1.5
   with:
     server: https://freeway.example.com
     token: ${{ secrets.FREEWAY_TOKEN }}   # freeway token create ci --role deploy --project shop
@@ -204,7 +204,8 @@ from a private authority, set `FREEWAY_CA_FILE` to its root for the command line
 ### Starting with the machine
 
 The apps' containers start again with the container engine after a restart of
-the machine, but nothing reaches them until `freeway server` runs again. On Linux
+the machine, but nothing reaches them until `freeway server` runs again. It may
+start before the engine does: it then waits for it. On Linux
 with systemd, add `--print-unit` to the command you run the server with:
 
 ```sh

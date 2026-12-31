@@ -506,6 +506,47 @@ async fn shutdown_requested(watch_stdin: bool) {
     }
 }
 
+/// Whether apps run in containers. If they do, this returns once the engine
+/// answers: when a machine starts, the engine is often up later than this
+/// server, and every app would be taken for one that cannot be started again.
+async fn uses_docker(cfg: &Config) -> anyhow::Result<bool> {
+    use runtime::Engine;
+    let asked_for = match cfg.runtime.as_str() {
+        "docker" => true,
+        "process" => return Ok(false),
+        "auto" => false,
+        other => anyhow::bail!("unknown runtime {other:?}: use auto, docker or process"),
+    };
+    let cli = &cfg.container_cli;
+    let mut said = false;
+    loop {
+        match Runtime::engine(cli).await {
+            Engine::Answers => return Ok(true),
+            Engine::NoCommand if asked_for => {
+                anyhow::bail!("there is no command {cli:?} to run containers with. Install it, give its full path with --container-cli, or use --runtime process")
+            }
+            Engine::Silent if asked_for || ran_docker(&cfg.data_dir) => {}
+            _ => return Ok(false),
+        }
+        if !said {
+            crate::warn!(
+                "waiting for the container engine: `{cli} info` gets no answer. Nothing is served until it \
+                 runs. To run apps as plain processes instead, use --runtime process."
+            );
+            said = true;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+/// True if this server's apps ran in containers the last time.
+fn ran_docker(data_dir: &std::path::Path) -> bool {
+    std::fs::read_to_string(data_dir.join("server.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<ServerInfo>(&text).ok())
+        .is_some_and(|info| info.runtime == "docker")
+}
+
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
     for sub in ["builds", "logs", "volumes"] {
         std::fs::create_dir_all(cfg.data_dir.join(sub))?;
@@ -514,11 +555,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         .map_err(anyhow::Error::msg)?;
     let db = Db::open(&cfg.data_dir.join("freeway.db"), cipher)?;
 
-    let docker = match cfg.runtime.as_str() {
-        "docker" => true,
-        "process" => false,
-        "auto" => Runtime::engine_available(&cfg.container_cli).await,
-        other => anyhow::bail!("unknown runtime {other:?}: use auto, docker or process"),
+    let mut stop = Box::pin(shutdown_requested(cfg.stop_on_stdin_close));
+    let docker = tokio::select! {
+        docker = uses_docker(&cfg) => docker?,
+        _ = &mut stop => return Ok(()),
     };
     if cfg.runtime == "auto" && !docker {
         crate::warn!(
@@ -669,7 +709,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 None => std::future::pending().await,
             }
         } => r?,
-        _ = shutdown_requested(st.cfg.stop_on_stdin_close) => crate::note!("shutting down"),
+        _ = &mut stop => crate::note!("shutting down"),
     }
     // What was counted since the last minute is kept over a restart.
     requests::store(&st, db::now());
@@ -948,6 +988,39 @@ pub mod testing {
             "removed"
         );
         assert_eq!(st.db.deployment(&new.id).unwrap().unwrap().status, "active");
+    }
+
+    #[tokio::test]
+    async fn the_server_waits_for_an_engine_it_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = |runtime: &str, cli: &str| Config {
+            runtime: runtime.into(),
+            container_cli: cli.into(),
+            data_dir: dir.path().into(),
+            ..state(dir.path()).cfg.clone()
+        };
+        // `git info` stands in for an engine that is installed and not running.
+        let (silent, none) = ("git", "no-such-engine");
+        assert!(!uses_docker(&with("process", silent)).await.unwrap());
+        assert!(uses_docker(&with("other", silent)).await.is_err());
+        let missing = uses_docker(&with("docker", none)).await.unwrap_err();
+        assert!(missing.to_string().contains("no-such-engine"), "{missing}");
+        // A first start with no engine: plain processes.
+        assert!(!uses_docker(&with("auto", silent)).await.unwrap());
+        let waits = |cfg: Config| async move {
+            let limit = std::time::Duration::from_millis(1500);
+            tokio::time::timeout(limit, uses_docker(&cfg))
+                .await
+                .is_err()
+        };
+        assert!(waits(with("docker", silent)).await);
+        // Once its apps ran in containers, they are not started as anything else.
+        let note = |text: &str| std::fs::write(dir.path().join("server.json"), text).unwrap();
+        note(r#"{"api":"a","proxy":"b","runtime":"docker"}"#);
+        assert!(waits(with("auto", silent)).await);
+        assert!(!uses_docker(&with("auto", none)).await.unwrap());
+        note(r#"{"api":"a","proxy":"b","runtime":"process"}"#);
+        assert!(!uses_docker(&with("auto", silent)).await.unwrap());
     }
 
     #[test]

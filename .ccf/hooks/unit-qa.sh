@@ -111,6 +111,23 @@ sudo systemctl restart "$UNIT"
 served 40 && ok "the site is served after a restart of the service" || { fail "the site is not served after the restart"; sudo journalctl -u "$UNIT" -n 40 --no-pager; }
 [ "$(containers)" = "$before" ] && ok "by the same container" || fail "the containers changed: before [$before] after [$(containers)]"
 
+echo "UNIT QA: the container engine is restarted"
+old="$(main_pid)"
+sudo systemctl restart docker
+served 60 && ok "the site is served again" || { fail "the site is not served after the engine's restart"; (cd "$WORK/site" && "$FREEWAY" status); sudo journalctl -u "$UNIT" -n 40 --no-pager; }
+sleep 5
+served 1 && ok "and still is 5 s later" || { fail "the site is gone 5 s later"; (cd "$WORK/site" && "$FREEWAY" status; "$FREEWAY" logs | tail -20); }
+[ "$(main_pid)" = "$old" ] && ok "by the same server process" || fail "the server was started again"
+
+echo "UNIT QA: the engine comes up after the server"
+sudo systemctl stop docker.socket docker "$UNIT"
+sudo systemctl start --no-block "$UNIT" --job-mode=ignore-dependencies
+sleep 5
+served 1 && fail "the site is served without an engine, so this shows nothing"
+sudo systemctl start docker
+served 60 && ok "the site is served once the engine is up" || { fail "the site is not served"; (cd "$WORK/site" && "$FREEWAY" status); sudo journalctl -u "$UNIT" -n 40 --no-pager; }
+[ "$(containers)" = "$before" ] && ok "by the same container" || fail "the containers changed: before [$before] after [$(containers)]"
+
 if [ "$fails" -eq 0 ]; then
   echo "UNIT QA: GREEN"
 else

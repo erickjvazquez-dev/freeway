@@ -73,7 +73,7 @@ cleanup() {
   stop_server
   # A server that has to be killed writes no coverage data, so say so.
   kill -0 "$SERVER" 2>/dev/null && echo "QA: note — the server did not stop by itself within 20 s and was killed"
-  kill "$SERVER" 2>/dev/null
+  kill "$SERVER" ${ENGINE:-} 2>/dev/null
   wait "$SERVER" 2>/dev/null
   sleep 1
   cp "$WORK/server.log" "$ROOT/target/qa-last-server.log" 2>/dev/null
@@ -623,12 +623,33 @@ kill -0 "$SERVER" 2>/dev/null && { echo "  FAIL the server did not stop within 2
 curl -s -o /dev/null --max-time 3 "http://127.0.0.1:$PROXY/" && { echo "  FAIL something still answers for the server"; fails=$((fails + 1)); }
 curl -s --max-time 10 "http://127.0.0.1:$api_port/crash" >/dev/null
 for _ in $(seq 1 60); do sleep 0.5; curl -s --max-time 5 "http://127.0.0.1:$api_port/health" | grep -q "^ok$" && break; done
+# The engine comes up after the server, as when a machine starts: until then
+# the address the server asks has nobody behind it.
+engine() { node .ccf/hooks/late-engine.mjs 18477 "$ENDPOINT" 9>&- & ENGINE=$!; }
+ENDPOINT="${DOCKER_HOST:-$(docker context inspect -f '{{.Endpoints.docker.Host}}')}"
+usual="${DOCKER_HOST:-}"
+export DOCKER_HOST=tcp://127.0.0.1:18477
 start_server
+if [ -n "$usual" ]; then DOCKER_HOST="$usual"; else unset DOCKER_HOST; fi
+for _ in $(seq 1 60); do grep -q "waiting for the container engine" "$WORK/server.log" && break; sleep 0.5; done
+grep -q "waiting for the container engine" "$WORK/server.log" && echo "  ok   a server that starts before the engine says it waits" || { echo "  FAIL the server does not say it waits for the engine"; fails=$((fails + 1)); }
+engine
 for _ in $(seq 1 60); do curl -s --max-time 5 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/health" | grep -q "^ok$" && break; sleep 0.5; done
 check "the app is served by the new server" api.qa.localhost / "greeting=hola"
 sleep 3
 said="$(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null)"
 [ "$(grep -c "^boot " <<<"$said") $(grep -c "^crashing on request" <<<"$said")" = "$((boots + 1)) 1" ] && echo "  ok   what the app said while the server was down is in the logs, once" || { echo "  FAIL wanted $((boots + 1)) boots and 1 crash in the logs:"; echo "$said" | tail -12; fails=$((fails + 1)); }
+
+# The engine is away for a moment under a running server, which must not lose
+# sight of the containers: what the app says afterwards is still in its log.
+kill "$ENGINE"; sleep 5; engine
+check "an app is served although the engine was away" api.qa.localhost /health "ok"
+curl -s --max-time 10 "http://127.0.0.1:$api_port/crash" >/dev/null
+for _ in $(seq 1 60); do
+  said="$(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null)"
+  [ "$(grep -c "^boot " <<<"$said")" -ge "$((boots + 2))" ] && break; sleep 0.5
+done
+[ "$(grep -c "^boot " <<<"$said") $(grep -c "^crashing on request" <<<"$said")" = "$((boots + 2)) 2" ] && echo "  ok   and what it says afterwards is in the logs, once" || { echo "  FAIL wanted $((boots + 2)) boots and 2 crashes in the logs:"; echo "$said" | tail -12; fails=$((fails + 1)); }
 
 remember
 kinds="$(mine -a | cut -d' ' -f1 | sort -u | tr '\n' ' ')"
