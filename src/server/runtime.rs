@@ -143,6 +143,7 @@ async fn stop_left_behind(pid_file: &std::path::Path) {
     }
 }
 
+#[derive(Clone)]
 pub struct Launch {
     pub dep_id: String,
     /// An image reference (docker) or the app's folder (process).
@@ -884,6 +885,54 @@ impl Runtime {
         } else {
             "sh"
         }
+    }
+
+    /// Open a terminal for a shell: in the running container `l` names, or
+    /// else in a new one, which waits beside it. `close_terminal` ends it.
+    pub async fn open_terminal(
+        &self,
+        l: &Launch,
+        size: super::engine::Size,
+    ) -> Result<super::engine::Terminal, String> {
+        let container = match &l.inside {
+            Some(target) => container_name(target),
+            None => {
+                self.build_is_here(&l.artifact).await?;
+                let name = format!("freeway-run-{}", l.dep_id);
+                let mut c = Command::new(&self.cli);
+                c.args(["run", "-d", "--rm", "--init", "--name", &name]);
+                c.args(["--label", "freeway=1", "--network", &l.network]);
+                let env_file = with_settings(&mut c, l)?;
+                // Longer than any shell may stay open.
+                in_image(&mut c, &l.artifact, Some("exec sleep 4000"));
+                let limit = Duration::from_secs(120);
+                let ran = self.run_logged(c, &l.log, "the shell's container", limit);
+                let ran = ran.await;
+                let _ = std::fs::remove_file(&env_file);
+                let _ = std::fs::remove_file(&l.log);
+                ran?;
+                name
+            }
+        };
+        let mark = format!("FREEWAY_SHELL={}", l.dep_id);
+        super::engine::Terminal::open(&self.cli, &container, &mark, size).await
+    }
+
+    /// Stop everything a terminal's shell started.
+    pub async fn close_terminal(&self, l: &Launch) {
+        let mut c = Command::new(&self.cli);
+        match &l.inside {
+            Some(target) => c
+                .args(["exec", container_name(target).as_str(), "sh", "-c"])
+                .arg(sweep(&format!("FREEWAY_SHELL={}", l.dep_id))),
+            None => c.args(["rm", "-f", "-v", &format!("freeway-run-{}", l.dep_id)]),
+        };
+        let _ = c
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
     }
 
     /// As `run_once_until`, with what arrives on `input` written to the

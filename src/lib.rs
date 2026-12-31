@@ -11,6 +11,7 @@ pub mod project_file;
 pub mod schedule;
 pub mod server;
 pub mod staticserve;
+pub mod term;
 pub mod unit;
 pub mod validate;
 pub mod vars;

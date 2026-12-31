@@ -843,15 +843,7 @@ pub fn open_shell(
     use futures_util::StreamExt;
     let session = uuid::Uuid::new_v4().simple().to_string();
     let (typed, input) = tokio::sync::mpsc::channel(64);
-    {
-        let mut shells = st.shells.lock().unwrap();
-        if shells.len() >= SHELLS_AT_ONCE {
-            return Err(format!(
-                "{SHELLS_AT_ONCE} shells are open already; close one first"
-            ));
-        }
-        shells.insert(session.clone(), typed);
-    }
+    take_shell(&st, &session, typed)?;
     let first = serde_json::json!({ "session": session });
     let first =
         futures_util::stream::once(
@@ -865,6 +857,117 @@ pub fn open_shell(
         SHELL_LIMIT,
         Some((session, input)),
     )))
+}
+
+/// Open a shell in a terminal: as `open_shell`, with `"terminal": true` in
+/// the first line, and every byte passed on as it comes. `None` if the
+/// engine cannot open one.
+pub async fn open_terminal(
+    st: &Arc<AppState>,
+    plan: &crate::server::runtime::Launch,
+    size: super::engine::Size,
+) -> Result<
+    Option<impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>>>,
+    String,
+> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let session = uuid::Uuid::new_v4().simple().to_string();
+    let (typed, mut input) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (sizes, mut resized) = tokio::sync::watch::channel(size);
+    take_shell(st, &session, typed)?;
+    let opened = st.runtime.open_terminal(plan, size).await;
+    let mut terminal = match opened {
+        Ok(terminal) => terminal,
+        Err(why) => {
+            st.shells.lock().unwrap().remove(&session);
+            st.runtime.close_terminal(plan).await;
+            crate::note!("no terminal for a shell: {why}");
+            return Ok(None);
+        }
+    };
+    st.sizes.lock().unwrap().insert(session.clone(), sizes);
+    let (lines, mut shown) = tokio::sync::mpsc::channel(64);
+    let say = |v: serde_json::Value| Ok(axum::body::Bytes::from(format!("{v}\n")));
+    let _ = lines
+        .send(say(
+            serde_json::json!({ "session": session, "terminal": true }),
+        ))
+        .await;
+    let (st, plan) = (st.clone(), plan.clone());
+    tokio::spawn(async move {
+        let resizer = terminal.resizer();
+        let until = tokio::time::sleep(SHELL_LIMIT);
+        tokio::pin!(until);
+        // The start of a character whose rest has not come yet.
+        let mut held: Vec<u8> = Vec::new();
+        let mut buf = vec![0u8; 16 * 1024];
+        let why = loop {
+            tokio::select! {
+                read = terminal.stream.read(&mut buf) => {
+                    let Ok(n @ 1..) = read else { break None };
+                    held.extend_from_slice(&buf[..n]);
+                    let text = whole_characters(&mut held);
+                    if !text.is_empty() && lines.send(say(serde_json::json!({ "out": text }))).await.is_err() {
+                        break None;
+                    }
+                }
+                typed = input.recv() => {
+                    // Its input was ended, and with it the shell.
+                    let Some(typed) = typed else { break None };
+                    if terminal.stream.write_all(&typed).await.is_err() || terminal.stream.flush().await.is_err() {
+                        break None;
+                    }
+                }
+                Ok(()) = resized.changed() => {
+                    let size = *resized.borrow_and_update();
+                    resizer.set(size).await;
+                }
+                // Nobody looks at it any more.
+                _ = lines.closed() => break None,
+                _ = &mut until => break Some("it was open for an hour"),
+            }
+        };
+        st.shells.lock().unwrap().remove(&session);
+        st.sizes.lock().unwrap().remove(&session);
+        st.runtime.close_terminal(&plan).await;
+        let _ = lines
+            .send(say(
+                serde_json::json!({ "ok": why.is_none(), "error": why }),
+            ))
+            .await;
+    });
+    Ok(Some(futures_util::stream::poll_fn(move |cx| {
+        shown.poll_recv(cx)
+    })))
+}
+
+/// Take the text out of `held`, but for the start of a character at its end.
+pub fn whole_characters(held: &mut Vec<u8>) -> String {
+    let whole = match std::str::from_utf8(held) {
+        Ok(_) => held.len(),
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        // Not text: shown as it can be, and not waited for.
+        Err(_) => held.len(),
+    };
+    let text = String::from_utf8_lossy(&held[..whole]).into_owned();
+    held.drain(..whole);
+    text
+}
+
+/// Note an open shell, unless there are too many.
+fn take_shell(
+    st: &AppState,
+    session: &str,
+    typed: tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> Result<(), String> {
+    let mut shells = st.shells.lock().unwrap();
+    if shells.len() >= SHELLS_AT_ONCE {
+        return Err(format!(
+            "{SHELLS_AT_ONCE} shells are open already; close one first"
+        ));
+    }
+    shells.insert(session.to_string(), typed);
+    Ok(())
 }
 
 /// Type `text` into an open shell, and with `end` close its input, which
@@ -3141,6 +3244,18 @@ mod tests {
         let later = t + Duration::from_secs(1) + RESTART_RESET;
         assert_eq!(r.next("b", later).unwrap(), (Duration::from_secs(1), 1));
         assert_eq!(r.seen.len(), 1, "quiet apps are forgotten");
+    }
+
+    #[test]
+    fn a_character_cut_in_half_waits_for_its_rest() {
+        let mut held = b"caf\xc3".to_vec();
+        assert_eq!(whole_characters(&mut held), "caf");
+        held.extend_from_slice(b"\xa9!");
+        assert_eq!(whole_characters(&mut held), "\u{e9}!");
+        // What will never be one is not held back.
+        held.extend_from_slice(b"a\xffb");
+        assert_eq!(whole_characters(&mut held), "a\u{fffd}b");
+        assert!(held.is_empty());
     }
 
     #[test]

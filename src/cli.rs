@@ -1151,14 +1151,20 @@ pub fn run(ctx: &Ctx, command: Vec<String>) -> Result<()> {
 /// A shell in the linked service's live build: lines typed here are run
 /// there, and what they print is shown as it comes.
 pub fn shell(ctx: &Ctx, running: bool) -> Result<()> {
+    use std::io::IsTerminal;
     let slow = http_builder()?.timeout(Duration::from_secs(3700)).build()?;
+    let here = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let size = crate::term::size().filter(|_| here);
     let res = slow
         .post(format!(
-            "{}/services/{}/shell{}{}",
+            "{}/services/{}/shell{}{}{}",
             ctx.client.base,
             ctx.service()?,
             ctx.q(),
-            if running { "&running=true" } else { "" }
+            if running { "&running=true" } else { "" },
+            size.map_or(String::new(), |(rows, cols)| format!(
+                "&rows={rows}&cols={cols}"
+            ))
         ))
         .bearer_auth(&ctx.client.token)
         .send()
@@ -1174,35 +1180,48 @@ pub fn shell(ctx: &Ctx, running: bool) -> Result<()> {
     if running {
         eprintln!(
             "A shell inside the running container: what you change here, the app sees. \
-             Type exit to leave. Full-screen programs will not work."
+             Type exit to leave."
         );
     } else {
         eprintln!(
             "A shell in a new container of the live build, with its variables and volume; \
-             not the running container (`--running` for that). Type exit to leave. \
-             Full-screen programs will not work."
+             not the running container (`--running` for that). Type exit to leave."
         );
     }
     let (base, token) = (ctx.client.base.clone(), ctx.client.token.clone());
+    // Held to the end, however that comes: then the terminal is put back.
+    let mut raw = None;
     let ended = show_shell(
         std::io::BufReader::new(res),
         &mut crate::out::Output,
-        |session| {
+        |session, terminal| {
             let (base, token) = (base.clone(), token.clone());
+            if terminal {
+                raw = crate::term::Raw::enter();
+            }
+            let keys = raw.is_some();
             // Left running at the end: it may be waiting for a line that never comes.
             std::thread::spawn(move || {
                 let http = reqwest::blocking::Client::new();
                 let url = format!("{base}/shells/{session}/input");
-                type_lines(std::io::stdin().lock(), |typed| {
+                let send = |typed: Value| {
                     http.post(&url)
                         .bearer_auth(&token)
                         .json(&typed)
                         .send()
                         .is_ok_and(|r| r.status().is_success())
+                };
+                if !keys {
+                    return type_lines(std::io::stdin().lock(), send);
+                }
+                std::thread::scope(|s| {
+                    s.spawn(|| follow_size(size, crate::term::size, send));
+                    type_keys(std::io::stdin().lock(), send);
                 });
             });
         },
     )?;
+    drop(raw);
     if let Some(why) = ended {
         eprintln!("The shell ended: {why}");
     }
@@ -1221,13 +1240,51 @@ fn type_lines(lines: impl std::io::BufRead, mut send: impl FnMut(Value) -> bool)
     send(json!({ "end": true }));
 }
 
+/// Send what is typed as it comes, key by key.
+fn type_keys(mut keys: impl std::io::Read, mut send: impl FnMut(Value) -> bool) {
+    let mut buf = [0u8; 4096];
+    let mut held = Vec::new();
+    loop {
+        match keys.read(&mut buf) {
+            // Ctrl+Z, which the standard library takes for the end of the
+            // input on a Windows console.
+            Ok(0) if cfg!(windows) => held.push(0x1a),
+            Ok(0) | Err(_) => break,
+            Ok(n) => held.extend_from_slice(&buf[..n]),
+        }
+        let text = crate::server::deploy::whole_characters(&mut held);
+        if !text.is_empty() && !send(json!({ "text": text })) {
+            return;
+        }
+    }
+    send(json!({ "end": true }));
+}
+
+/// Tell the shell whenever the terminal here has another size.
+fn follow_size(
+    mut known: Option<crate::server::engine::Size>,
+    now: impl Fn() -> Option<crate::server::engine::Size>,
+    send: impl Fn(Value) -> bool,
+) {
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let size = now();
+        if size.is_some() && size != known {
+            known = size;
+            if !send(json!({ "size": size })) {
+                return;
+            }
+        }
+    }
+}
+
 /// Print a shell's output as the server sends it, calling `opened` with the
-/// session's name when the server gives it. Returns why the shell ended, if
+/// session's name, and whether it has a terminal, when the server says so. Returns why the shell ended, if
 /// it did not just exit.
 fn show_shell(
     lines: impl std::io::BufRead,
     out: &mut impl std::io::Write,
-    mut opened: impl FnMut(String),
+    mut opened: impl FnMut(String, bool),
 ) -> Result<Option<String>> {
     for line in lines.lines() {
         let line = line.context("the connection to the server was lost")?;
@@ -1237,7 +1294,7 @@ fn show_shell(
         let part: Value = serde_json::from_str(&line)
             .context("the server sent an answer freeway could not read")?;
         if let Some(session) = part["session"].as_str() {
-            opened(session.to_string());
+            opened(session.to_string(), part["terminal"] == true);
         }
         if let Some(text) = part["out"].as_str() {
             out.write_all(text.as_bytes())?;
@@ -2146,20 +2203,65 @@ mod tests {
     }
 
     #[test]
+    fn keys_and_sizes_are_sent_as_they_come() {
+        // Read a byte at a time, as a slow line would bring them.
+        struct Slow<'a>(&'a [u8]);
+        impl std::io::Read for Slow<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some((first, rest)) = self.0.split_first() else {
+                    return Err(std::io::ErrorKind::Other.into());
+                };
+                (buf[0], self.0) = (*first, rest);
+                Ok(1)
+            }
+        }
+        let mut sent = Vec::new();
+        type_keys(Slow("\u{3}\u{e9}".as_bytes()), |v| {
+            sent.push(v);
+            true
+        });
+        let wanted = [
+            json!({ "text": "\u{3}" }),
+            json!({ "text": "\u{e9}" }),
+            json!({ "end": true }),
+        ];
+        assert_eq!(sent, wanted);
+        // A shell that has gone takes nothing more.
+        let mut tries = 0;
+        type_keys(&b"ab"[..], |_| {
+            tries += 1;
+            false
+        });
+        assert_eq!(tries, 1);
+
+        let sizes = std::cell::RefCell::new(vec![(30, 90), (24, 80), (24, 80)]);
+        let told = std::cell::RefCell::new(Vec::new());
+        follow_size(
+            Some((24, 80)),
+            || sizes.borrow_mut().pop(),
+            |v| {
+                told.borrow_mut().push(v);
+                false
+            },
+        );
+        assert_eq!(told.into_inner(), [json!({ "size": [30, 90] })]);
+    }
+
+    #[test]
     fn a_shell_shows_what_comes_and_sends_what_is_typed() {
         let sent = b"{\"session\":\"abc\"}\n\n{\"out\":\"one\\n\"}\n{\"out\":\"two\\n\"}\n{\"ok\":true,\"error\":null}\n{\"out\":\"late\"}\n";
         let (mut shown, mut sessions) = (Vec::new(), Vec::new());
-        let ended = show_shell(&sent[..], &mut shown, |s| sessions.push(s)).unwrap();
+        let ended = show_shell(&sent[..], &mut shown, |s, _| sessions.push(s)).unwrap();
         assert_eq!(ended, None);
         assert_eq!(String::from_utf8(shown).unwrap(), "one\ntwo\n");
         assert_eq!(sessions, ["abc"]);
 
         let failed = b"{\"ok\":false,\"error\":\"the command timed out\"}\n";
-        let ended = show_shell(&failed[..], &mut Vec::new(), |_| {}).unwrap();
+        let ended = show_shell(&failed[..], &mut Vec::new(), |_, _| {}).unwrap();
         assert_eq!(ended.as_deref(), Some("the command timed out"));
         // Cut off before the end, or not what a server sends.
-        assert!(show_shell(&b"{\"out\":\"x\"}\n"[..], &mut Vec::new(), |_| {}).is_err());
-        assert!(show_shell(&b"<html>\n"[..], &mut Vec::new(), |_| {}).is_err());
+        assert!(show_shell(&b"{\"out\":\"x\"}\n"[..], &mut Vec::new(), |_, _| {}).is_err());
+        assert!(show_shell(&b"<html>\n"[..], &mut Vec::new(), |_, _| {}).is_err());
 
         // Each line goes as typed, then the end is said once.
         let mut typed = Vec::new();

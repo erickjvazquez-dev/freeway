@@ -9,6 +9,7 @@ pub mod cron;
 pub mod db;
 pub mod deploy;
 pub mod disk;
+pub mod engine;
 #[cfg(windows)]
 mod job;
 pub mod listen;
@@ -100,6 +101,8 @@ pub struct AppState {
     pub logins: api::LoginLimiter,
     /// Open shells by their session: where what is typed into each goes.
     pub shells: Mutex<HashMap<String, tokio::sync::mpsc::Sender<Vec<u8>>>>,
+    /// Those that have a terminal: where its size goes.
+    pub sizes: Mutex<HashMap<String, tokio::sync::watch::Sender<engine::Size>>>,
     /// Hostname to the deployment that is asleep behind it. Changed only
     /// while `routes` is held.
     pub sleeping: RwLock<HashMap<String, String>>,
@@ -156,6 +159,7 @@ impl AppState {
             retiring: Mutex::default(),
             locks: Mutex::default(),
             shells: Mutex::default(),
+            sizes: Mutex::default(),
             sleeping: RwLock::default(),
             activity: Arc::default(),
             tallies: RwLock::default(),

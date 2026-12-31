@@ -332,6 +332,28 @@ inside="$(cd "$WORK/api" && printf 'echo "inside $(hostname) sees $GREETING"\n' 
 echo "$inside" | grep -q "inside $served_from sees hola" && [ -n "$served_from" ] && echo "  ok   a shell with --running is inside the container that serves the app" || { echo "  FAIL shell --running: app on '$served_from', shell said: $inside"; fails=$((fails + 1)); }
 beside="$(cd "$WORK/api" && printf 'echo "beside $(hostname)"\n' | "$FREEWAY" shell 2>&1)"
 echo "$beside" | grep -q "beside $served_from" && { echo "  FAIL a plain shell ran in the serving container"; fails=$((fails + 1)); } || echo "  ok   a plain shell is a container of its own"
+# In a terminal: asked of the API, as this script has none. The shell says
+# its size, takes a changed one, and ends with what it started.
+key="$(cat "$WORK/data/admin-token")"
+api_id="$(sed -n 's/.*"service": *"\([0-9a-f]*\)".*/\1/p' "$WORK/api/.freeway.json" | head -1)"
+in_terminal() { # query, what the shell must say of the machine it is on
+  local base="http://127.0.0.1:18478/api/v1" out="$WORK/terminal.txt" session=""
+  curl -sN --max-time 60 -X POST -H "Authorization: Bearer $key" "$base/services/$api_id/shell?rows=31&cols=97$1" >"$out" 9>&- & local reader=$!
+  for _ in $(seq 1 60); do session="$(sed -n 's/.*"session":"\([0-9a-f]*\)".*/\1/p' "$out")"; [ -n "$session" ] && break; sleep 0.5; done
+  typed() { curl -s -o /dev/null -X POST -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -d "$1" "$base/shells/$session/input"; }
+  typed '{"text":"stty size; sleep 317 & tty\n"}'; sleep 1
+  typed '{"size":[40,120]}'; sleep 1
+  typed '{"text":"stty size; echo on-$(hostname)-$GREETING\n"}'; sleep 1
+  typed '{"text":"exit\n"}'
+  wait "$reader"
+  local missing=""
+  for want in '"terminal":true' '31 97' '/dev/pts/' '40 120' "$2" '"ok":true'; do grep -qF -- "$want" "$out" || missing="$missing [$want]"; done
+  [ -z "$missing" ] && echo "  ok   a shell in a terminal$3" || { echo "  FAIL a terminal$3 did not say$missing:"; cut -c1-300 "$out" | head -20; fails=$((fails + 1)); }
+}
+in_terminal "" "-hola" ", in a container of its own"
+in_terminal "&running=true" "on-$served_from-hola" ", in the running container"
+sleep 1
+[ "$(docker exec "$api_container" sh -c 'n=0; for p in /proc/[0-9]*; do tr "\0" " " < $p/cmdline 2>/dev/null | grep -q "^sleep 317" && n=$((n+1)); done; echo $n')" = 0 ] && echo "  ok   and what it started ended with it" || { echo "  FAIL a terminal's shell left something running"; fails=$((fails + 1)); }
 # What such a shell leaves running is stopped with it: nothing stays beside the app.
 left_by_shell() { docker exec "$api_container" sh -c 'n=0; for p in /proc/[0-9]*; do tr "\0" " " < $p/cmdline 2>/dev/null | grep -q "^sleep 311" && n=$((n+1)); done; echo $n'; }
 (cd "$WORK/api" && printf 'sleep 311 &\necho started\n' | "$FREEWAY" shell --running >/dev/null 2>&1) || true

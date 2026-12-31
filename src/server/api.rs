@@ -64,6 +64,9 @@ struct ShellQuery {
     /// Open the shell inside the running container, not in a new one.
     #[serde(default)]
     running: bool,
+    /// The size of the terminal to open it in, if there is to be one.
+    rows: Option<u16>,
+    cols: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -828,6 +831,7 @@ async fn open_shell(
 ) -> Result<Response, ApiError> {
     let svc = service(&st, &id)?;
     let running = q.running;
+    let size = q.rows.zip(q.cols);
     let q = EnvQuery {
         environment: q.environment,
     };
@@ -839,12 +843,18 @@ async fn open_shell(
         deploy::plan_run(&st, &svc, &env)
     }
     .map_err(conflict)?;
-    let lines = deploy::open_shell(st.clone(), plan).map_err(conflict)?;
-    Ok((
-        [(header::CONTENT_TYPE, "application/x-ndjson")],
-        Body::from_stream(lines),
-    )
-        .into_response())
+    let body = match size.filter(|_| st.runtime.is_docker()) {
+        Some(size) => match deploy::open_terminal(&st, &plan, size)
+            .await
+            .map_err(conflict)?
+        {
+            Some(lines) => Body::from_stream(lines),
+            // An engine that cannot: a shell without one, as before.
+            None => Body::from_stream(deploy::open_shell(st.clone(), plan).map_err(conflict)?),
+        },
+        None => Body::from_stream(deploy::open_shell(st.clone(), plan).map_err(conflict)?),
+    };
+    Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
 }
 
 #[derive(Deserialize)]
@@ -854,6 +864,9 @@ struct TypedInput {
     /// Nothing more will be typed.
     #[serde(default)]
     end: bool,
+    /// The terminal has this size now.
+    #[serde(default)]
+    size: Option<super::engine::Size>,
 }
 
 /// Type into an open shell.
@@ -864,6 +877,11 @@ async fn type_into_shell(
 ) -> Res<Value> {
     if input.text.as_ref().is_some_and(|t| t.len() > 64 * 1024) {
         return Err(bad("that is too much to type at once (64 KiB at most)"));
+    }
+    if let Some(size) = input.size {
+        if let Some(sizes) = st.sizes.lock().unwrap().get(&session) {
+            let _ = sizes.send(size);
+        }
     }
     deploy::type_into(&st, &session, input.text, input.end)
         .await
