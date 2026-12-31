@@ -35,8 +35,17 @@ FAKE_ARCH=aarch64; export FAKE_ARCH
 ! run && grep -q "could not download" "$WORK/out" && grep -q "the one before" "$WORK/to/freeway"; check $? "a missing file is an error, not an install"
 FAKE_ARCH=riscv64; ! run && grep -q "no build for riscv64" "$WORK/out"; check $? "a machine without a build is told so"
 unset FAKE_ARCH
-FAKE_OS=Darwin; export FAKE_OS; ! run && grep -q "macOS" "$WORK/out"; check $? "macOS is pointed to building it"
-unset FAKE_OS
+FAKE_OS=FreeBSD; export FAKE_OS; ! run && grep -q "for Linux and macOS" "$WORK/out"; check $? "another system is told so"
+# A Mac calls its processor arm64, and may have shasum but no sha256sum.
+FAKE_OS=Darwin; FAKE_ARCH=arm64; export FAKE_ARCH
+tar -czf "$WORK/release/freeway-aarch64-macos.tar.gz" -C "$WORK/pack" freeway
+(cd "$WORK/release" && sha256sum freeway-aarch64-macos.tar.gz | sed 's/ \*/  /' >SHA256SUMS)
+run && [ "$("$WORK/to/freeway" --version)" = "freeway 9.9.9" ]; check $? "a Mac gets the build for its processor"
+sed 's/command -v sha256sum/false/' install.sh >"$WORK/noshasum.sh"
+rm -rf "$WORK/to"; PATH="$WORK/bin:$PATH" sh "$WORK/noshasum.sh" >"$WORK/out" 2>&1 && [ -x "$WORK/to/freeway" ]; check $? "and one with only shasum too"
+printf 'x' >>"$WORK/release/freeway-aarch64-macos.tar.gz"
+! PATH="$WORK/bin:$PATH" sh "$WORK/noshasum.sh" >"$WORK/out" 2>&1 && grep -q "does not match its checksum" "$WORK/out"; check $? "where a changed download is refused as well"
+unset FAKE_OS FAKE_ARCH
 half="$WORK/half.sh"; head -c $(($(wc -c <install.sh) - 12)) install.sh >"$half"
 rm -rf "$WORK/to"; PATH="$WORK/bin:$PATH" sh "$half" >/dev/null 2>&1; [ ! -e "$WORK/to" ]; check $? "half of the script does nothing"
 

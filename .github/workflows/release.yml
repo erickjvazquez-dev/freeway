@@ -40,6 +40,33 @@ jobs:
           path: out/*
           if-no-files-found: error
 
+  macos:
+    # Both kinds of Mac from one runner: the compiler there builds for either.
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      # Without this, tar adds a hidden file for each file's extra attributes.
+      COPYFILE_DISABLE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          mkdir -p out
+          for arch in aarch64 x86_64; do
+            rustup target add "$arch-apple-darwin"
+            cargo build --release --locked --target "$arch-apple-darwin"
+            mkdir -p "pack-$arch"
+            cp "target/$arch-apple-darwin/release/freeway" LICENSE README.md "pack-$arch/"
+            tar -czf "out/freeway-$arch-macos.tar.gz" --uid 0 --gid 0 -C "pack-$arch" freeway LICENSE README.md
+          done
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freeway-macos
+          path: out/*
+          if-no-files-found: error
+
   windows:
     runs-on: windows-latest
     timeout-minutes: 40
@@ -63,13 +90,13 @@ jobs:
           if-no-files-found: error
 
   checksums:
-    needs: [linux, windows]
+    needs: [linux, macos, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
         with: { path: files, merge-multiple: true }
-      - run: cd files && test "$(ls | wc -l)" = 3 && sha256sum * | tee ../SHA256SUMS
+      - run: cd files && test "$(ls | wc -l)" = 5 && sha256sum * | tee ../SHA256SUMS
       - uses: actions/upload-artifact@v4
         with: { name: SHA256SUMS, path: SHA256SUMS, if-no-files-found: error }
 
@@ -107,6 +134,32 @@ jobs:
           curl -sf --retry 5 --retry-all-errors -H 'Host: hello.hello.localhost' http://127.0.0.1:8080/ | grep hello
           freeway delete --project --yes
 
+  try-macos:
+    needs: checksums
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: files, merge-multiple: true }
+      # No container engine on these runners, so apps run as processes.
+      - name: install, deploy a site, stop
+        run: |
+          FREEWAY_RELEASE_URL="file://$PWD/files" sh install.sh
+          export PATH="$HOME/.local/bin:$PATH"
+          freeway server --runtime process > server.log 2>&1 &
+          server=$!
+          for _ in $(seq 100); do curl -sf -o /dev/null http://127.0.0.1:7878/health && break; sleep 0.2; done
+          mkdir hello && echo '<h1>hello</h1>' > hello/index.html && cd hello
+          freeway login && freeway init hello && freeway up
+          curl -sf --retry 5 --retry-all-errors -H 'Host: hello.hello.localhost' http://127.0.0.1:8080/ | grep hello
+          kill "$server"; wait "$server" || true
+          sleep 1; ! pgrep -fl "freeway (supervise|static-serve)"
+
   try-windows:
     needs: checksums
     runs-on: windows-latest
@@ -128,7 +181,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push'
-    needs: [try-linux, try-windows]
+    needs: [try-linux, try-macos, try-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
