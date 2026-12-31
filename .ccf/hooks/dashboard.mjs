@@ -236,6 +236,14 @@ try {
   await new Promise((r) => receiver.listen(0, "127.0.0.1", r));
   await ev("document.querySelectorAll('header a, a').forEach((a) => { if (a.getAttribute('href')?.startsWith('#/p/')) location.hash = a.getAttribute('href'); })");
   expect(await until("Save limits"), "the project page has its alerts");
+  const shared = () => ev("document.querySelector('#shared').innerText");
+  await ev("(() => { const [k, v] = document.querySelectorAll('#shared input'); k.value = 'SHOWN'; v.value = 'one-for-all'; document.querySelector('#shared form').requestSubmit(); })()");
+  expect(await until("one-for-all"), "a shared variable can be set");
+  expect(await ev("document.documentElement.scrollWidth <= innerWidth"), "and the page still fits the screen");
+  await ev("[...document.querySelectorAll('#shared tr')].find((r) => r.innerText.includes('SHOWN')).querySelector('button').click()");
+  for (let i = 0; i < 30 && (await shared()).includes("SHOWN"); i++) await sleep(100);
+  expect(!(await shared()).includes("SHOWN"), "and removed");
+  await until("Save limits");
   const alerts = () => ev("document.querySelector('#alerts').innerText");
   const field = (label) => `document.querySelector('#alerts [aria-label="${label}"]')`;
   const values = () => ev("[...document.querySelectorAll('#alerts input[type=number]')].map((i) => i.value).join()");

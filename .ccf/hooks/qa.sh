@@ -213,6 +213,8 @@ image = "busybox:1.36"
 start = 'mkdir -p /www && printf "AUTH %s\r\nECHO it-works\r\nQUIT\r\n" "$PW" | nc store 6379 | tr -d "\r" >/www/index.html && exec httpd -f -p 8080 -h /www'
 port = 8080
 variables = { PW = "${{store.PW}}" }
+[shared]
+KEY = { generate = true }
 TOML
 (cd "$WORK/file" && "$FREEWAY" init fromfile >/dev/null && "$FREEWAY" config apply --yes >"$WORK/file.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/file.log"; }
 said="$(curl -s -m 20 -H "Host: front.fromfile.localhost" "http://127.0.0.1:$PROXY/" | grep -c '^it-works$')"
@@ -304,9 +306,9 @@ echo "QA: node app with variables and a health check"
 (cd "$WORK/site" && "$FREEWAY" add api >/dev/null)
 (cd "$WORK/api" && "$FREEWAY" link qa api >/dev/null \
   && "$FREEWAY" set --healthcheck /health --memory 96 --cpus 0.5 >/dev/null \
-  && "$FREEWAY" variables set GREETING=hola 'REDIS_URL=${{cache.REDIS_URL}}' "MULTI=$(printf 'one\ntwo\nthree')" 'SPACED= "two  spaces" # kept ' >/dev/null \
+  && "$FREEWAY" variables --shared set WORD=hola SPARE=x >/dev/null && "$FREEWAY" variables unset --shared SPARE >/dev/null && "$FREEWAY" variables set 'GREETING=${{shared.WORD}}' 'REDIS_URL=${{cache.REDIS_URL}}' "MULTI=$(printf 'one\ntwo\nthree')" 'SPACED= "two  spaces" # kept ' >/dev/null \
   && "$FREEWAY" up >"$WORK/up3.log" 2>&1) || { fails=$((fails + 1)); tail -30 "$WORK/up3.log"; }
-check "node app sees its variable" api.qa.localhost / "greeting=hola"
+check "node app sees its variable, a shared one" api.qa.localhost / "greeting=hola"
 check "reference to another service resolves" api.qa.localhost / "redis=redis://default:"
 check "a value of several lines arrives whole" api.qa.localhost / "lines=3"
 check "spaces, quotes and # arrive as typed" api.qa.localhost / 'spaced=[ "two  spaces" # kept ]'

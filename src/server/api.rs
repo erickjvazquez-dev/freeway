@@ -196,7 +196,7 @@ pub fn may(role: &str, method: &axum::http::Method, path: &str) -> bool {
     let looks = *method == Method::GET
         && !matches!(
             parts[..],
-            ["tokens"] | ["services", _, "variables"] | ["backups", ..]
+            ["tokens"] | ["services" | "projects", _, "variables"] | ["backups", ..]
         );
     let deploys = *method == Method::POST
         && matches!(
@@ -591,6 +591,11 @@ fn apply(svc: &mut Service, input: ServiceInput, docker: bool) -> Result<(), Api
     }
     if let Some(name) = input.name {
         validate::name(&name).map_err(bad)?;
+        if name == super::db::SHARED && svc.name != name {
+            return Err(bad(
+                "\"shared\" is what the variables of all services are referred to by; choose another name",
+            ));
+        }
         svc.name = name;
     }
     field(&mut svc.image, input.image, validate::image_ref)?;
@@ -1359,6 +1364,13 @@ pub(super) async fn preview_event(
                         .iter()
                         .find(|e| e.name == "production")
                         .or(envs.first());
+                    if let Some(from) = from {
+                        let copy = VariablesUpdate {
+                            set: st.db.shared_variables(&from.id)?,
+                            ..Default::default()
+                        };
+                        st.db.update_shared_variables(&env.id, &copy)?;
+                    }
                     let with_variables = |id: &str| -> Result<(), ApiError> {
                         if let Some(from) = from {
                             let copy = VariablesUpdate {
@@ -1488,6 +1500,35 @@ async fn get_variables(
     Ok(Json(st.db.variables(&svc.id, &env.id)?))
 }
 
+fn check_variables(update: &VariablesUpdate) -> Result<(), ApiError> {
+    for (key, value) in &update.set {
+        validate::env_key(key).map_err(bad)?;
+        validate::env_value(value).map_err(bad)?;
+    }
+    Ok(())
+}
+
+async fn get_shared_variables(
+    State(st): St,
+    Path(key): Path<String>,
+    Query(q): Query<EnvQuery>,
+) -> Res<BTreeMap<String, String>> {
+    let env = environment(&st, &project(&st, &key)?.id, &q)?;
+    Ok(Json(st.db.shared_variables(&env.id)?))
+}
+
+async fn put_shared_variables(
+    State(st): St,
+    Path(key): Path<String>,
+    Query(q): Query<EnvQuery>,
+    Json(update): Json<VariablesUpdate>,
+) -> Res<BTreeMap<String, String>> {
+    let env = environment(&st, &project(&st, &key)?.id, &q)?;
+    check_variables(&update)?;
+    st.db.update_shared_variables(&env.id, &update)?;
+    Ok(Json(st.db.shared_variables(&env.id)?))
+}
+
 async fn put_variables(
     State(st): St,
     Path(id): Path<String>,
@@ -1496,10 +1537,7 @@ async fn put_variables(
 ) -> Res<BTreeMap<String, String>> {
     let svc = service(&st, &id)?;
     let env = environment(&st, &svc.project_id, &q)?;
-    for (key, value) in &update.set {
-        validate::env_key(key).map_err(bad)?;
-        validate::env_value(value).map_err(bad)?;
-    }
+    check_variables(&update)?;
     st.db.update_variables(&svc.id, &env.id, &update)?;
     Ok(Json(st.db.variables(&svc.id, &env.id)?))
 }
@@ -1949,6 +1987,10 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/projects/{id}/environments", post(create_environment))
         .route("/projects/{id}/services", post(create_service))
         .route(
+            "/projects/{id}/variables",
+            get(get_shared_variables).put(put_shared_variables),
+        )
+        .route(
             "/projects/{id}/alerts",
             get(get_alerts).put(put_alerts).delete(delete_alerts),
         )
@@ -2118,6 +2160,8 @@ mod tests {
         }
         assert!(ok(Method::GET, "/projects/mine/alerts".into()));
         assert!(!ok(Method::GET, "/projects/other/alerts".into()));
+        assert!(ok(Method::PUT, "/projects/mine/variables".into()));
+        assert!(!ok(Method::GET, "/projects/other/variables".into()));
         // An encoded path is refused to a role that is not admin as well.
         assert!(!super::may("deploy", &Method::GET, "/projects/oth%65r"));
         assert!(!super::may("read", &Method::GET, "/services/x%2Fvariables"));
@@ -2139,6 +2183,8 @@ mod tests {
         for path in [
             "/tokens",
             "/services/abc/variables",
+            "/projects/shop/variables",
+            "/api/v1/projects/shop/variables/",
             "/api/v1/tokens/",
             "/backups/b1/download",
             "/api/v1/backups/b1/download/",
@@ -2169,6 +2215,7 @@ mod tests {
             (Method::PUT, "/services/abc/branch"),
             (Method::POST, "/services/abc/deploy/extra"),
             (Method::PUT, "/services/abc/variables"),
+            (Method::PUT, "/projects/shop/variables"),
             (Method::PATCH, "/services/abc"),
             (Method::DELETE, "/services/abc"),
             (Method::DELETE, "/tokens/t1"),

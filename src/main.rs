@@ -474,6 +474,10 @@ enum Cmd {
     },
     /// Show or change the linked service's variables.
     Variables {
+        /// The environment's shared ones instead, which every service can
+        /// refer to as ${{shared.KEY}}
+        #[arg(long, global = true)]
+        shared: bool,
         #[command(subcommand)]
         cmd: Option<VarCmd>,
     },
@@ -646,10 +650,10 @@ fn main() {
             grep,
             ignore_case,
         } => ctx().and_then(|c| cli::logs(&c, follow, deployment, grep, ignore_case)),
-        Cmd::Variables { cmd } => ctx().and_then(|c| match cmd {
-            None => cli::variables(&c, vec![], vec![]),
-            Some(VarCmd::Set { pairs }) => cli::variables(&c, pairs, vec![]),
-            Some(VarCmd::Unset { keys }) => cli::variables(&c, vec![], keys),
+        Cmd::Variables { shared, cmd } => ctx().and_then(|c| match cmd {
+            None => cli::variables(&c, shared, vec![], vec![]),
+            Some(VarCmd::Set { pairs }) => cli::variables(&c, shared, pairs, vec![]),
+            Some(VarCmd::Unset { keys }) => cli::variables(&c, shared, vec![], keys),
         }),
         Cmd::Domain { host, remove } => ctx().and_then(|c| cli::domain(&c, host, remove)),
         Cmd::Status => ctx().and_then(|c| cli::status(&c)),

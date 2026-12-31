@@ -8,6 +8,7 @@
 //! name are never touched, as deleting one deletes its data.
 
 use crate::cli::{random_secret, watch, Ctx};
+use crate::server::db::SHARED;
 use crate::{model::*, say};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,9 @@ pub const FILE: &str = "freeway.toml";
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct File {
+    /// Variables that every service can refer to as ${{shared.KEY}}.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    shared: BTreeMap<String, Variable>,
     #[serde(default)]
     services: BTreeMap<String, Wanted>,
 }
@@ -246,16 +250,7 @@ fn plan(name: &str, wanted: &Wanted, now: &Now, remove: bool) -> Plan {
     let asked = wanted.settings();
     let have = now.service.as_ref().map(Wanted::of).unwrap_or_default();
     let have = have.settings();
-    let leftover = |p: &mut Plan, what: String| {
-        if remove {
-            p.changes.push(format!("{what}: removed"));
-        } else {
-            p.notes.push(format!(
-                "{what} is not in the file and stays; --remove removes it"
-            ));
-        }
-        remove
-    };
+    let leftover = |p: &mut Plan, what: String| p.leftover(remove, what);
 
     for (setting, field, empty) in SETTINGS {
         let (old, new) = (have.get(setting), asked.get(setting));
@@ -283,29 +278,8 @@ fn plan(name: &str, wanted: &Wanted, now: &Now, remove: bool) -> Plan {
         p.deploy |= !AT_ONCE.contains(&setting);
     }
 
-    for (key, value) in &wanted.variables {
-        let old = now.variables.get(key);
-        let new = match (value, old) {
-            (Variable::Text(new), old) if old != Some(new) => new.clone(),
-            (Variable::Kept(Kept::Generate(true)), None) => random_secret(),
-            (Variable::Kept(_), None) => {
-                p.notes.push(format!(
-                    "variable {key} has no value yet: freeway -s {name} variables set {key}=..."
-                ));
-                continue;
-            }
-            _ => continue,
-        };
-        // Never the value: a plan is read in terminals and in CI logs.
-        let how = if old.is_some() { "changed" } else { "new" };
-        p.changes.push(format!("variable {key}: {how}"));
-        p.set.insert(key.clone(), new);
-    }
-    for key in now.variables.keys() {
-        if !wanted.variables.contains_key(key) && leftover(&mut p, format!("variable {key}")) {
-            p.unset.push(key.clone());
-        }
-    }
+    let command = format!("freeway -s {name} variables");
+    p.variables(&wanted.variables, &now.variables, remove, &command);
     p.deploy |= !p.set.is_empty() || !p.unset.is_empty();
 
     for host in &wanted.domains {
@@ -365,7 +339,91 @@ fn plan(name: &str, wanted: &Wanted, now: &Now, remove: bool) -> Plan {
     p
 }
 
+/// What to do to the variables all services can refer to.
+fn plan_shared(
+    wanted: &BTreeMap<String, Variable>,
+    now: &BTreeMap<String, String>,
+    remove: bool,
+) -> Plan {
+    let mut p = Plan {
+        name: "shared variables".into(),
+        id: Some(String::new()),
+        ..Plan::default()
+    };
+    p.variables(wanted, now, remove, "freeway variables --shared");
+    p
+}
+
 impl Plan {
+    /// Something the server has and the file does not. Says so, and returns
+    /// whether it is to go.
+    fn leftover(&mut self, remove: bool, what: String) -> bool {
+        if remove {
+            self.changes.push(format!("{what}: removed"));
+        } else {
+            self.notes.push(format!(
+                "{what} is not in the file and stays; --remove removes it"
+            ));
+        }
+        remove
+    }
+
+    /// `command` is what sets such a variable by hand.
+    fn variables(
+        &mut self,
+        wanted: &BTreeMap<String, Variable>,
+        now: &BTreeMap<String, String>,
+        remove: bool,
+        command: &str,
+    ) {
+        for (key, value) in wanted {
+            let old = now.get(key);
+            let new = match (value, old) {
+                (Variable::Text(new), old) if old != Some(new) => new.clone(),
+                (Variable::Kept(Kept::Generate(true)), None) => random_secret(),
+                (Variable::Kept(_), None) => {
+                    self.notes.push(format!(
+                        "variable {key} has no value yet: {command} set {key}=..."
+                    ));
+                    continue;
+                }
+                _ => continue,
+            };
+            // Never the value: a plan is read in terminals and in CI logs.
+            let how = if old.is_some() { "changed" } else { "new" };
+            self.changes.push(format!("variable {key}: {how}"));
+            self.set.insert(key.clone(), new);
+        }
+        for key in now.keys() {
+            if !wanted.contains_key(key) && self.leftover(remove, format!("variable {key}")) {
+                self.unset.push(key.clone());
+            }
+        }
+    }
+
+    /// Deploy a service whose variables refer to a shared one that changes.
+    fn follow_shared(&mut self, shared: &Plan, wanted: &Wanted, now: &Now) {
+        let changed = shared.set.keys().chain(&shared.unset);
+        let texts = wanted.variables.values().filter_map(|v| match v {
+            Variable::Text(t) => Some(t),
+            Variable::Kept(_) => None,
+        });
+        let texts: Vec<_> = texts.chain(now.variables.values()).collect();
+        for key in changed {
+            // As the server finds them: with or without spaces.
+            let at = |t: &&String| {
+                t.split("${{").skip(1).any(|r| {
+                    let name = r.split("}}").next().and_then(|r| r.split_once('.'));
+                    name.is_some_and(|(s, k)| s.trim() == SHARED && k.trim() == key)
+                })
+            };
+            if now.deployed && texts.iter().any(at) {
+                self.changes.push(format!("shared variable {key} changes"));
+                self.deploy = true;
+            }
+        }
+    }
+
     fn changes_nothing(&self) -> bool {
         self.id.is_some() && self.changes.is_empty()
     }
@@ -408,9 +466,14 @@ fn services(ctx: &Ctx) -> Result<Vec<ServiceStatus>> {
     Ok(detail.services)
 }
 
+fn shared_path(ctx: &Ctx) -> String {
+    format!("/projects/{}/variables{}", ctx.link.project, ctx.q())
+}
+
 /// Compare the file with the server and say what differs.
-fn compare(ctx: &Ctx, file: &File, remove: bool) -> Result<Vec<Plan>> {
+fn compare(ctx: &Ctx, file: &File, remove: bool) -> Result<(Plan, Vec<Plan>)> {
     let mut have = services(ctx)?;
+    let shared = plan_shared(&file.shared, &ctx.client.get(&shared_path(ctx))?, remove);
     let mut plans = Vec::new();
     for (name, wanted) in &file.services {
         let found = have.iter().position(|s| s.service.name == *name);
@@ -418,10 +481,13 @@ fn compare(ctx: &Ctx, file: &File, remove: bool) -> Result<Vec<Plan>> {
             Some(at) => now(ctx, have.swap_remove(at))?,
             None => Now::default(),
         };
-        plans.push(plan(name, wanted, &now, remove));
+        let mut p = plan(name, wanted, &now, remove);
+        p.follow_shared(&shared, wanted, &now);
+        plans.push(p);
     }
     say!("Environment {}", ctx.env);
-    for p in &plans {
+    let any = !shared.changes_nothing() || !shared.notes.is_empty() || !file.shared.is_empty();
+    for p in any.then_some(&shared).into_iter().chain(&plans) {
         for line in p.lines() {
             say!("{line}");
         }
@@ -430,13 +496,13 @@ fn compare(ctx: &Ctx, file: &File, remove: bool) -> Result<Vec<Plan>> {
     for s in have {
         say!("  {} (not in the file, left alone)", s.service.name);
     }
-    Ok(plans)
+    Ok((shared, plans))
 }
 
 /// Show what `apply` would do. Returns whether that is anything.
 pub fn show(ctx: &Ctx, path: &Path, remove: bool) -> Result<bool> {
-    let plans = compare(ctx, &read(path)?, remove)?;
-    let changes = !plans.iter().all(Plan::changes_nothing);
+    let (shared, plans) = compare(ctx, &read(path)?, remove)?;
+    let changes = !plans.iter().chain([&shared]).all(Plan::changes_nothing);
     if changes {
         say!("Nothing was changed. `freeway config apply --yes` does this.");
     } else {
@@ -451,7 +517,12 @@ pub fn apply(ctx: &Ctx, path: &Path, remove: bool, yes: bool, no_deploy: bool) -
         return Ok(());
     }
     let file = read(path)?;
-    let plans = compare(ctx, &file, remove)?;
+    let (shared, plans) = compare(ctx, &file, remove)?;
+    if !shared.changes_nothing() {
+        let body = json!({ "set": shared.set, "unset": shared.unset });
+        let _: Value = ctx.client.put(&shared_path(ctx), &body)?;
+        say!("The shared variables are saved.");
+    }
     let order = in_order(&file.services);
     let mut to_deploy = Vec::new();
     for p in plans.iter().filter(|p| !p.changes_nothing()) {
@@ -565,14 +636,17 @@ fn as_file(now: &Now) -> Wanted {
         schedule: b.schedule.clone(),
         keep: b.keep,
     });
-    for (key, value) in &now.variables {
-        let value = match only_a_reference(value) {
-            true => Variable::Text(value.clone()),
-            false => Variable::Kept(Kept::Keep(true)),
-        };
-        w.variables.insert(key.clone(), value);
-    }
+    w.variables = without_values(&now.variables);
     w
+}
+
+fn without_values(variables: &BTreeMap<String, String>) -> BTreeMap<String, Variable> {
+    let shown = |value: &String| match only_a_reference(value) {
+        true => Variable::Text(value.clone()),
+        false => Variable::Kept(Kept::Keep(true)),
+    };
+    let each = variables.iter().map(|(k, v)| (k.clone(), shown(v)));
+    each.collect()
 }
 
 const HEADER: &str = "\
@@ -581,6 +655,8 @@ const HEADER: &str = "\
 # Settings are named as the flags of `freeway set` are.
 # A variable is a text, or { keep = true } for a value that is only on the
 # server, or { generate = true } for a password made up when there is none.
+# Those under [shared] are for all services, which refer to them as
+# ${{shared.KEY}}.
 ";
 
 pub fn pull(ctx: &Ctx, path: &Path, force: bool) -> Result<()> {
@@ -590,7 +666,15 @@ pub fn pull(ctx: &Ctx, path: &Path, force: bool) -> Result<()> {
             path.display()
         );
     }
-    let mut file = File::default();
+    let shared: BTreeMap<String, String> = ctx.client.get(&shared_path(ctx))?;
+    let mut file = File {
+        // A reference in one of these is not looked up: it is a text like any.
+        shared: shared
+            .into_keys()
+            .map(|key| (key, Variable::Kept(Kept::Keep(true))))
+            .collect(),
+        ..File::default()
+    };
     for status in services(ctx)? {
         let name = status.service.name.clone();
         file.services.insert(name, as_file(&now(ctx, status)?));
@@ -621,6 +705,44 @@ mod tests {
         serde_json::from_value(all).unwrap()
     }
 
+    #[test]
+    fn a_shared_variable_that_changes_deploys_who_refers_to_it() {
+        let file: File = toml::from_str(
+            "[shared]\nKEY = 'new'\nSAME = 'x'\nPW = { generate = true }\n[services.web]\n",
+        )
+        .unwrap();
+        let have = [("KEY", "old"), ("SAME", "x"), ("OLD", "y")]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into();
+        let shared = plan_shared(&file.shared, &have, false);
+        assert_eq!(shared.set["KEY"], "new");
+        assert!(shared.set["PW"].len() >= 32 && !shared.set.contains_key("SAME"));
+        assert!(shared.unset.is_empty() && shared.notes[0].contains("OLD"));
+        assert!(!shared.lines().concat().contains("new\""));
+        assert_eq!(plan_shared(&file.shared, &have, true).unset, ["OLD"]);
+
+        let deploys = |value: &str, deployed: bool| {
+            let mut now = full();
+            now.deployed = deployed;
+            now.variables = [("K".to_string(), value.to_string())].into();
+            let wanted = as_file(&now);
+            let mut p = plan("web", &wanted, &now, false);
+            assert!(p.changes_nothing(), "{:?}", p.changes);
+            p.follow_shared(&shared, &wanted, &now);
+            p.deploy && !p.changes_nothing()
+        };
+        assert!(deploys("a ${{ shared.KEY }} b", true));
+        assert!(!deploys("${{shared.KEY}}", false), "nothing runs yet");
+        for other in [
+            "${{shared.SAME}}",
+            "${{db.KEY}}",
+            "shared.KEY",
+            "${{shared.KEYS}}",
+        ] {
+            assert!(!deploys(other, true), "{other}");
+        }
+    }
+
     fn full() -> Now {
         let cron = json!({ "id": "c1", "service_id": "s1", "environment_id": "e",
             "schedule": "0 3 * * *", "command": "clean", "last_run": null, "last_ok": null });
@@ -648,6 +770,7 @@ mod tests {
         let now = full();
         let file = File {
             services: [("web".to_string(), as_file(&now))].into(),
+            ..File::default()
         };
         let text = toml::to_string(&file).unwrap();
         assert!(!text.contains("hidden"), "{text}");

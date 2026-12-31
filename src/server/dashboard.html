@@ -366,7 +366,20 @@ async function projectView(id) {
       const s = await api("POST", "/projects/" + d.project.id + "/services", body);
       location.hash = "#/s/" + s.id;
     }) }, name, src, el("button", { class: "btn" }, "Add")),
+    await sharedCard(d.project.id),
     alertsCard(d.project.id));
+}
+
+async function sharedCard(id) {
+  const at = "/projects/" + id + "/variables" + q(), vars = await api("GET", at);
+  const k = el("input", { placeholder: "KEY", required: true, "aria-label": "Shared variable name" }), v = el("input", { placeholder: "value", class: "grow", "aria-label": "Shared variable value" });
+  return [el("h2", null, "Shared variables"), el("div", { class: "card", id: "shared" },
+    el("table", null, Object.entries(vars).map(([key, val]) => el("tr", null,
+      el("td", null, el("code", null, key)), el("td", null, el("code", null, val)),
+      el("td", { style: "width:4rem;text-align:right" }, el("button", { class: "link", onclick: act(async () => { await api("PUT", at, { unset: [key] }); route(); }) }, "Remove"))))),
+    el("form", { class: "row", style: "margin-top:.6rem", onsubmit: act(async () => { await api("PUT", at, { set: { [k.value.trim()]: v.value } }); route(); }) },
+      k, v, el("button", { class: "btn quiet" }, "Set")),
+    el("p", { class: "dim" }, "Any service in this environment can use one as ${{shared.KEY}} in its own variables. Changes apply on its next deploy."))];
 }
 
 async function serviceView(id) {

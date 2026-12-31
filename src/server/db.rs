@@ -70,6 +70,10 @@ CREATE TABLE IF NOT EXISTS variables(
   environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
   key TEXT NOT NULL, value TEXT NOT NULL, enc INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(service_id, environment_id, key));
+CREATE TABLE IF NOT EXISTS shared_variables(
+  environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  key TEXT NOT NULL, value TEXT NOT NULL,
+  PRIMARY KEY(environment_id, key));
 CREATE TABLE IF NOT EXISTS deployments(
   id TEXT PRIMARY KEY,
   service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
@@ -244,6 +248,9 @@ fn domain_row(r: &Row) -> R<Domain> {
         url: String::new(),
     })
 }
+
+/// The name shared variables are referred to by, in the place of a service's.
+pub const SHARED: &str = "shared";
 
 /// What a sealed variable is bound to: it only opens for this exact row.
 fn var_context(service_id: &str, env_id: &str, key: &str) -> String {
@@ -696,15 +703,57 @@ impl Db {
             [service_id, env_id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )?;
+        self.unseal(service_id, env_id, rows)
+    }
+
+    fn unseal(
+        &self,
+        owner: &str,
+        env_id: &str,
+        rows: Vec<(String, String)>,
+    ) -> R<BTreeMap<String, String>> {
         rows.into_iter()
             .map(|(key, sealed)| {
                 let value = self
                     .1
-                    .open(&var_context(service_id, env_id, &key), &sealed)
+                    .open(&var_context(owner, env_id, &key), &sealed)
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
                 Ok((key, value))
             })
             .collect()
+    }
+
+    /// The variables every service of an environment can refer to.
+    pub fn shared_variables(&self, env_id: &str) -> R<BTreeMap<String, String>> {
+        let rows = self.list(
+            "SELECT key,value FROM shared_variables WHERE environment_id=?",
+            [env_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        self.unseal(SHARED, env_id, rows)
+    }
+
+    pub fn update_shared_variables(&self, env_id: &str, u: &VariablesUpdate) -> R<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        for key in &u.unset {
+            tx.execute(
+                "DELETE FROM shared_variables WHERE environment_id=? AND key=?",
+                params![env_id, key],
+            )?;
+        }
+        for (key, value) in &u.set {
+            tx.execute(
+                "INSERT INTO shared_variables VALUES(?,?,?)
+                 ON CONFLICT(environment_id,key) DO UPDATE SET value=excluded.value",
+                params![
+                    env_id,
+                    key,
+                    self.1.seal(&var_context(SHARED, env_id, key), value)
+                ],
+            )?;
+        }
+        tx.commit()
     }
 
     pub fn update_variables(&self, service_id: &str, env_id: &str, u: &VariablesUpdate) -> R<()> {
@@ -1758,6 +1807,38 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM alerts", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn shared_variables_belong_to_one_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _, env) = seeded(&dir.path().join("t.db"), 1);
+        let project = db.projects().unwrap().remove(0);
+        let staging = db.create_environment(&project.id, "staging").unwrap();
+        db.update_shared_variables(&env, &set(&[("KEY", "s3cr3t-value-51"), ("GONE", "x")]))
+            .unwrap();
+        db.update_shared_variables(&staging.id, &set(&[("KEY", "other")]))
+            .unwrap();
+        let change = VariablesUpdate {
+            unset: vec!["GONE".into()],
+            ..set(&[("KEY", "s3cr3t-value-52")])
+        };
+        db.update_shared_variables(&env, &change).unwrap();
+        let now = db.shared_variables(&env).unwrap();
+        assert_eq!(now, set(&[("KEY", "s3cr3t-value-52")]).set);
+        assert_eq!(db.shared_variables(&staging.id).unwrap()["KEY"], "other");
+        let stored: String = db
+            .c()
+            .query_row(
+                "SELECT group_concat(value) FROM shared_variables",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!stored.contains("s3cr3t") && !stored.contains("other"));
+        // They go with their environment.
+        db.delete_environment(&staging.id).unwrap();
+        assert!(db.shared_variables(&staging.id).unwrap().is_empty());
     }
 
     #[test]

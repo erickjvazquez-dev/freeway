@@ -96,7 +96,7 @@ freeway up [--service name] [-d]   deploy this folder
 freeway add <name> --image IMG | --repo URL | --template postgres|mysql|mongodb|redis|s3
 freeway deploy [deployment]        deploy again, or roll back to an earlier deployment
 freeway logs [-f] [--grep TEXT [-i]]  log of the latest deployment; -f follows it live, and on into the next deployment; --grep shows only lines containing TEXT, -i in any case
-freeway variables [set K=V ... | unset K ...]
+freeway variables [--shared] [set K=V ... | unset K ...]   --shared: one value for all services of the environment, used as ${{shared.K}}
 freeway set --start CMD --build CMD --port N --healthcheck /path --volume /data --memory MiB --cpus N
 freeway stats                      requests in the last hour; processor, memory, network and disk in use right now
 freeway run -- CMD                 run one command in the live build, with its variables and volume; output shows as it is printed

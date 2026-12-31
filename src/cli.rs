@@ -871,8 +871,12 @@ pub fn logs(
     Ok(())
 }
 
-pub fn variables(ctx: &Ctx, set: Vec<String>, unset: Vec<String>) -> Result<()> {
-    let path = format!("/services/{}/variables{}", ctx.service()?, ctx.q());
+pub fn variables(ctx: &Ctx, shared: bool, set: Vec<String>, unset: Vec<String>) -> Result<()> {
+    let path = if shared {
+        format!("/projects/{}/variables{}", ctx.link.project, ctx.q())
+    } else {
+        format!("/services/{}/variables{}", ctx.service()?, ctx.q())
+    };
     let changed = !set.is_empty() || !unset.is_empty();
     let vars: BTreeMap<String, String> = if changed {
         let mut pairs = BTreeMap::new();
@@ -890,8 +894,12 @@ pub fn variables(ctx: &Ctx, set: Vec<String>, unset: Vec<String>) -> Result<()> 
     for (k, v) in &vars {
         say!("{k}={v}");
     }
-    if changed {
+    if changed && shared {
+        say!("Saved. A service that refers to one, as in KEY=${{{{shared.KEY}}}}, picks it up on its next deploy.");
+    } else if changed {
         say!("Saved. Run `freeway deploy` for the running app to pick this up.");
+    } else if vars.is_empty() && shared {
+        say!("No shared variables. Add one with `freeway variables --shared set KEY=value`.");
     } else if vars.is_empty() {
         say!("No variables set. Add one with `freeway variables set KEY=value`.");
     }

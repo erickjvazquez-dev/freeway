@@ -8,6 +8,7 @@ use super::{
     runtime::{logline, missing_from, same_run, Launch, Restart},
     AppState,
 };
+use crate::server::db::SHARED;
 use crate::{
     detect,
     model::{Deployment, Environment, Project, Service},
@@ -343,7 +344,7 @@ async fn clone_repo(
 }
 
 /// The environment a deployment runs with: variables freeway provides, then the
-/// service's own, with `${{service.KEY}}` references resolved.
+/// service's own, with `${{service.KEY}}` and `${{shared.KEY}}` resolved.
 pub fn resolve_env(
     st: &AppState,
     svc: &Service,
@@ -352,8 +353,14 @@ pub fn resolve_env(
     port: u16,
 ) -> Result<Vec<(String, String)>, String> {
     let siblings = st.db.services(&proj.id).unwrap_or_default();
+    let shared = st
+        .db
+        .shared_variables(&env.id)
+        .map_err(|e| format!("the shared variables could not be read: {e}"))?;
     let lookup = |service: &str, key: &str| -> Option<String> {
-        let other = siblings.iter().find(|s| s.name == service)?;
+        let Some(other) = siblings.iter().find(|s| s.name == service) else {
+            return shared.get(key).filter(|_| service == SHARED).cloned();
+        };
         match key {
             "FREEWAY_PRIVATE_DOMAIN" => Some(other.name.clone()),
             "FREEWAY_PUBLIC_DOMAIN" => Some(st.default_host(other, proj, env)),
@@ -2725,6 +2732,7 @@ mod tests {
             ..Default::default()
         };
         st.db.update_variables(&svc.id, &prod.id, &secret).unwrap();
+        st.db.update_shared_variables(&prod.id, &secret).unwrap();
         st.db.set_webhook_secret(&svc.id, "whsec_x").unwrap();
         // The project also runs a cache from an image, and a second app
         // from a repository of its own.
@@ -2812,6 +2820,24 @@ mod tests {
             st.db.variables(&svc.id, &preview.id).unwrap()["API_KEY"],
             "k-123"
         );
+        let refers = crate::model::VariablesUpdate {
+            set: [
+                ("A".to_string(), "<${{shared.API_KEY}}>".to_string()),
+                (
+                    "B".to_string(),
+                    "${{shared.NONE}}${{none.API_KEY}}".to_string(),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        st.db
+            .update_variables(&svc.id, &preview.id, &refers)
+            .unwrap();
+        let env = resolve_env(&st, &svc, &project, &preview, 1).unwrap();
+        let value = |key: &str| env.iter().find(|(k, _)| k == key).unwrap().1.clone();
+        assert_eq!(value("A"), "<k-123>", "shared variables come along");
+        assert_eq!(value("B"), "${{shared.NONE}}${{none.API_KEY}}");
         // The cache comes along, with its variables; the other app, which
         // has a repository and requests of its own, does not.
         assert_eq!(
