@@ -159,6 +159,7 @@ mod tests {
             deploy_on_push: None,
             root: None,
             dockerfile: None,
+            worker: None,
         };
         st.db.insert_service(&svc).unwrap();
         let every = st

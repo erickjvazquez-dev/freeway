@@ -83,6 +83,7 @@ From my knowledge of Railway, not checked against its current documentation. "Ye
 | Deploy logs | Yes: followed live from the CLI across deployments and in the dashboard; `freeway logs --grep TEXT [-i]` shows only the lines with a text and the dashboard has a search box over the log (plain text, one deployment at a time) |
 | Private networking between services | Yes on docker (network alias) |
 | Config in the repository (railway.toml, which Railway stops reading on 2027-01-01) | Yes, but for the restart policy, regions and the builder's version |
+| Services without a port (bots, queue readers) | Yes: `--worker on` |
 | Root directory: a service from one folder of a repository | Yes: `--root`, and only commits that touch the folder are deployed |
 | Infrastructure as code (`railway config pull/plan/apply` with a TypeScript file) | Yes: `freeway config pull/plan/apply` with `freeway.toml`. Railway's also does projects' groups and buckets, pins a plan to apply later, and has a GitHub action |
 | Database templates | Yes: postgres, mysql, mongodb, redis, s3 |
@@ -127,6 +128,8 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [x] LANG-3 `requires-python = ">=3.12,<4.0"`, which Poetry writes, was read as Python 3.0, which has no image (in 6c93098 only, about an hour).
 - [x] IAC-1 A project in a file: `freeway config pull`, `plan` and `apply` with `freeway.toml` (Railway made its own the replacement for `railway.toml`). Values of variables are never written or shown, removing needs `--remove`, and services are never deleted.
 - [x] IAC-2 `buildCommand` and `dockerfilePath` of `railway.toml`, `--dockerfile` as a setting of a service, and `--root` for a service that is one folder of its source.
+- [ ] RESTART-1 `restartPolicyType` and `restartPolicyMaxRetries` of `railway.toml`: a service that is not started again when it ends, or only after a failure.
+- [x] WORKER-1 An app that listens on no port could not be deployed: every deploy waited for one. `--worker on` (2026-12-31).
 - [x] STOP-1 On Windows a server with running containers closed its ports on shutdown but its process never ended: it waited for its `docker logs -f` helpers. They end with it now, and the last wait has a limit. Found 2026-12-31 by a QA step that restarts the server.
 - [x] LOG-1 The first lines an app printed after a crash or a wake could be missing from its log: they were asked for "since now", after the app had already started again. Seen three times in the container QA on 2026-12-30. They are now asked for since the container's last stop, as the engine recorded it. What an app prints while the server is down is in the log too: a new server asks for everything after the log's last write.
 - [x] CMD-1 A start command, and one-off commands, were given to the image's entry point as arguments, so an image whose entry point is a program ignored them or failed. They take its place now, as on Railway.

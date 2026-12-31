@@ -60,6 +60,8 @@ struct Wanted {
     sleep_after: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     deploy_on_push: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     domains: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,7 +142,7 @@ struct Plan {
 
 /// Each setting: its name in the file, its name in the API, and what the API
 /// takes for "none".
-const SETTINGS: [(&str, &str, Empty); 16] = [
+const SETTINGS: [(&str, &str, Empty); 17] = [
     ("image", "image", Empty::Text),
     ("repo", "repo", Empty::Text),
     ("branch", "branch", Empty::Text),
@@ -157,6 +159,7 @@ const SETTINGS: [(&str, &str, Empty); 16] = [
     ("tcp-port", "tcp_port", Empty::Number),
     ("sleep-after", "sleep_after", Empty::Number),
     ("deploy-on-push", "deploy_on_push", Empty::True),
+    ("worker", "worker", Empty::False),
 ];
 
 #[derive(Clone, Copy)]
@@ -164,6 +167,7 @@ enum Empty {
     Text,
     Number,
     True,
+    False,
 }
 
 impl Empty {
@@ -172,6 +176,7 @@ impl Empty {
             Empty::Text => json!(""),
             Empty::Number => json!(0),
             Empty::True => json!(true),
+            Empty::False => json!(false),
         }
     }
 }
@@ -199,6 +204,7 @@ impl Wanted {
             tcp_port: svc.tcp_port,
             sleep_after: svc.sleep_after,
             deploy_on_push: svc.deploy_on_push,
+            worker: svc.worker,
             ..Wanted::default()
         }
     }

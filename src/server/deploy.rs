@@ -869,6 +869,53 @@ async fn tcp_open(port: u16) -> bool {
     )
 }
 
+/// How long a worker has to stay up before it counts as started.
+const WORKER_SETTLES: Duration = Duration::from_secs(5);
+
+/// How it is told that an app has started.
+#[derive(Clone)]
+pub enum Ready {
+    /// It answers a request for this path.
+    Answers(String),
+    /// It takes connections on its port.
+    Listens,
+    /// It is still up after a while: a worker has nothing to ask.
+    StaysUp,
+}
+
+impl Ready {
+    /// `path` is the health check's, if there is one.
+    pub fn of(svc: &Service, path: Option<String>) -> Self {
+        match path {
+            _ if svc.is_worker() => Ready::StaysUp,
+            Some(path) => Ready::Answers(path),
+            None => Ready::Listens,
+        }
+    }
+}
+
+/// Wait until a worker has been up for a while without stopping once.
+async fn stays_up(st: &AppState, dep_id: &str) -> Result<(), String> {
+    let first = st.runtime.current_run(dep_id).await;
+    let until = Instant::now() + WORKER_SETTLES;
+    loop {
+        let now = st.runtime.current_run(dep_id).await;
+        if !first
+            .as_deref()
+            .is_some_and(|run| same_run(run, now.as_deref()))
+        {
+            return Err(format!(
+                "the worker exited within {} seconds of starting; see its logs",
+                WORKER_SETTLES.as_secs()
+            ));
+        }
+        if Instant::now() >= until {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 /// Wait until the new deployment answers.
 ///
 /// With a health check path, it must return a status below 400. Without one, a
@@ -880,9 +927,14 @@ pub async fn wait_healthy(
     st: &AppState,
     dep_id: &str,
     port: u16,
-    path: Option<&str>,
+    ready: &Ready,
     limit: Duration,
 ) -> Result<(), String> {
+    let path = match ready {
+        Ready::StaysUp => return stays_up(st, dep_id).await,
+        Ready::Answers(path) => Some(path.as_str()),
+        Ready::Listens => None,
+    };
     let started = Instant::now();
     let mut pause = Duration::from_millis(10);
     loop {
@@ -916,7 +968,7 @@ pub async fn wait_healthy(
             return Err(match path {
                 Some(p) => format!("the health check on {p} did not pass within {} seconds", limit.as_secs()),
                 None => format!(
-                    "the app did not start listening on its port (the PORT variable) within {} seconds",
+                    "the app did not start listening on its port (the PORT variable) within {} seconds. If it takes no requests, say so: freeway set --worker on",
                     limit.as_secs()
                 ),
             });
@@ -1279,13 +1331,16 @@ async fn pipeline(
         park(st, &svc, &env, &log, why).await?;
         still_wanted(st, &dep.id)?;
     }
-    if docker && svc.port.is_none() && !super::runtime::built_here(&artifact) {
+    if docker && svc.port.is_none() && !svc.is_worker() && !super::runtime::built_here(&artifact) {
         note_image_port(st, &dep.id, &artifact, &log).await?;
     }
     logline(&log, "==> Starting");
     // The service's own settings win over what the app's files say.
     let derived = st.derived(&artifact);
-    let path = svc.healthcheck_path.clone().or(derived.healthcheck_path);
+    let ready = Ready::of(
+        &svc,
+        svc.healthcheck_path.clone().or(derived.healthcheck_path),
+    );
     let limit = Duration::from_secs(
         derived
             .healthcheck_timeout
@@ -1296,8 +1351,8 @@ async fn pipeline(
     // are healthy and the deployment goes live.
     let wanted = svc.replicas.unwrap_or(1);
     let healthy = |id: String, port: u16| {
-        let path = path.clone();
-        async move { wait_healthy(st, &id, port, path.as_deref(), limit).await }
+        let ready = ready.clone();
+        async move { wait_healthy(st, &id, port, &ready, limit).await }
     };
     let mut others: Vec<(String, u16)> = Vec::new();
     let mut tries = 0;
@@ -1372,13 +1427,15 @@ async fn pipeline(
         .map_err(es)?;
     // Written before the status changes, so a client that sees "active" and
     // then reads the rest of the log always gets this line.
-    logline(
-        &log,
-        &format!(
+    let live = if svc.is_worker() {
+        "==> Live. It is a worker: it has no address.".to_string()
+    } else {
+        format!(
             "==> Live at {}",
             st.public_url(&st.default_host(&svc, &proj, &env))
-        ),
-    );
+        )
+    };
+    logline(&log, &live);
     st.go_live(&dep.id, &previous).map_err(es)?;
     // If the service was deleted in the instant before that write, nothing
     // would ever stop this app. Failing here stops it.
@@ -1973,6 +2030,7 @@ mod tests {
             deploy_on_push: None,
             root: None,
             dockerfile: None,
+            worker: None,
             created_at: 0,
         }
     }

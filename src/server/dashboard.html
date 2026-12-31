@@ -357,7 +357,7 @@ async function projectView(id) {
       el("a", { href: "#/s/" + s.service.id }, s.service.name),
       pill(s.active ? "active" : s.latest && s.latest.status),
       el("span", { class: "grow" }),
-      s.active ? el("a", { href: s.url, target: "_blank", rel: "noopener" }, s.url) : null)) :
+      s.active && s.url ? el("a", { href: s.url, target: "_blank", rel: "noopener" }, s.url) : null)) :
       el("p", { class: "dim" }, "No services yet. Add one below, or run \u201cfreeway up\u201d in an app's folder."),
     el("h2", null, "Add a service"),
     el("form", { class: "row", onsubmit: act(async () => {
@@ -420,7 +420,7 @@ async function serviceView(id) {
           if (!confirm("Delete service " + svc.name + "?")) return;
           await api("DELETE", "/services/" + id); location.hash = "#/p/" + proj.project.id;
         }) }, "Delete")),
-      el("p", { class: "dim" }, "Deploys from " + source + ". ", s.active ? el("a", { href: s.url, target: "_blank", rel: "noopener" }, s.url) : "Not live.",
+      el("p", { class: "dim" }, "Deploys from " + source + ". ", s.active ? (s.url ? el("a", { href: s.url, target: "_blank", rel: "noopener" }, s.url) : "A worker: it has no address.") : "Not live.",
         s.active && s.active.host_port ? " Local port " + s.active.host_port + "." : "")),
     requestsCard(asked),
     usageCard(usage),
@@ -441,6 +441,11 @@ async function serviceView(id) {
       setting("Port", "port", svc.port, "8080 (containers)"),
       setting("Health check path", "healthcheck_path", svc.healthcheck_path, "/health"),
       setting("Volume path", "volume_path", svc.volume_path, "/data"),
+      el("div", { class: "row", style: "margin-top:.4rem" }, el("span", { class: "dim", style: "width:9rem" }, "Worker"),
+        el("span", { class: "grow" }, svc.worker ? "On: it takes no requests and has no address" : "Off: it answers requests on its port"),
+        el("button", { class: "btn quiet", onclick: act(async () => {
+          await api("PATCH", "/services/" + id, { worker: !svc.worker }); route();
+        }) }, svc.worker ? "Turn off" : "Turn on")),
       from ? el("form", { class: "row", style: "margin-top:.4rem", onsubmit: act(async (ev) => {
         await api("PUT", "/services/" + id + "/branch" + q(), { branch: ev.target.querySelector("input").value.trim() }); route();
       }) }, el("span", { class: "dim", style: "width:9rem" }, "Branch"),

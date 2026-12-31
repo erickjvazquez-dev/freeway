@@ -918,7 +918,11 @@ pub fn domain(ctx: &Ctx, host: Option<String>, remove: bool) -> Result<()> {
             let status: ServiceStatus =
                 ctx.client
                     .get(&format!("/services/{}{}", ctx.service()?, ctx.q()))?;
-            say!("{}", status.url);
+            if status.service.is_worker() {
+                say!("This service is a worker: it takes no requests and has no address.");
+            } else {
+                say!("{}", status.url);
+            }
             for d in status.domains {
                 // An older server does not say where a domain is served.
                 say!("{}", if d.url.is_empty() { d.host } else { d.url });

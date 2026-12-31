@@ -243,16 +243,15 @@ pub async fn start_again(st: &Arc<AppState>, dep: &Deployment, why: &str) -> Res
         }
     }
     if woken.is_ok() {
-        let path = health_path(st, &svc, dep);
+        let ready = &deploy::Ready::of(&svc, health_path(st, &svc, dep));
         let limit = health_limit(st, dep);
         if copies.is_empty() {
             copies.push((dep.id.clone(), port));
         }
-        let path = path.as_deref();
         woken = futures_util::future::join_all(
             copies
                 .iter()
-                .map(|(id, port)| deploy::wait_healthy(st, id, *port, path, limit)),
+                .map(|(id, port)| deploy::wait_healthy(st, id, *port, ready, limit)),
         )
         .await
         .into_iter()
@@ -344,6 +343,7 @@ mod tests {
             deploy_on_push: None,
             root: None,
             dockerfile: None,
+            worker: None,
             created_at: 0,
         }
     }

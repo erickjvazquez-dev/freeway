@@ -318,6 +318,9 @@ impl AppState {
             let Ok(Some(svc)) = self.db.service(&dep.service_id) else {
                 continue;
             };
+            if svc.is_worker() {
+                continue;
+            }
             let Ok(Some(proj)) = self.db.project(&svc.project_id) else {
                 continue;
             };
@@ -707,6 +710,7 @@ pub mod testing {
             deploy_on_push: None,
             root: None,
             dockerfile: None,
+            worker: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();
@@ -757,6 +761,7 @@ pub mod testing {
             deploy_on_push: None,
             root: None,
             dockerfile: None,
+            worker: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();
@@ -873,6 +878,7 @@ pub mod testing {
             deploy_on_push: None,
             root: None,
             dockerfile: None,
+            worker: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();

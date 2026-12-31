@@ -361,6 +361,54 @@ fn deploy_update_configure_and_stop() {
 }
 
 #[test]
+fn a_worker_needs_no_port_and_has_no_address() {
+    let s = Server::start();
+    s.login();
+    let app = s.app("bot", &[("index.html", "x")]);
+    let wait = if cfg!(windows) {
+        "ping -n 120 127.0.0.1"
+    } else {
+        "sleep 120"
+    };
+    s.ok(&app, &["init", "jobs"]);
+    s.ok(
+        &app,
+        &[
+            "add",
+            "bot",
+            "--worker",
+            "on",
+            "--start",
+            &format!("echo reading the queue && {wait}"),
+        ],
+    );
+    let out = s.ok(&app, &["-s", "bot", "up"]);
+    assert!(out.contains("reading the queue"), "{out}");
+    assert!(out.contains("Live. It is a worker"), "{out}");
+    let status = s.ok(&app, &["status"]);
+    assert!(
+        status.contains("active") && !status.contains("http"),
+        "{status}"
+    );
+    assert_eq!(s.site("bot.jobs.localhost", "/").0, 404);
+    let said = |args: &[&str]| {
+        let out = s.cli(&app, args);
+        assert!(!out.status.success(), "{args:?}");
+        printed(&out)
+    };
+    assert!(said(&["-s", "bot", "domain", "bot.example"]).contains("takes no requests"));
+    assert!(said(&["-s", "bot", "set", "--healthcheck", "/up"]).contains("no health check"));
+
+    // One that ends at once does not take the place of the one that runs.
+    s.ok(&app, &["-s", "bot", "set", "--start", "echo done"]);
+    assert!(said(&["-s", "bot", "up"]).contains("exited within 5 seconds"));
+    assert!(
+        s.ok(&app, &["status"]).contains("active"),
+        "the old one still runs"
+    );
+}
+
+#[test]
 fn two_services_come_from_two_folders_of_one_source() {
     let s = Server::start();
     s.login();

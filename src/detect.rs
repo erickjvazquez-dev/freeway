@@ -353,13 +353,15 @@ fn first_of(dir: &Path, files: &[&str]) -> Option<String> {
     found.map(|f| f.to_string())
 }
 
-/// The `web:` line of a Procfile, if there is one.
+/// The `web:` line of a Procfile, or else its `worker:` line.
 fn procfile_web(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join("Procfile")).ok()?;
-    text.lines()
-        .find_map(|l| l.trim().strip_prefix("web:"))
-        .map(|c| c.trim().to_string())
-        .filter(|c| !c.is_empty())
+    ["web:", "worker:"].into_iter().find_map(|kind| {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(kind))
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+    })
 }
 
 fn one_line(s: &str) -> bool {

@@ -154,6 +154,14 @@ echo '<?php echo "php ", $_SERVER["REQUEST_URI"];' >"$WORK/php/index.php"
 for f in .env vendor/x.php page.txt; do echo secret >"$WORK/php/$f"; done
 (cd "$WORK/php" && "$FREEWAY" link qa >/dev/null && "$FREEWAY" add phpapp >/dev/null && "$FREEWAY" link qa phpapp >/dev/null && "$FREEWAY" up >"$WORK/php.log" 2>&1) 9>&- &
 php=$!
+echo "QA: a worker"
+mkdir -p "$WORK/worker"
+printf 'FROM busybox:1.36\nCMD while true; do echo "one more job"; sleep 1; done\n' >"$WORK/worker/Dockerfile"
+(cd "$WORK/worker" && "$FREEWAY" link qa >/dev/null && "$FREEWAY" add worker --worker on >/dev/null && "$FREEWAY" -s worker up >"$WORK/worker.log" 2>&1) \
+  && grep -q "one more job" "$WORK/worker.log" && grep -q "Live. It is a worker" "$WORK/worker.log" && echo "  ok   an app without a port goes live" || { echo "  FAIL a worker"; tail -20 "$WORK/worker.log"; fails=$((fails + 1)); }
+said="$(cd "$WORK/worker" && "$FREEWAY" -s worker set --start 'sleep 2; exit 0' >/dev/null; "$FREEWAY" -s worker up 2>&1)"
+grep -q "exited within 5 seconds" <<<"$said" && echo "  ok   one that stops at once does not" || { echo "  FAIL a worker that stops: $said"; fails=$((fails + 1)); }
+(cd "$WORK/worker" && "$FREEWAY" -s worker delete --yes) >/dev/null 2>&1
 echo "QA: a Dockerfile in another place"
 mkdir -p "$WORK/mono/apps/one/docker"
 echo "whole source" >"$WORK/mono/shared.txt"

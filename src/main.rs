@@ -224,6 +224,11 @@ struct ServiceFlags {
     /// itself: on or off. Takes effect without a deploy.
     #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new())]
     deploy_on_push: Option<bool>,
+    /// For an app that takes no requests, such as a bot or one that reads a
+    /// queue: on or off. It gets no address, and is live once it has stayed
+    /// up for a few seconds.
+    #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new())]
+    worker: Option<bool>,
 }
 
 impl From<ServiceFlags> for ServiceInput {
@@ -244,6 +249,7 @@ impl From<ServiceFlags> for ServiceInput {
             tcp_port: f.tcp_port,
             sleep_after: f.sleep_after,
             deploy_on_push: f.deploy_on_push,
+            worker: f.worker,
             memory_mb: f.memory,
             cpu_milli: f
                 .cpus

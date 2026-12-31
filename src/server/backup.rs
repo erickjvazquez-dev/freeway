@@ -418,9 +418,9 @@ async fn start_new(
                 Ok(Some(now)) => now.host_port.unwrap_or_default(),
                 _ => 0,
             };
-            let path = sleep::health_path(st, svc, dep);
+            let ready = deploy::Ready::of(svc, sleep::health_path(st, svc, dep));
             let limit = sleep::health_limit(st, dep);
-            up = deploy::wait_healthy(st, &dep.id, port, path.as_deref(), limit).await;
+            up = deploy::wait_healthy(st, &dep.id, port, &ready, limit).await;
         }
         if !wanted() {
             deploy::discard_copies(st, &dep.id).await;

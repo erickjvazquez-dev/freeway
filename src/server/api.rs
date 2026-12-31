@@ -282,7 +282,11 @@ fn status_of(
 ) -> Result<ServiceStatus, ApiError> {
     let recent = st.db.deployments(&svc.id, &env.id, 20)?;
     Ok(ServiceStatus {
-        url: st.public_url(&st.default_host(&svc, proj, env)),
+        url: if svc.is_worker() {
+            String::new()
+        } else {
+            st.public_url(&st.default_host(&svc, proj, env))
+        },
         environment: env.name.clone(),
         // A sleeping deployment is still the one in service.
         active: recent
@@ -678,6 +682,22 @@ fn apply(svc: &mut Service, input: ServiceInput, docker: bool) -> Result<(), Api
         }
         svc.deploy_on_push = (!on).then_some(false);
     }
+    if let Some(on) = input.worker {
+        svc.worker = on.then_some(true);
+    }
+    if svc.is_worker() {
+        for (set, what) in [
+            (svc.healthcheck_path.is_some(), "health check"),
+            (svc.tcp_port.is_some(), "public port"),
+            (svc.sleep_after.is_some(), "sleep when idle"),
+        ] {
+            if set {
+                return Err(bad(format!(
+                    "a worker takes no requests, so it has no {what}: turn one of the two off"
+                )));
+            }
+        }
+    }
     if svc.image.is_some() && svc.repo.is_some() {
         return Err(bad(
             "a service runs either an image or a repository, not both",
@@ -737,6 +757,7 @@ async fn create_service(
         deploy_on_push: None,
         root: None,
         dockerfile: None,
+        worker: None,
         created_at: db::now(),
     };
     apply(&mut svc, input, st.runtime.is_docker())?;
@@ -1616,6 +1637,9 @@ async fn add_domain(
 ) -> Res<Domain> {
     let svc = service(&st, &id)?;
     let env = environment(&st, &svc.project_id, &q)?;
+    if svc.is_worker() {
+        return Err(bad("this service is a worker: it takes no requests"));
+    }
     let host = input.host.to_ascii_lowercase();
     validate::domain(&host).map_err(bad)?;
     if st.cfg.api_domain.as_ref() == Some(&host) {
@@ -2651,6 +2675,7 @@ mod tests {
             deploy_on_push: None,
             root: None,
             dockerfile: None,
+            worker: None,
         };
         st.db.insert_service(&svc).unwrap();
         let now = db::now();
@@ -2819,6 +2844,7 @@ mod tests {
             deploy_on_push: None,
             root: None,
             dockerfile: None,
+            worker: None,
         };
         let set = |svc: &mut Service, input: ServiceInput, docker: bool| {
             apply(svc, input, docker).map_err(|e| e.1)
@@ -2830,6 +2856,7 @@ mod tests {
             deploy_on_push: None,
             root: None,
             dockerfile: None,
+            worker: None,
             ..Default::default()
         };
         // Deploy on push: only a service with a repository has it to turn off.
@@ -2837,6 +2864,7 @@ mod tests {
             deploy_on_push: Some(on),
             root: None,
             dockerfile: None,
+            worker: None,
             ..Default::default()
         };
         let mut from_repo = blank();
@@ -2934,6 +2962,7 @@ mod tests {
                 deploy_on_push: None,
                 root: None,
                 dockerfile: None,
+                worker: None,
                 created_at: db::now(),
             };
             st.db.insert_service(&svc).unwrap();

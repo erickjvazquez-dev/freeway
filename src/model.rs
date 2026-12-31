@@ -72,6 +72,16 @@ pub struct Service {
     /// The app's Dockerfile, when it is not `Dockerfile`; from its folder.
     #[serde(default)]
     pub dockerfile: Option<String>,
+    /// `true` for an app that takes no requests, such as one that reads a
+    /// queue: it has no port to wait for, and no address.
+    #[serde(default)]
+    pub worker: Option<bool>,
+}
+
+impl Service {
+    pub fn is_worker(&self) -> bool {
+        self.worker == Some(true)
+    }
 }
 
 /// A copy of a service's volume.
@@ -323,6 +333,8 @@ pub struct ServiceInput {
     pub root: Option<String>,
     #[serde(default)]
     pub dockerfile: Option<String>,
+    #[serde(default)]
+    pub worker: Option<bool>,
 }
 
 /// Deployment statuses, in the order a healthy deployment passes through them:

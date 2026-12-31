@@ -146,7 +146,7 @@ CREATE TABLE IF NOT EXISTS alert_limits(
   limits TEXT NOT NULL);
 ";
 
-const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas,tcp_port,sleep_after,deploy_on_push,root,dockerfile";
+const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas,tcp_port,sleep_after,deploy_on_push,root,dockerfile,worker";
 const BACKUP: &str = "id,service_id,environment_id,created_at,size,kind,state,error";
 const DEP: &str =
     "id,service_id,environment_id,status,source,artifact,host_port,error,created_at,finished_at";
@@ -188,6 +188,7 @@ fn service_row(r: &Row) -> R<Service> {
         deploy_on_push: r.get(17)?,
         root: r.get(18)?,
         dockerfile: r.get(19)?,
+        worker: r.get(20)?,
         created_at: r.get(11)?,
     })
 }
@@ -311,6 +312,7 @@ impl Db {
             ("deploy_on_push", "INTEGER"),
             ("root", "TEXT"),
             ("dockerfile", "TEXT"),
+            ("worker", "INTEGER"),
         ] {
             let has = conn
                 .prepare("SELECT 1 FROM pragma_table_info('services') WHERE name=?")?
@@ -593,7 +595,7 @@ impl Db {
         self.c()
             .execute(
                 &format!(
-                    "INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                    "INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
                 ),
                 params![
                     s.id,
@@ -615,7 +617,8 @@ impl Db {
                     s.sleep_after,
                     s.deploy_on_push,
                     s.root,
-                    s.dockerfile
+                    s.dockerfile,
+                    s.worker
                 ],
             )
             .map(|_| ())
@@ -625,7 +628,7 @@ impl Db {
         self.c()
             .execute(
                 "UPDATE services SET name=?,image=?,repo=?,branch=?,start_command=?,build_command=?,
-                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=?,replicas=?,tcp_port=?,sleep_after=?,deploy_on_push=?,root=?,dockerfile=? WHERE id=?",
+                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=?,replicas=?,tcp_port=?,sleep_after=?,deploy_on_push=?,root=?,dockerfile=?,worker=? WHERE id=?",
                 params![
                     s.name,
                     s.image,
@@ -644,6 +647,7 @@ impl Db {
                     s.deploy_on_push,
                     s.root,
                     s.dockerfile,
+                    s.worker,
                     s.id
                 ],
             )
@@ -1598,6 +1602,7 @@ mod tests {
             deploy_on_push: None,
             root: None,
             dockerfile: None,
+            worker: None,
             created_at: now(),
         };
         db.insert_service(&svc).unwrap();
