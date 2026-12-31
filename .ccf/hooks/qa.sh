@@ -161,6 +161,9 @@ printf 'FROM busybox:1.36\nCMD while true; do echo "one more job"; sleep 1; done
   && grep -q "one more job" "$WORK/worker.log" && grep -q "Live. It is a worker" "$WORK/worker.log" && echo "  ok   an app without a port goes live" || { echo "  FAIL a worker"; tail -20 "$WORK/worker.log"; fails=$((fails + 1)); }
 said="$(cd "$WORK/worker" && "$FREEWAY" -s worker set --start 'sleep 2; exit 0' >/dev/null; "$FREEWAY" -s worker up 2>&1)"
 grep -q "exited within 5 seconds" <<<"$said" && echo "  ok   one that stops at once does not" || { echo "  FAIL a worker that stops: $said"; fails=$((fails + 1)); }
+(cd "$WORK/worker" && "$FREEWAY" -s worker set --start 'echo "all done"; sleep 7' --restart on-failure >/dev/null && "$FREEWAY" -s worker up) >"$WORK/worker.log" 2>&1 || { fails=$((fails + 1)); tail -20 "$WORK/worker.log"; }
+for _ in $(seq 1 40); do said="$(cd "$WORK/worker" && "$FREEWAY" status 2>&1 | grep " worker ")"; grep -q finished <<<"$said" && break; sleep 0.5; done
+grep -q finished <<<"$said" && [ "$(cd "$WORK/worker" && "$FREEWAY" -s worker logs | grep -c "^all done")" = 1 ] && echo "  ok   one that is done is finished, and not started again" || { echo "  FAIL a finished worker: $said"; (cd "$WORK/worker" && "$FREEWAY" -s worker logs | tail); fails=$((fails + 1)); }
 (cd "$WORK/worker" && "$FREEWAY" -s worker delete --yes) >/dev/null 2>&1
 echo "QA: a Dockerfile in another place"
 mkdir -p "$WORK/mono/apps/one/docker"

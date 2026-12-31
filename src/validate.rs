@@ -140,6 +140,17 @@ pub fn mount_path(s: &str) -> V {
     }
 }
 
+/// When an app that ended is started again.
+pub fn restart(s: &str) -> V {
+    if matches!(s, "always" | "on-failure" | "never") {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid restart {s:?}: it is always, on-failure or never"
+        ))
+    }
+}
+
 /// A file or folder inside an app's source, from its top: `apps/web`.
 pub fn source_path(s: &str) -> V {
     let ok = s.len() <= 200

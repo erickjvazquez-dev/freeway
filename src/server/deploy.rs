@@ -5,7 +5,7 @@
 //! same data open, and is started again if the new one never is healthy.
 
 use super::{
-    runtime::{logline, missing_from, same_run, Launch},
+    runtime::{logline, missing_from, same_run, Launch, Restart},
     AppState,
 };
 use crate::{
@@ -403,6 +403,7 @@ fn plan_launch(
 ) -> Result<Launch, String> {
     let host_port = free_port()?;
     let derived = st.derived(artifact);
+    let restart = restart_of(st, svc, artifact);
     // For an image from a registry it was noted when this was deployed.
     let internal_port = svc
         .port
@@ -467,7 +468,53 @@ fn plan_launch(
         cpu_milli: svc.cpu_milli,
         log: st.log_path(&dep.id),
         inside: None,
+        restart,
     })
+}
+
+/// Whether a deployment's app is started again when it ends: the service's
+/// own setting, or what the app's file says.
+fn restart_of(st: &AppState, svc: &Service, artifact: &str) -> Restart {
+    if svc.replicas.is_some() {
+        return Restart::Always;
+    }
+    let said = svc.restart.clone().or_else(|| st.derived(artifact).restart);
+    Restart::named(said.as_deref())
+}
+
+/// The code a deployment's app ended with, if it is not to be started again.
+async fn ended(st: &AppState, dep_id: &str) -> Option<i32> {
+    let dep = st.db.deployment(dep_id).ok()??;
+    let svc = st.db.service(&dep.service_id).ok()??;
+    let restart = restart_of(st, &svc, dep.artifact.as_deref()?);
+    st.runtime.ended(dep_id, restart).await
+}
+
+/// See to an app that ended and is not to be started again. False if it is.
+pub async fn is_over(st: &Arc<AppState>, dep_id: &str) -> bool {
+    let Some(code) = ended(st, dep_id).await else {
+        return false;
+    };
+    finish(st, dep_id, code).await;
+    true
+}
+
+/// Take a deployment out of service whose app has ended for good.
+async fn finish(st: &AppState, dep_id: &str, code: i32) {
+    if !matches!(st.db.deployment(dep_id), Ok(Some(d)) if d.status == "active") {
+        return;
+    }
+    let log = st.log_path(dep_id);
+    let _ = if code == 0 {
+        logline(&log, "==> The app has finished. It is not started again.");
+        st.db.set_status(dep_id, "finished", None)
+    } else {
+        let why = format!("the app ended with code {code}, and is not to be started again");
+        logline(&log, &format!("==> Taken out of service: {why}."));
+        st.db.set_status(dep_id, "crashed", Some(&why))
+    };
+    st.rebuild_routes();
+    stop_copies(st, dep_id).await;
 }
 
 async fn launch(
@@ -904,6 +951,10 @@ async fn stays_up(st: &AppState, dep_id: &str) -> Result<(), String> {
             .as_deref()
             .is_some_and(|run| same_run(run, now.as_deref()))
         {
+            // One that has done its work already is no failure.
+            if ended(st, dep_id).await == Some(0) {
+                return Ok(());
+            }
             return Err(format!(
                 "the worker exited within {} seconds of starting; see its logs",
                 WORKER_SETTLES.as_secs()
@@ -1442,6 +1493,8 @@ async fn pipeline(
     still_wanted(st, &dep.id)?;
     retire(st, &previous).await;
     prune_builds(st, &svc.id);
+    // It may have ended before it was live, when nobody was told.
+    is_over(st, &dep.id).await;
     Ok(())
 }
 
@@ -1747,6 +1800,10 @@ pub async fn reconcile(st: &Arc<AppState>) {
         .deployments_with_status(&["active"])
         .unwrap_or_default()
     {
+        // It ended while no server was running.
+        if is_over(st, &dep.id).await {
+            continue;
+        }
         let revived = if st.runtime.is_docker() {
             // A first copy that was taken out of service stays out; the
             // deployment is up if the copy answering on its port is.
@@ -2031,6 +2088,7 @@ mod tests {
             root: None,
             dockerfile: None,
             worker: None,
+            restart: None,
             created_at: 0,
         }
     }

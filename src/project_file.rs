@@ -62,6 +62,8 @@ struct Wanted {
     deploy_on_push: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worker: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restart: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     domains: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,7 +144,7 @@ struct Plan {
 
 /// Each setting: its name in the file, its name in the API, and what the API
 /// takes for "none".
-const SETTINGS: [(&str, &str, Empty); 17] = [
+const SETTINGS: [(&str, &str, Empty); 18] = [
     ("image", "image", Empty::Text),
     ("repo", "repo", Empty::Text),
     ("branch", "branch", Empty::Text),
@@ -160,6 +162,7 @@ const SETTINGS: [(&str, &str, Empty); 17] = [
     ("sleep-after", "sleep_after", Empty::Number),
     ("deploy-on-push", "deploy_on_push", Empty::True),
     ("worker", "worker", Empty::False),
+    ("restart", "restart", Empty::Text),
 ];
 
 #[derive(Clone, Copy)]
@@ -205,6 +208,7 @@ impl Wanted {
             sleep_after: svc.sleep_after,
             deploy_on_push: svc.deploy_on_push,
             worker: svc.worker,
+            restart: svc.restart.clone(),
             ..Wanted::default()
         }
     }
@@ -219,6 +223,7 @@ impl Wanted {
                     .cpus
                     .map(|c| (c.clamp(0.0, 4096.0) * 1000.0).round() as u32)),
                 "replicas" => json!(self.replicas.filter(|n| *n > 1)),
+                "restart" => json!(self.restart.as_ref().filter(|how| *how != "always")),
                 // As the server keeps them.
                 "root" => json!(self.root.as_ref().map(|p| p.trim_matches('/'))),
                 "dockerfile" => json!(self.dockerfile.as_ref().map(|p| p.trim_matches('/'))),

@@ -229,6 +229,10 @@ struct ServiceFlags {
     /// up for a few seconds.
     #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new())]
     worker: Option<bool>,
+    /// Whether the app is started again when it ends: always, on-failure or
+    /// never. One that is not and that ended well is "finished".
+    #[arg(long, value_parser = ["always", "on-failure", "never"])]
+    restart: Option<String>,
 }
 
 impl From<ServiceFlags> for ServiceInput {
@@ -250,6 +254,7 @@ impl From<ServiceFlags> for ServiceInput {
             sleep_after: f.sleep_after,
             deploy_on_push: f.deploy_on_push,
             worker: f.worker,
+            restart: f.restart,
             memory_mb: f.memory,
             cpu_milli: f
                 .cpus

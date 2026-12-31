@@ -38,6 +38,8 @@ pub struct Runtime {
     /// Containers this server stopped to put a service to sleep: their
     /// stopping is neither a crash nor somebody else's doing.
     paused: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Process runtime only: deployment id to the code its app ended with.
+    codes: Arc<Mutex<HashMap<String, i32>>>,
 }
 
 /// A running app of the process runtime. The server does not run the app
@@ -162,6 +164,39 @@ pub struct Launch {
     /// For a one-off command: run it inside this running container (by the
     /// id it was started under) and not in a new one.
     pub inside: Option<String>,
+    pub restart: Restart,
+}
+
+/// Whether an app that ended is started again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Restart {
+    Always,
+    OnFailure,
+    Never,
+}
+
+impl Restart {
+    pub fn named(name: Option<&str>) -> Self {
+        match name {
+            Some("never") => Restart::Never,
+            Some("on-failure") => Restart::OnFailure,
+            _ => Restart::Always,
+        }
+    }
+
+    /// What the container engine calls it.
+    fn engine(self) -> &'static str {
+        match self {
+            Restart::Always => "unless-stopped",
+            Restart::OnFailure => "on-failure",
+            Restart::Never => "no",
+        }
+    }
+
+    /// Whether an app that ended with this code is left as it is.
+    pub fn is_over(self, code: i32) -> bool {
+        self == Restart::Never || (self == Restart::OnFailure && code == 0)
+    }
 }
 
 /// A shell script that stops every process whose environment holds `mark`.
@@ -466,6 +501,7 @@ impl Runtime {
             exits,
             max_log_bytes,
             paused: Arc::default(),
+            codes: Arc::default(),
         }
     }
 
@@ -627,6 +663,11 @@ impl Runtime {
                 // Put to sleep by this server: nothing to say, and whoever
                 // wakes it copies its output again.
                 if paused.lock().unwrap().remove(&name) {
+                    return;
+                }
+                // Left to end: neither the engine nor this server starts it again.
+                if final_code(&cli, &name).await.is_some() {
+                    let _ = exits.send(dep_id);
                     return;
                 }
                 let short_lived = flaps.stopped(started.elapsed());
@@ -944,7 +985,7 @@ impl Runtime {
             "--name",
             &name,
             "--restart",
-            "unless-stopped",
+            l.restart.engine(),
             "--label",
             "freeway=1",
         ]);
@@ -1007,8 +1048,14 @@ impl Runtime {
         );
 
         let (procs, exits, dep_id) = (self.procs.clone(), self.exits.clone(), l.dep_id);
+        let codes = self.codes.clone();
+        codes.lock().unwrap().remove(&dep_id);
         tokio::spawn(async move {
-            let _ = child.wait().await;
+            let code = child.wait().await.ok().and_then(|s| s.code());
+            codes
+                .lock()
+                .unwrap()
+                .insert(dep_id.clone(), code.unwrap_or(1));
             stop_left_behind(&pid_file).await;
             let _ = gone_tx.send(true);
             // Still registered means nobody asked it to stop: it died on its own.
@@ -1288,6 +1335,19 @@ impl Runtime {
             .await
             .ok()?;
         run_of(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// The code an app ended with, if it has and `restart` leaves it at that.
+    pub async fn ended(&self, dep_id: &str, restart: Restart) -> Option<i32> {
+        if restart == Restart::Always {
+            return None;
+        }
+        let code = if self.docker {
+            final_code(&self.cli, &container_name(dep_id)).await?
+        } else {
+            *self.codes.lock().unwrap().get(dep_id)?
+        };
+        restart.is_over(code).then_some(code)
     }
 
     pub async fn is_running(&self, dep_id: &str) -> bool {
@@ -1793,6 +1853,32 @@ async fn stays_stopped(cli: &str, name: &str) -> bool {
     }
 }
 
+/// The code a container ended with, if the engine leaves it at that.
+async fn final_code(cli: &str, name: &str) -> Option<i32> {
+    let what = "{{.State.Status}} {{.HostConfig.RestartPolicy.Name}} {{.State.ExitCode}}";
+    let out = Command::new(cli)
+        .args(["inspect", "-f", what, name])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(30), out).await;
+    over_with(&String::from_utf8_lossy(&out.ok()?.ok()?.stdout))
+}
+
+/// That answer: `exited no 0`.
+fn over_with(said: &str) -> Option<i32> {
+    let mut words = said.split_whitespace();
+    let (status, policy, code) = (words.next()?, words.next()?, words.next()?);
+    let restart = match policy {
+        "no" => Restart::Never,
+        "on-failure" => Restart::OnFailure,
+        _ => return None,
+    };
+    let code = code.parse().ok()?;
+    (status == "exited" && restart.is_over(code)).then_some(code)
+}
+
 /// How often the engine has restarted a container, or `None` if it is gone.
 async fn restart_count(cli: &str, name: &str) -> Option<u64> {
     let out = Command::new(cli)
@@ -1845,6 +1931,30 @@ mod tests {
         let before = std::time::SystemTime::now();
         let none = missing_from(&dir.path().join("none.log"));
         assert!(matches!(none, OutputFrom::Time(t) if t >= before));
+    }
+
+    #[test]
+    fn a_container_is_over_when_the_engine_leaves_it_at_that() {
+        for (said, code) in [
+            ("exited no 0\n", Some(0)),
+            ("exited no 3", Some(3)),
+            ("exited on-failure 0", Some(0)),
+            // Started again in a moment, or by the engine later.
+            ("exited on-failure 3", None),
+            ("restarting on-failure 3", None),
+            ("exited unless-stopped 0", None),
+            ("running no 0", None),
+            ("", None),
+        ] {
+            assert_eq!(over_with(said), code, "{said}");
+        }
+        for (name, engine) in [
+            (None, "unless-stopped"),
+            (Some("never"), "no"),
+            (Some("on-failure"), "on-failure"),
+        ] {
+            assert_eq!(Restart::named(name).engine(), engine);
+        }
     }
 
     #[test]

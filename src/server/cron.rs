@@ -160,6 +160,7 @@ mod tests {
             root: None,
             dockerfile: None,
             worker: None,
+            restart: None,
         };
         st.db.insert_service(&svc).unwrap();
         let every = st

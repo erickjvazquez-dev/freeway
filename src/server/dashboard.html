@@ -438,6 +438,7 @@ async function serviceView(id) {
       setting("Dockerfile", "dockerfile", svc.dockerfile, "Dockerfile, if there is one"),
       setting("Start command", "start_command", svc.start_command, "detected automatically"),
       setting("Build command", "build_command", svc.build_command, "detected automatically"),
+      setting("Start again", "restart", svc.restart, "always (or on-failure, never)"),
       setting("Port", "port", svc.port, "8080 (containers)"),
       setting("Health check path", "healthcheck_path", svc.healthcheck_path, "/health"),
       setting("Volume path", "volume_path", svc.volume_path, "/data"),
@@ -485,7 +486,7 @@ async function serviceView(id) {
     offset = chunk.next_offset;
     if (chunk.status !== last) { route(); return false; }
     // A deployment that is over writes nothing more.
-    return !["failed", "removed", "crashed"].includes(chunk.status);
+    return !["failed", "removed", "crashed", "finished"].includes(chunk.status);
   };
   try {
     if (!(await read(0))) return;

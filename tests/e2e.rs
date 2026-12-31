@@ -409,6 +409,59 @@ fn a_worker_needs_no_port_and_has_no_address() {
 }
 
 #[test]
+fn an_app_that_is_done_is_finished_and_not_started_again() {
+    let s = Server::start();
+    s.login();
+    let app = s.app("job", &[("index.html", "x")]);
+    s.ok(&app, &["init", "jobs"]);
+    s.ok(
+        &app,
+        &[
+            "add",
+            "job",
+            "--worker",
+            "on",
+            "--restart",
+            "never",
+            "--start",
+            "echo all done",
+        ],
+    );
+    let state = |wanted: &str| {
+        for _ in 0..100 {
+            if s.ok(&app, &["status"]).contains(wanted) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    };
+    let out = s.ok(&app, &["-s", "job", "up"]);
+    assert!(out.contains("all done"), "{out}");
+    assert!(state("finished"), "{}", s.ok(&app, &["status"]));
+    let log = s.ok(&app, &["-s", "job", "logs"]);
+    assert_eq!(log.matches("all done").count(), 1, "{log}");
+    assert!(log.contains("The app has finished"), "{log}");
+    // What it ran from is kept: it can be run once more.
+    s.ok(&app, &["-s", "job", "deploy"]);
+    assert!(state("finished"));
+
+    // One that fails later is not taken for one that is done.
+    let slow = if cfg!(windows) {
+        "ping -n 8 127.0.0.1"
+    } else {
+        "sleep 7"
+    };
+    s.ok(
+        &app,
+        &["-s", "job", "set", "--start", &format!("{slow} && exit 3")],
+    );
+    s.ok(&app, &["-s", "job", "up"]);
+    assert!(state("crashed"), "{}", s.ok(&app, &["status"]));
+    assert!(s.ok(&app, &["status"]).contains("ended with code 3"));
+}
+
+#[test]
 fn two_services_come_from_two_folders_of_one_source() {
     let s = Server::start();
     s.login();

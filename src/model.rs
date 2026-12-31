@@ -76,6 +76,10 @@ pub struct Service {
     /// queue: it has no port to wait for, and no address.
     #[serde(default)]
     pub worker: Option<bool>,
+    /// Whether the app is started again when it ends: `never` or
+    /// `on-failure`; not set for always.
+    #[serde(default)]
+    pub restart: Option<String>,
 }
 
 impl Service {
@@ -335,6 +339,8 @@ pub struct ServiceInput {
     pub dockerfile: Option<String>,
     #[serde(default)]
     pub worker: Option<bool>,
+    #[serde(default)]
+    pub restart: Option<String>,
 }
 
 /// Deployment statuses, in the order a healthy deployment passes through them:

@@ -567,7 +567,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     tokio::spawn(async move {
         let mut restarts = deploy::Restarts::default();
         while let Some(dep_id) = exit_rx.recv().await {
-            deploy::app_exited(&watcher, &mut restarts, dep_id);
+            if !deploy::is_over(&watcher, &dep_id).await {
+                deploy::app_exited(&watcher, &mut restarts, dep_id);
+            }
         }
     });
 
@@ -711,6 +713,7 @@ pub mod testing {
             root: None,
             dockerfile: None,
             worker: None,
+            restart: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();
@@ -762,6 +765,7 @@ pub mod testing {
             root: None,
             dockerfile: None,
             worker: None,
+            restart: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();
@@ -879,6 +883,7 @@ pub mod testing {
             root: None,
             dockerfile: None,
             worker: None,
+            restart: None,
             created_at: db::now(),
         };
         st.db.insert_service(&svc).unwrap();

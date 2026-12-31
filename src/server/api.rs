@@ -682,6 +682,13 @@ fn apply(svc: &mut Service, input: ServiceInput, docker: bool) -> Result<(), Api
         }
         svc.deploy_on_push = (!on).then_some(false);
     }
+    field(&mut svc.restart, input.restart, validate::restart)?;
+    svc.restart = svc.restart.take().filter(|how| how != "always");
+    if svc.restart.is_some() && svc.replicas.is_some() {
+        return Err(bad(
+            "several copies of a service are always started again: set --replicas 1 or --restart always",
+        ));
+    }
     if let Some(on) = input.worker {
         svc.worker = on.then_some(true);
     }
@@ -758,6 +765,7 @@ async fn create_service(
         root: None,
         dockerfile: None,
         worker: None,
+        restart: None,
         created_at: db::now(),
     };
     apply(&mut svc, input, st.runtime.is_docker())?;
@@ -1491,7 +1499,7 @@ async fn deploy_service(
             .db
             .deployments(&svc.id, &env.id, 50)?
             .into_iter()
-            .find_map(|d| d.artifact.filter(|_| d.status == "active" || d.status == "removed"))
+            .find_map(|d| d.artifact.filter(|_| matches!(d.status.as_str(), "active" | "removed" | "finished")))
             .ok_or_else(|| bad("nothing to deploy yet: run `freeway up` in the app's folder, or give the service an image or a repository"))?;
         start_deployment(&st, &svc, &env, "redeploy", Some(&last), None)?
     };
@@ -1586,7 +1594,7 @@ async fn get_logs(
         .ok_or_else(|| missing("deployment"))?;
     let offset = q.offset.unwrap_or(0);
     let path = st.log_path(&dep.id);
-    let over = |status: &str| matches!(status, "failed" | "removed" | "crashed");
+    let over = |status: &str| matches!(status, "failed" | "removed" | "crashed" | "finished");
     let until = Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(LOG_WAIT));
     // What the client knows: without this, a status that changed between
     // two of its requests would go unnoticed for the whole wait.
@@ -2676,6 +2684,7 @@ mod tests {
             root: None,
             dockerfile: None,
             worker: None,
+            restart: None,
         };
         st.db.insert_service(&svc).unwrap();
         let now = db::now();
@@ -2845,6 +2854,7 @@ mod tests {
             root: None,
             dockerfile: None,
             worker: None,
+            restart: None,
         };
         let set = |svc: &mut Service, input: ServiceInput, docker: bool| {
             apply(svc, input, docker).map_err(|e| e.1)
@@ -2857,6 +2867,7 @@ mod tests {
             root: None,
             dockerfile: None,
             worker: None,
+            restart: None,
             ..Default::default()
         };
         // Deploy on push: only a service with a repository has it to turn off.
@@ -2865,6 +2876,7 @@ mod tests {
             root: None,
             dockerfile: None,
             worker: None,
+            restart: None,
             ..Default::default()
         };
         let mut from_repo = blank();
@@ -2963,6 +2975,7 @@ mod tests {
                 root: None,
                 dockerfile: None,
                 worker: None,
+                restart: None,
                 created_at: db::now(),
             };
             st.db.insert_service(&svc).unwrap();

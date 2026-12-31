@@ -146,7 +146,7 @@ CREATE TABLE IF NOT EXISTS alert_limits(
   limits TEXT NOT NULL);
 ";
 
-const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas,tcp_port,sleep_after,deploy_on_push,root,dockerfile,worker";
+const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas,tcp_port,sleep_after,deploy_on_push,root,dockerfile,worker,restart";
 const BACKUP: &str = "id,service_id,environment_id,created_at,size,kind,state,error";
 const DEP: &str =
     "id,service_id,environment_id,status,source,artifact,host_port,error,created_at,finished_at";
@@ -189,6 +189,7 @@ fn service_row(r: &Row) -> R<Service> {
         root: r.get(18)?,
         dockerfile: r.get(19)?,
         worker: r.get(20)?,
+        restart: r.get(21)?,
         created_at: r.get(11)?,
     })
 }
@@ -313,6 +314,7 @@ impl Db {
             ("root", "TEXT"),
             ("dockerfile", "TEXT"),
             ("worker", "INTEGER"),
+            ("restart", "TEXT"),
         ] {
             let has = conn
                 .prepare("SELECT 1 FROM pragma_table_info('services') WHERE name=?")?
@@ -595,7 +597,7 @@ impl Db {
         self.c()
             .execute(
                 &format!(
-                    "INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                    "INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
                 ),
                 params![
                     s.id,
@@ -618,7 +620,8 @@ impl Db {
                     s.deploy_on_push,
                     s.root,
                     s.dockerfile,
-                    s.worker
+                    s.worker,
+                    s.restart
                 ],
             )
             .map(|_| ())
@@ -628,7 +631,7 @@ impl Db {
         self.c()
             .execute(
                 "UPDATE services SET name=?,image=?,repo=?,branch=?,start_command=?,build_command=?,
-                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=?,replicas=?,tcp_port=?,sleep_after=?,deploy_on_push=?,root=?,dockerfile=?,worker=? WHERE id=?",
+                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=?,replicas=?,tcp_port=?,sleep_after=?,deploy_on_push=?,root=?,dockerfile=?,worker=?,restart=? WHERE id=?",
                 params![
                     s.name,
                     s.image,
@@ -648,6 +651,7 @@ impl Db {
                     s.root,
                     s.dockerfile,
                     s.worker,
+                    s.restart,
                     s.id
                 ],
             )
@@ -801,7 +805,11 @@ impl Db {
     /// Every change of status goes through here, so this is also where a
     /// failure or a crash is noticed.
     pub fn set_status(&self, id: &str, status: &str, error: Option<&str>) -> R<()> {
-        let finished = matches!(status, "active" | "failed" | "removed" | "crashed").then(now);
+        let finished = matches!(
+            status,
+            "active" | "failed" | "removed" | "crashed" | "finished"
+        )
+        .then(now);
         // Held from the read to the write, so two callers cannot both report
         // the same change.
         let c = self.c();
@@ -923,7 +931,7 @@ impl Db {
         // Only builds that went live count: a failed build is not worth going back to.
         let old: Vec<String> = self.list(
             "SELECT artifact FROM deployments WHERE service_id=? AND artifact IS NOT NULL
-             AND status='removed' GROUP BY artifact ORDER BY MAX(rowid) DESC LIMIT ?",
+             AND status IN ('removed','finished') GROUP BY artifact ORDER BY MAX(rowid) DESC LIMIT ?",
             params![service_id, keep_old as i64],
             |r| r.get(0),
         )?;
@@ -1603,6 +1611,7 @@ mod tests {
             root: None,
             dockerfile: None,
             worker: None,
+            restart: None,
             created_at: now(),
         };
         db.insert_service(&svc).unwrap();

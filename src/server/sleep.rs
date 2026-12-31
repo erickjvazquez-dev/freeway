@@ -344,6 +344,7 @@ mod tests {
             root: None,
             dockerfile: None,
             worker: None,
+            restart: None,
             created_at: 0,
         }
     }

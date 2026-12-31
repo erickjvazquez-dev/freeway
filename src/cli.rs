@@ -424,7 +424,7 @@ fn follow(
         show_log(filter.feed(&chunk.data));
         offset = chunk.next_offset;
         let over = match chunk.status.as_str() {
-            "failed" | "removed" | "crashed" => true,
+            "failed" | "removed" | "crashed" | "finished" => true,
             "active" => until_live,
             _ => false,
         };
@@ -458,7 +458,7 @@ pub(crate) fn watch(ctx: &Ctx, dep: &Deployment, detach: bool) -> Result<()> {
         true,
         &mut LineFilter::new(None, false),
     )?;
-    if status != "active" {
+    if !matches!(status.as_str(), "active" | "finished") {
         let dep: Deployment = ctx.client.get(&format!("/deployments/{}", dep.id))?;
         bail!(
             "deployment {}: {}",

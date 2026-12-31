@@ -35,6 +35,9 @@ pub struct Derived {
     /// The app's Dockerfile, when it is not `Dockerfile`.
     #[serde(default)]
     pub dockerfile: Option<String>,
+    /// `never`, for an app that is not started again when it ends.
+    #[serde(default)]
+    pub restart: Option<String>,
 }
 
 /// The most watch patterns taken from an app's file, and their longest length.
@@ -100,6 +103,13 @@ pub fn read(dir: &Path, dockerfile: Option<&str>) -> (Derived, Vec<String>) {
                     "the health check path in {file} is not usable and is ignored"
                 ));
             }
+        }
+        // "on_failure" is what Railway has when nothing is said, so it is not
+        // taken for a wish: an app that ends is started again, as always.
+        let policy = deploy["restartPolicyType"].as_str().unwrap_or_default();
+        if policy.eq_ignore_ascii_case("never") {
+            found.restart = Some("never".into());
+            notes.push(format!("not started again when it ends ({file})"));
         }
         if let Some(start) = deploy["startCommand"].as_str() {
             if crate::validate::command(start).is_ok() {
@@ -320,6 +330,22 @@ mod tests {
             read(dir.path(), None).0.healthcheck_path.as_deref(),
             Some("/v1/health")
         );
+    }
+
+    #[test]
+    fn a_railway_file_can_say_never_to_restart() {
+        for (said, wanted) in [
+            ("NEVER", Some("never")),
+            ("never", Some("never")),
+            ("ON_FAILURE", None),
+            ("ALWAYS", None),
+        ] {
+            let text = format!("[deploy]\nrestartPolicyType = \"{said}\"\n");
+            let dir = app(&[("railway.toml", &text)]);
+            let (found, notes) = read(dir.path(), None);
+            assert_eq!(found.restart.as_deref(), wanted, "{said}");
+            assert_eq!(notes.len(), usize::from(wanted.is_some()));
+        }
     }
 
     #[test]
