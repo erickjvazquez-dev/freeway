@@ -5,7 +5,7 @@
 //! same data open, and is started again if the new one never is healthy.
 
 use super::{
-    runtime::{logline, same_run, Launch},
+    runtime::{logline, same_run, Launch, OutputFrom},
     AppState,
 };
 use crate::{
@@ -276,6 +276,41 @@ async fn check_branch(
         }
     }
     super::api::start_deployment(st, svc, env, "repo", None, None).is_ok()
+}
+
+/// Move a folder. On Windows a virus scanner holds new files for a moment.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = if cfg!(windows) { 20 } else { 1 };
+    loop {
+        tries -= 1;
+        match std::fs::rename(from, to) {
+            Err(_) if tries > 0 => std::thread::sleep(Duration::from_millis(100)),
+            done => return done,
+        }
+    }
+}
+
+/// Leave only one folder of the source, as if it had been all of it.
+fn keep_only(src: &Path, root: &str) -> Result<(), String> {
+    if !src.join(root).is_dir() {
+        return Err(format!(
+            "the app's source has no folder {root}: deploy from the top of the source, \
+             or change the folder with `freeway set --root`"
+        ));
+    }
+    let whole = src.with_extension("whole");
+    let moved = rename(src, &whole).and_then(|()| rename(&whole.join(root), src));
+    let _ = std::fs::remove_dir_all(&whole);
+    moved.map_err(es)
+}
+
+/// The paths that matter to an app: what its own file says, and else its
+/// folder, as nothing outside that is in what it runs from.
+fn watched(patterns: &[String], root: Option<&str>) -> Vec<String> {
+    match root {
+        Some(root) if patterns.is_empty() => vec![format!("/{root}/")],
+        _ => patterns.to_vec(),
+    }
 }
 
 /// Clone the service's repository into `dst`. Returns the commit it is at.
@@ -1129,25 +1164,43 @@ async fn pipeline(
                     // Noted now, not when the deploy succeeds: a commit that
                     // fails to build is not tried again by the repository check.
                     st.db.set_repo_head(&svc.id, &env.id, &commit).map_err(es)?;
-                    // Which paths matter, for the repository check, until the
-                    // next commit is cloned. Kept even if this build fails.
-                    let watch = crate::appconfig::read(&src).0.watch_patterns;
-                    st.db.set_repo_watch(&svc.id, &env.id, &watch).map_err(es)?;
                 }
                 crate::fsutil::remove_symlinks(&src).map_err(es)?;
             }
-            let plan = detect::detect(
-                &src,
-                svc.start_command.as_deref(),
-                svc.build_command.as_deref(),
-            )?;
+            if let Some(root) = &svc.root {
+                logline(&log, &format!("==> The app is in {root}"));
+                keep_only(&src, root)?;
+            }
+            let (derived, notes) = crate::appconfig::read(&src, svc.dockerfile.as_deref());
+            if dep.source == "repo" {
+                // Which paths matter, for the repository check, until the
+                // next commit is cloned. Kept even if this build fails.
+                let watch = watched(&derived.watch_patterns, svc.root.as_deref());
+                st.db.set_repo_watch(&svc.id, &env.id, &watch).map_err(es)?;
+            }
+            let own_dockerfile = svc.dockerfile.as_ref().or(derived.dockerfile.as_ref());
+            let own_dockerfile = own_dockerfile.filter(|_| docker);
+            if let Some(path) = own_dockerfile.filter(|p| !src.join(p).is_file()) {
+                return Err(format!(
+                    "the app's source has no file {path} to build it from"
+                ));
+            }
+            let start = svc.start_command.as_deref();
+            let build = svc
+                .build_command
+                .as_deref()
+                .or(derived.build_command.as_deref());
+            let plan = match own_dockerfile {
+                Some(_) => detect::from_dockerfile(start),
+                None => detect::detect(&src, start, build)?,
+            };
+            let user_dockerfile = src.join(own_dockerfile.map_or("Dockerfile", |p| p.as_str()));
             logline(&log, &format!("==> Detected a {} app", plan.kind));
-            let (derived, notes) = crate::appconfig::read(&src);
             for note in &notes {
                 logline(&log, &format!("==> From the app's files: {note}"));
             }
             if svc.volume_path.is_none() {
-                let folders = crate::appconfig::data_folders(&src);
+                let folders = crate::appconfig::data_folders(&user_dockerfile);
                 if let Some(first) = folders.first() {
                     logline(&log, &no_volume_note(&folders.join(", "), first));
                 }
@@ -1168,7 +1221,7 @@ async fn pipeline(
                         std::fs::write(&path, text).map_err(es)?;
                         path
                     }
-                    None => src.join("Dockerfile"),
+                    None => user_dockerfile,
                 };
                 let tag = super::runtime::image_tag(&svc.id, &dep.id);
                 logline(&log, "==> Building the image");
@@ -1644,10 +1697,16 @@ pub async fn reconcile(st: &Arc<AppState>) {
             let skip = usize::from(first_is_out(&dep, &copies));
             let mut up = false;
             for (i, id) in copy_ids(st, &dep.id).iter().enumerate().skip(skip) {
-                if st.runtime.is_running(id).await || st.runtime.restart_existing(id).await {
+                let from = if st.runtime.is_running(id).await {
+                    Some(OutputFrom::Now)
+                } else if st.runtime.restart_existing(id).await {
+                    Some(OutputFrom::LastStop)
+                } else {
+                    None
+                };
+                if let Some(from) = from {
                     // The copy of its output into the log ended with the old server.
-                    st.runtime
-                        .follow_container(id, &st.log_path(&dep.id), false);
+                    st.runtime.follow_container(id, &st.log_path(&dep.id), from);
                     up |= i == skip;
                 }
             }
@@ -1917,6 +1976,8 @@ mod tests {
             tcp_port: None,
             sleep_after: None,
             deploy_on_push: None,
+            root: None,
+            dockerfile: None,
             created_at: 0,
         }
     }
@@ -2969,6 +3030,30 @@ mod tests {
         let later = t + Duration::from_secs(1) + RESTART_RESET;
         assert_eq!(r.next("b", later).unwrap(), (Duration::from_secs(1), 1));
         assert_eq!(r.seen.len(), 1, "quiet apps are forgotten");
+    }
+
+    #[test]
+    fn one_folder_of_the_source_can_be_the_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("abc");
+        std::fs::create_dir_all(src.join("apps/web")).unwrap();
+        std::fs::write(src.join("apps/web/index.html"), "web").unwrap();
+        std::fs::write(src.join("index.html"), "top").unwrap();
+        let missing = keep_only(&src, "apps/api").unwrap_err();
+        assert!(missing.contains("no folder apps/api"), "{missing}");
+        keep_only(&src, "apps/web").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(src.join("index.html")).unwrap(),
+            "web"
+        );
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+
+        let watch = watched(&[], Some("apps/web"));
+        let touches = |path: &str| crate::appconfig::touches_watched(&watch, &[path.into()]);
+        assert!(touches("apps/web/a/b.js"));
+        assert!(!touches("apps/website/b.js") && !touches("README.md"));
+        assert_eq!(watched(&["src/**".into()], Some("a")), ["src/**"]);
+        assert!(watched(&[], None).is_empty());
     }
 
     #[test]

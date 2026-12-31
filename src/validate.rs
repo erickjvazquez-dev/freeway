@@ -140,6 +140,21 @@ pub fn mount_path(s: &str) -> V {
     }
 }
 
+/// A file or folder inside an app's source, from its top: `apps/web`.
+pub fn source_path(s: &str) -> V {
+    let ok = s.len() <= 200
+        && s.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-@+ ".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid path {s:?}: use one inside the app's source, such as apps/web"
+        ))
+    }
+}
+
 pub fn http_path(s: &str) -> V {
     let ok = s.starts_with('/')
         && s.len() <= 200

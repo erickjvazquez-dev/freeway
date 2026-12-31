@@ -361,6 +361,42 @@ fn deploy_update_configure_and_stop() {
 }
 
 #[test]
+fn two_services_come_from_two_folders_of_one_source() {
+    let s = Server::start();
+    s.login();
+    let app = s.app("mono", &[("index.html", "top")]);
+    for name in ["web", "docs"] {
+        std::fs::create_dir_all(app.join("apps").join(name)).unwrap();
+        std::fs::write(app.join("apps").join(name).join("index.html"), name).unwrap();
+    }
+    s.ok(&app, &["init", "mono"]);
+    for name in ["web", "docs"] {
+        s.ok(&app, &["add", name, "--root", &format!("/apps/{name}")]);
+        let out = s.ok(&app, &["-s", name, "up"]);
+        assert!(out.contains(&format!("The app is in apps/{name}")), "{out}");
+    }
+    assert_eq!(s.site("web.mono.localhost", "/").1, "web");
+    assert_eq!(s.site("docs.mono.localhost", "/").1, "docs");
+    // Nothing of the rest is there.
+    assert_eq!(s.site("web.mono.localhost", "/apps/docs/").0, 404);
+
+    let out = s.cli(&app, &["-s", "web", "set", "--root", "../secret"]);
+    assert!(!out.status.success());
+    assert!(printed(&out).contains("inside the app's source"));
+    s.ok(&app, &["-s", "web", "set", "--root", "apps/gone"]);
+    let out = s.cli(&app, &["-s", "web", "up"]);
+    assert!(
+        printed(&out).contains("no folder apps/gone"),
+        "{}",
+        printed(&out)
+    );
+    assert_eq!(s.site("web.mono.localhost", "/").1, "web", "still served");
+    s.ok(&app, &["-s", "web", "set", "--root", ""]);
+    s.ok(&app, &["-s", "web", "up"]);
+    assert_eq!(s.site("web.mono.localhost", "/").1, "top");
+}
+
+#[test]
 fn a_project_is_described_in_a_file() {
     let s = Server::start();
     s.login();

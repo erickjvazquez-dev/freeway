@@ -35,6 +35,10 @@ struct Wanted {
     #[serde(skip_serializing_if = "Option::is_none")]
     branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dockerfile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     start: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     build: Option<String>,
@@ -136,10 +140,12 @@ struct Plan {
 
 /// Each setting: its name in the file, its name in the API, and what the API
 /// takes for "none".
-const SETTINGS: [(&str, &str, Empty); 14] = [
+const SETTINGS: [(&str, &str, Empty); 16] = [
     ("image", "image", Empty::Text),
     ("repo", "repo", Empty::Text),
     ("branch", "branch", Empty::Text),
+    ("root", "root", Empty::Text),
+    ("dockerfile", "dockerfile", Empty::Text),
     ("start", "start_command", Empty::Text),
     ("build", "build_command", Empty::Text),
     ("port", "port", Empty::Number),
@@ -180,6 +186,8 @@ impl Wanted {
             image: svc.image.clone(),
             repo: svc.repo.clone(),
             branch: svc.branch.clone(),
+            root: svc.root.clone(),
+            dockerfile: svc.dockerfile.clone(),
             start: svc.start_command.clone(),
             build: svc.build_command.clone(),
             port: svc.port,
@@ -205,6 +213,9 @@ impl Wanted {
                     .cpus
                     .map(|c| (c.clamp(0.0, 4096.0) * 1000.0).round() as u32)),
                 "replicas" => json!(self.replicas.filter(|n| *n > 1)),
+                // As the server keeps them.
+                "root" => json!(self.root.as_ref().map(|p| p.trim_matches('/'))),
+                "dockerfile" => json!(self.dockerfile.as_ref().map(|p| p.trim_matches('/'))),
                 name => all[name].clone(),
             };
             if !value.is_null() && value != empty.value() {
@@ -697,6 +708,9 @@ mod tests {
             "one copy is the default"
         );
         assert_eq!(p.domains, ["b.example"]);
+        let slashed = wanted("root = \"/apps/web\"\ndockerfile = \"/docker/api\"").settings();
+        assert_eq!(slashed["root"], "apps/web");
+        assert_eq!(slashed["dockerfile"], "docker/api");
         assert_eq!(p.crons.len(), 1);
         assert_eq!(p.backup.unwrap().keep, 7);
         // One with nothing in it is still made, and cannot be deployed yet.

@@ -391,6 +391,18 @@ const RAILS_ASSETS: &str = "bundle exec rails assets:precompile";
 const NO_START: &str = "could not work out how to start this app: set a start command \
                         (`freeway set --start \"...\"`), or add a Procfile or a Dockerfile";
 
+/// An app that is built from its own Dockerfile.
+pub fn from_dockerfile(start: Option<&str>) -> Plan {
+    Plan {
+        kind: "dockerfile".into(),
+        install: None,
+        build: None,
+        start: start.map(str::to_string),
+        dockerfile: None,
+        needs_docker: false,
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub fn detect(
     dir: &Path,
@@ -403,14 +415,7 @@ pub fn detect(
     let pick_build = |detected: Option<String>| build_override.map(str::to_string).or(detected);
 
     if has(dir, "Dockerfile") {
-        return Ok(Plan {
-            kind: "dockerfile".into(),
-            install: None,
-            build: None,
-            start: start_override.map(str::to_string),
-            dockerfile: None,
-            needs_docker: false,
-        });
+        return Ok(from_dockerfile(start_override));
     }
 
     let mut prepare = String::new();

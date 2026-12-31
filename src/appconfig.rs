@@ -29,6 +29,12 @@ pub struct Derived {
     /// commit is.
     #[serde(default)]
     pub watch_patterns: Vec<String>,
+    /// The command that builds the app.
+    #[serde(default)]
+    pub build_command: Option<String>,
+    /// The app's Dockerfile, when it is not `Dockerfile`.
+    #[serde(default)]
+    pub dockerfile: Option<String>,
 }
 
 /// The most watch patterns taken from an app's file, and their longest length.
@@ -61,16 +67,10 @@ impl Derived {
 
 /// Read the app's own settings from its folder. The second value holds one
 /// line per setting found, and per file that could not be read, for the log.
-pub fn read(dir: &Path) -> (Derived, Vec<String>) {
+/// `dockerfile` is the one the service names, if it does.
+pub fn read(dir: &Path, dockerfile: Option<&str>) -> (Derived, Vec<String>) {
     let mut found = Derived::default();
     let mut notes = Vec::new();
-
-    if let Ok(text) = std::fs::read_to_string(dir.join("Dockerfile")) {
-        if let Some(port) = exposed_port(&text) {
-            found.port = Some(port);
-            notes.push(format!("port {port} (EXPOSE in the Dockerfile)"));
-        }
-    }
 
     for file in ["railway.toml", "railway.json"] {
         let Ok(text) = std::fs::read_to_string(dir.join(file)) else {
@@ -135,7 +135,29 @@ pub fn read(dir: &Path) -> (Derived, Vec<String>) {
             found.healthcheck_timeout = Some(seconds);
             notes.push(format!("health check may take {seconds} s ({file})"));
         }
-        if let Some(list) = config["build"]["watchPatterns"].as_array() {
+        let build = &config["build"];
+        if let Some(command) = build["buildCommand"].as_str() {
+            if crate::validate::command(command).is_ok() {
+                found.build_command = Some(command.to_string());
+                notes.push(format!("build command `{command}` ({file})"));
+            } else {
+                notes.push(format!(
+                    "the build command in {file} is not usable and is ignored"
+                ));
+            }
+        }
+        if let Some(path) = build["dockerfilePath"].as_str() {
+            let path = path.trim_start_matches("./").trim_matches('/');
+            if crate::validate::source_path(path).is_ok() {
+                found.dockerfile = Some(path.to_string());
+                notes.push(format!("Dockerfile at {path} ({file})"));
+            } else {
+                notes.push(format!(
+                    "the Dockerfile's path in {file} is not usable and is ignored"
+                ));
+            }
+        }
+        if let Some(list) = build["watchPatterns"].as_array() {
             let patterns: Vec<String> = list
                 .iter()
                 .filter_map(|p| p.as_str())
@@ -154,6 +176,14 @@ pub fn read(dir: &Path) -> (Derived, Vec<String>) {
         // The first of the two files wins, as on Railway.
         break;
     }
+    let dockerfile = dockerfile.or(found.dockerfile.as_deref());
+    let dockerfile = dir.join(dockerfile.unwrap_or("Dockerfile"));
+    if let Ok(text) = std::fs::read_to_string(dockerfile) {
+        if let Some(port) = exposed_port(&text) {
+            found.port = Some(port);
+            notes.push(format!("port {port} (EXPOSE in the Dockerfile)"));
+        }
+    }
     (found, notes)
 }
 
@@ -162,8 +192,8 @@ pub fn read(dir: &Path) -> (Derived, Vec<String>) {
 /// Folders the app's Dockerfile says it keeps data in: `VOLUME` lines, and
 /// `ENV` settings named like a data folder (`…DATA_DIR=/data`). Without a
 /// volume mounted there, what the app writes is gone after the next deploy.
-pub fn data_folders(dir: &Path) -> Vec<String> {
-    let text = std::fs::read_to_string(dir.join("Dockerfile")).unwrap_or_default();
+pub fn data_folders(dockerfile: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(dockerfile).unwrap_or_default();
     let mut found: Vec<String> = Vec::new();
     let mut add = |path: &str| {
         let path = path.trim_matches(|c| matches!(c, '"' | '\'' | '[' | ']' | ','));
@@ -233,7 +263,7 @@ mod tests {
     #[test]
     fn an_app_without_such_files_has_no_settings() {
         let dir = app(&[("index.html", "hi")]);
-        let (found, notes) = read(dir.path());
+        let (found, notes) = read(dir.path(), None);
         assert!(found.is_empty());
         assert!(notes.is_empty());
     }
@@ -266,32 +296,56 @@ mod tests {
             ("railway.toml", toml),
             ("Dockerfile", "FROM x\nEXPOSE 8080\n"),
         ]);
-        let (found, notes) = read(dir.path());
+        let (found, notes) = read(dir.path(), None);
         assert_eq!(
             found,
             Derived {
                 port: Some(8080),
                 healthcheck_path: Some("/v1/health".into()),
                 healthcheck_timeout: Some(300),
-                start_command: None,
-                pre_deploy: None,
-                watch_patterns: Vec::new(),
+                ..Derived::default()
             }
         );
         assert_eq!(notes.len(), 3, "{notes:?}");
 
         let json = r#"{ "deploy": { "healthcheckPath": "/up", "healthcheckTimeout": 999999 } }"#;
         let dir = app(&[("railway.json", json)]);
-        let (found, _) = read(dir.path());
+        let (found, _) = read(dir.path(), None);
         assert_eq!(found.healthcheck_path.as_deref(), Some("/up"));
         assert_eq!(found.healthcheck_timeout, Some(MAX_HEALTH_TIMEOUT));
 
         // The toml file wins when both exist.
         let dir = app(&[("railway.toml", toml), ("railway.json", json)]);
         assert_eq!(
-            read(dir.path()).0.healthcheck_path.as_deref(),
+            read(dir.path(), None).0.healthcheck_path.as_deref(),
             Some("/v1/health")
         );
+    }
+
+    #[test]
+    fn a_railway_file_says_how_to_build() {
+        let file =
+            |path: &str| format!("[build]\nbuildCommand = \"make\"\ndockerfilePath = \"{path}\"\n");
+        for path in ["docker.api", "/docker.api", "./docker.api"] {
+            let dir = app(&[
+                ("railway.toml", &file(path)),
+                ("Dockerfile", "EXPOSE 1\n"),
+                ("docker.api", "EXPOSE 2\n"),
+                ("docker.own", "EXPOSE 3\n"),
+            ]);
+            let (found, notes) = read(dir.path(), None);
+            assert_eq!(found.build_command.as_deref(), Some("make"));
+            assert_eq!(found.dockerfile.as_deref(), Some("docker.api"));
+            assert_eq!(found.port, Some(2), "{notes:?}");
+            // The service's own setting wins.
+            assert_eq!(read(dir.path(), Some("docker.own")).0.port, Some(3));
+        }
+        for wrong in ["../x", "a/../../x", "C:/x", ""] {
+            let dir = app(&[("railway.toml", &file(wrong).replace("make", ""))]);
+            let (found, notes) = read(dir.path(), None);
+            assert_eq!((found.dockerfile, found.build_command), (None, None));
+            assert_eq!(notes.len(), 2, "{notes:?}");
+        }
     }
 
     #[test]
@@ -300,7 +354,7 @@ mod tests {
             "railway.toml",
             "[deploy]\nstartCommand = \"node server.js\"\npreDeployCommand = [\"npm run migrate\", \"npm run seed\"]\n",
         )]);
-        let (found, notes) = read(dir.path());
+        let (found, notes) = read(dir.path(), None);
         assert_eq!(found.start_command.as_deref(), Some("node server.js"));
         assert_eq!(
             found.pre_deploy.as_deref(),
@@ -313,7 +367,7 @@ mod tests {
             r#"{"deploy":{"preDeployCommand":"./migrate.sh"}}"#,
         )]);
         assert_eq!(
-            read(dir.path()).0.pre_deploy.as_deref(),
+            read(dir.path(), None).0.pre_deploy.as_deref(),
             Some("./migrate.sh")
         );
 
@@ -324,7 +378,7 @@ mod tests {
             "[deploy]\npreDeployCommand = []\nstartCommand = \"\"\n",
         ] {
             let dir = app(&[("railway.toml", bad)]);
-            let (found, _) = read(dir.path());
+            let (found, _) = read(dir.path(), None);
             assert_eq!(
                 (found.start_command, found.pre_deploy),
                 (None, None),
@@ -347,20 +401,21 @@ mod tests {
             RUN echo VOLUME /not-this\n";
         let dir = app(&[("Dockerfile", dockerfile)]);
         assert_eq!(
-            data_folders(dir.path()),
+            data_folders(&dir.path().join("Dockerfile")),
             ["/data", "/var/cache/app", "/srv/files", "/a", "/b"]
         );
-        assert!(data_folders(app(&[]).path()).is_empty());
-        assert!(
-            data_folders(app(&[("Dockerfile", "FROM scratch\nEXPOSE 80\n")]).path()).is_empty()
-        );
+        assert!(data_folders(Path::new("no-such/Dockerfile")).is_empty());
+        assert!({
+            let d = app(&[("Dockerfile", "FROM scratch\nEXPOSE 80\n")]);
+            data_folders(&d.path().join("Dockerfile")).is_empty()
+        });
     }
 
     #[test]
     fn watch_patterns_decide_whether_a_commit_matters() {
         let toml = "[build]\nwatchPatterns = [\"api/**\", \"requirements*.txt\", \"Dockerfile\", \"!api/README.md\", \"\", 7]\n";
         let dir = app(&[("railway.toml", toml)]);
-        let (found, notes) = read(dir.path());
+        let (found, notes) = read(dir.path(), None);
         let patterns = found.watch_patterns;
         assert_eq!(
             patterns,
@@ -398,7 +453,7 @@ mod tests {
     #[test]
     fn a_broken_or_hostile_railway_file_is_ignored_with_a_note() {
         let dir = app(&[("railway.toml", "[deploy\nhealthcheckPath = ")]);
-        let (found, notes) = read(dir.path());
+        let (found, notes) = read(dir.path(), None);
         assert!(found.is_empty());
         assert!(notes[0].contains("could not be read"), "{notes:?}");
 
@@ -407,7 +462,7 @@ mod tests {
             "railway.toml",
             "[deploy]\nhealthcheckPath = \"http://169.254.169.254/latest\"\nhealthcheckTimeout = \"soon\"\n",
         )]);
-        let (found, notes) = read(dir.path());
+        let (found, notes) = read(dir.path(), None);
         assert!(found.is_empty(), "{found:?}");
         assert!(notes[0].contains("not usable"), "{notes:?}");
     }

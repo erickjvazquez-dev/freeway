@@ -148,6 +148,20 @@ echo '<?php echo "php ", $_SERVER["REQUEST_URI"];' >"$WORK/php/index.php"
 for f in .env vendor/x.php page.txt; do echo secret >"$WORK/php/$f"; done
 (cd "$WORK/php" && "$FREEWAY" link qa >/dev/null && "$FREEWAY" add phpapp >/dev/null && "$FREEWAY" link qa phpapp >/dev/null && "$FREEWAY" up >"$WORK/php.log" 2>&1) &
 php=$!
+echo "QA: a Dockerfile in another place"
+mkdir -p "$WORK/mono/apps/one/docker"
+echo "whole source" >"$WORK/mono/shared.txt"
+echo "one folder" >"$WORK/mono/apps/one/here.txt"
+printf 'FROM busybox:1.36\nCOPY shared.txt /www/index.html\nEXPOSE 8123\nCMD exec httpd -f -p 8123 -h /www\n' >"$WORK/mono/apps/one/docker/whole"
+printf 'FROM busybox:1.36\nCOPY here.txt /www/index.html\nEXPOSE 8124\nCMD exec httpd -f -p 8124 -h /www\n' >"$WORK/mono/apps/one/docker/part"
+printf '[build]\ndockerfilePath = "docker/part"\n' >"$WORK/mono/apps/one/railway.toml"
+(cd "$WORK/mono" && "$FREEWAY" link qa >/dev/null && "$FREEWAY" add whole --dockerfile apps/one/docker/whole >/dev/null && "$FREEWAY" add part --root apps/one >/dev/null \
+  && "$FREEWAY" -s whole up >"$WORK/mono.log" 2>&1 && "$FREEWAY" -s part up >>"$WORK/mono.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/mono.log"; }
+check "a named Dockerfile is built with the whole source" whole.qa.localhost / "whole source"
+check "one folder is built with the Dockerfile its railway.toml names" part.qa.localhost / "one folder"
+said="$(cd "$WORK/mono" && "$FREEWAY" -s whole set --dockerfile no/such >/dev/null; "$FREEWAY" -s whole up 2>&1)"
+grep -q "has no file no/such" <<<"$said" && echo "  ok   a Dockerfile that is not there is said" || { echo "  FAIL a missing Dockerfile: $said"; fails=$((fails + 1)); }
+(cd "$WORK/mono" && "$FREEWAY" -s whole delete --yes; "$FREEWAY" -s part delete --yes) >/dev/null 2>&1
 echo "QA: a deno app"
 mkdir -p "$WORK/deno"
 echo '{"imports":{"ms":"npm:ms@2.1.3"}}' >"$WORK/deno/deno.json"
@@ -359,6 +373,7 @@ left_env="$(find "$WORK/data/logs" -name '*.env' | wc -l | tr -d ' ')"
 echo "QA: a container that crashes"
 # It has started more than once already: waking from sleep is a start too.
 boots_before="$(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null | grep -c "^boot ")"
+[ "$boots_before" = 2 ] && echo "  ok   what the app said while it woke is in the logs" || { echo "  FAIL wanted 2 boot lines after waking, found $boots_before"; fails=$((fails + 1)); }
 curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/crash" >/dev/null
 back=0
 for _ in $(seq 1 60); do

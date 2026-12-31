@@ -596,6 +596,14 @@ fn apply(svc: &mut Service, input: ServiceInput, docker: bool) -> Result<(), Api
         input.build_command,
         validate::command,
     )?;
+    // Railway writes these from a `/` that is the top of the source.
+    let inside = |p: Option<String>| p.map(|p| p.trim_matches('/').to_string());
+    field(&mut svc.root, inside(input.root), validate::source_path)?;
+    field(
+        &mut svc.dockerfile,
+        inside(input.dockerfile),
+        validate::source_path,
+    )?;
     field(
         &mut svc.healthcheck_path,
         input.healthcheck_path,
@@ -727,6 +735,8 @@ async fn create_service(
         tcp_port: None,
         sleep_after: None,
         deploy_on_push: None,
+        root: None,
+        dockerfile: None,
         created_at: db::now(),
     };
     apply(&mut svc, input, st.runtime.is_docker())?;
@@ -2639,6 +2649,8 @@ mod tests {
             tcp_port: None,
             sleep_after: None,
             deploy_on_push: None,
+            root: None,
+            dockerfile: None,
         };
         st.db.insert_service(&svc).unwrap();
         let now = db::now();
@@ -2805,6 +2817,8 @@ mod tests {
             tcp_port: None,
             sleep_after: None,
             deploy_on_push: None,
+            root: None,
+            dockerfile: None,
         };
         let set = |svc: &mut Service, input: ServiceInput, docker: bool| {
             apply(svc, input, docker).map_err(|e| e.1)
@@ -2814,11 +2828,15 @@ mod tests {
             tcp_port: None,
             sleep_after: None,
             deploy_on_push: None,
+            root: None,
+            dockerfile: None,
             ..Default::default()
         };
         // Deploy on push: only a service with a repository has it to turn off.
         let pushes = |on| ServiceInput {
             deploy_on_push: Some(on),
+            root: None,
+            dockerfile: None,
             ..Default::default()
         };
         let mut from_repo = blank();
@@ -2914,6 +2932,8 @@ mod tests {
                 tcp_port: None,
                 sleep_after: None,
                 deploy_on_push: None,
+                root: None,
+                dockerfile: None,
                 created_at: db::now(),
             };
             st.db.insert_service(&svc).unwrap();

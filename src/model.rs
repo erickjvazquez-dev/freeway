@@ -66,6 +66,12 @@ pub struct Service {
     /// themselves; not set when they are.
     #[serde(default)]
     pub deploy_on_push: Option<bool>,
+    /// The folder of the source that is the app, when it is not all of it.
+    #[serde(default)]
+    pub root: Option<String>,
+    /// The app's Dockerfile, when it is not `Dockerfile`; from its folder.
+    #[serde(default)]
+    pub dockerfile: Option<String>,
 }
 
 /// A copy of a service's volume.
@@ -313,6 +319,10 @@ pub struct ServiceInput {
     /// Whether a new commit in the repository is deployed by itself.
     #[serde(default)]
     pub deploy_on_push: Option<bool>,
+    #[serde(default)]
+    pub root: Option<String>,
+    #[serde(default)]
+    pub dockerfile: Option<String>,
 }
 
 /// Deployment statuses, in the order a healthy deployment passes through them:

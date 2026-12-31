@@ -176,6 +176,14 @@ struct ServiceFlags {
     repo: Option<String>,
     #[arg(long)]
     branch: Option<String>,
+    /// The folder of the source that is the app, such as apps/web. Only a
+    /// commit that changes something in it is deployed by itself.
+    #[arg(long, value_name = "FOLDER")]
+    root: Option<String>,
+    /// The Dockerfile to build from, when it has another name or place
+    /// (docker runtime).
+    #[arg(long, value_name = "FILE")]
+    dockerfile: Option<String>,
     /// The command that starts the app.
     #[arg(long)]
     start: Option<String>,
@@ -225,6 +233,8 @@ impl From<ServiceFlags> for ServiceInput {
             image: f.image,
             repo: f.repo,
             branch: f.branch,
+            root: f.root,
+            dockerfile: f.dockerfile,
             start_command: f.start,
             build_command: f.build,
             port: f.port,

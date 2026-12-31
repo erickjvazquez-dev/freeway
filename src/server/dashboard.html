@@ -434,6 +434,8 @@ async function serviceView(id) {
       el("p", { class: "dim" }, "Changes apply on the next deploy. Refer to another service's variable with ${{service.KEY}}.")),
     el("h2", null, "Settings"),
     el("div", { class: "card" },
+      setting("Folder of the app", "root", svc.root, "the whole source"),
+      setting("Dockerfile", "dockerfile", svc.dockerfile, "Dockerfile, if there is one"),
       setting("Start command", "start_command", svc.start_command, "detected automatically"),
       setting("Build command", "build_command", svc.build_command, "detected automatically"),
       setting("Port", "port", svc.port, "8080 (containers)"),

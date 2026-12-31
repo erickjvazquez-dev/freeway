@@ -583,8 +583,8 @@ impl Runtime {
         }
     }
 
-    /// Docker only: copy a running container's output into its log from now on.
-    pub fn follow_container(&self, dep_id: &str, log: &Path, from_start: bool) {
+    /// Docker only: copy a running container's output into its log.
+    pub fn follow_container(&self, dep_id: &str, log: &Path, from: OutputFrom) {
         let (cli, name, log, limit) = (
             self.cli.clone(),
             container_name(dep_id),
@@ -598,7 +598,15 @@ impl Runtime {
             // The copy ends whenever the container stops. The engine starts a
             // crashed container again, so the copy is picked up from where it
             // ended, until the container is removed.
-            let mut since: Option<String> = (!from_start).then(now_stamp);
+            //
+            // Where it ended is asked of the engine. The time now is too late:
+            // by then the app has started again and said its first lines.
+            let mut stopped = last_stop(&cli, &name).await;
+            let mut since = match from {
+                OutputFrom::Start => None,
+                OutputFrom::LastStop => stopped.clone().or_else(|| Some(now_stamp())),
+                OutputFrom::Now => Some(now_stamp()),
+            };
             loop {
                 let mut follow = Command::new(&cli);
                 follow.args(["logs", "-f"]);
@@ -619,7 +627,13 @@ impl Runtime {
                     return;
                 }
                 let short_lived = flaps.stopped(started.elapsed());
-                since = Some(now_stamp());
+                let stop = last_stop(&cli, &name).await;
+                since = match &stop {
+                    Some(at) if stop != stopped => Some(at.clone()),
+                    // It did not stop: only the copying did.
+                    _ => Some(now_stamp()),
+                };
+                stopped = stop;
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 match restart_count(&cli, &name).await {
                     Some(n) => logline(
@@ -945,7 +959,7 @@ impl Runtime {
         // The engine has read the file by now; the values are not left on disk.
         let _ = std::fs::remove_file(&env_file);
         started?;
-        self.follow_container(&l.dep_id, &l.log, true);
+        self.follow_container(&l.dep_id, &l.log, OutputFrom::Start);
         Ok(())
     }
 
@@ -1708,6 +1722,36 @@ impl Flaps {
     }
 }
 
+/// From where on a container's output is copied into its log.
+#[derive(Clone, Copy)]
+pub enum OutputFrom {
+    /// All of it: the container is new.
+    Start,
+    /// What it said since it last stopped: it was started again.
+    LastStop,
+    Now,
+}
+
+/// When a container last stopped, by the engine's own clock.
+async fn last_stop(cli: &str, name: &str) -> Option<String> {
+    let out = Command::new(cli)
+        .args(["inspect", "-f", "{{.State.FinishedAt}}", name])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(30), out).await;
+    stop_stamp(&String::from_utf8_lossy(&out.ok()?.ok()?.stdout))
+}
+
+/// That answer, if `logs --since` takes it. One that never stopped says the
+/// year 1, and podman writes times in a form of its own.
+fn stop_stamp(said: &str) -> Option<String> {
+    let said = said.trim();
+    let usable = said.len() >= 20 && said.as_bytes()[10] == b'T' && said.ends_with('Z');
+    (usable && !said.starts_with("0001")).then(|| said.to_string())
+}
+
 /// The time now, in the form the engine's `logs --since` takes.
 fn now_stamp() -> String {
     let now = std::time::SystemTime::now()
@@ -1772,6 +1816,19 @@ async fn end(mut proc: Proc) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_time_of_a_stop_is_used_only_if_the_engine_understands_it() {
+        let docker = "2026-12-30T13:49:44.890900194Z";
+        assert_eq!(stop_stamp(&format!("{docker}\n")).as_deref(), Some(docker));
+        for none in [
+            "0001-01-01T00:00:00Z",
+            "2026-12-30 13:49:44.890900194 +0000 UTC",
+            "",
+        ] {
+            assert_eq!(stop_stamp(none), None, "{none}");
+        }
+    }
 
     #[test]
     fn a_command_takes_the_place_of_the_images_entry_point() {

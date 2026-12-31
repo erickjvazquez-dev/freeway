@@ -2,7 +2,11 @@
 //! without a request, and started again by the next one, which waits while
 //! it starts. Its containers are kept, so waking is a start, not a deploy.
 
-use super::{deploy, runtime::logline, AppState};
+use super::{
+    deploy,
+    runtime::{logline, OutputFrom},
+    AppState,
+};
 use crate::model::{Deployment, Service};
 use std::{
     collections::HashMap,
@@ -225,7 +229,7 @@ pub async fn start_again(st: &Arc<AppState>, dep: &Deployment, why: &str) -> Res
         copies = serving(st, dep);
         for (id, _) in &copies {
             if st.runtime.restart_existing(id).await {
-                st.runtime.follow_container(id, &log, false);
+                st.runtime.follow_container(id, &log, OutputFrom::LastStop);
             } else {
                 woken = Err("its container could not be started again".to_string());
             }
@@ -338,6 +342,8 @@ mod tests {
             tcp_port,
             sleep_after,
             deploy_on_push: None,
+            root: None,
+            dockerfile: None,
             created_at: 0,
         }
     }

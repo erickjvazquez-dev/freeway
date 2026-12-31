@@ -146,7 +146,7 @@ CREATE TABLE IF NOT EXISTS alert_limits(
   limits TEXT NOT NULL);
 ";
 
-const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas,tcp_port,sleep_after,deploy_on_push";
+const SVC: &str = "id,project_id,name,image,repo,branch,start_command,build_command,port,healthcheck_path,volume_path,created_at,memory_mb,cpu_milli,replicas,tcp_port,sleep_after,deploy_on_push,root,dockerfile";
 const BACKUP: &str = "id,service_id,environment_id,created_at,size,kind,state,error";
 const DEP: &str =
     "id,service_id,environment_id,status,source,artifact,host_port,error,created_at,finished_at";
@@ -186,6 +186,8 @@ fn service_row(r: &Row) -> R<Service> {
         tcp_port: r.get(15)?,
         sleep_after: r.get(16)?,
         deploy_on_push: r.get(17)?,
+        root: r.get(18)?,
+        dockerfile: r.get(19)?,
         created_at: r.get(11)?,
     })
 }
@@ -300,19 +302,21 @@ impl Db {
             )?;
         }
         // Databases made before resource limits lack their columns.
-        for column in [
-            "memory_mb",
-            "cpu_milli",
-            "replicas",
-            "tcp_port",
-            "sleep_after",
-            "deploy_on_push",
+        for (column, kind) in [
+            ("memory_mb", "INTEGER"),
+            ("cpu_milli", "INTEGER"),
+            ("replicas", "INTEGER"),
+            ("tcp_port", "INTEGER"),
+            ("sleep_after", "INTEGER"),
+            ("deploy_on_push", "INTEGER"),
+            ("root", "TEXT"),
+            ("dockerfile", "TEXT"),
         ] {
             let has = conn
                 .prepare("SELECT 1 FROM pragma_table_info('services') WHERE name=?")?
                 .exists([column])?;
             if !has {
-                conn.execute_batch(&format!("ALTER TABLE services ADD COLUMN {column} INTEGER"))?;
+                conn.execute_batch(&format!("ALTER TABLE services ADD COLUMN {column} {kind}"))?;
             }
         }
         // Databases made before watch paths lack their column.
@@ -588,7 +592,9 @@ impl Db {
     pub fn insert_service(&self, s: &Service) -> R<()> {
         self.c()
             .execute(
-                &format!("INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+                &format!(
+                    "INSERT INTO services({SVC}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                ),
                 params![
                     s.id,
                     s.project_id,
@@ -607,7 +613,9 @@ impl Db {
                     s.replicas,
                     s.tcp_port,
                     s.sleep_after,
-                    s.deploy_on_push
+                    s.deploy_on_push,
+                    s.root,
+                    s.dockerfile
                 ],
             )
             .map(|_| ())
@@ -617,7 +625,7 @@ impl Db {
         self.c()
             .execute(
                 "UPDATE services SET name=?,image=?,repo=?,branch=?,start_command=?,build_command=?,
-                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=?,replicas=?,tcp_port=?,sleep_after=?,deploy_on_push=? WHERE id=?",
+                 port=?,healthcheck_path=?,volume_path=?,memory_mb=?,cpu_milli=?,replicas=?,tcp_port=?,sleep_after=?,deploy_on_push=?,root=?,dockerfile=? WHERE id=?",
                 params![
                     s.name,
                     s.image,
@@ -634,6 +642,8 @@ impl Db {
                     s.tcp_port,
                     s.sleep_after,
                     s.deploy_on_push,
+                    s.root,
+                    s.dockerfile,
                     s.id
                 ],
             )
@@ -1586,6 +1596,8 @@ mod tests {
             tcp_port: None,
             sleep_after: None,
             deploy_on_push: None,
+            root: None,
+            dockerfile: None,
             created_at: now(),
         };
         db.insert_service(&svc).unwrap();
