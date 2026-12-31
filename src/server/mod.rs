@@ -84,6 +84,8 @@ pub struct AppState {
     pub proxy_port: u16,
     /// Hostname to the local port of the deployment that serves it.
     pub routes: RwLock<HashMap<String, u16>>,
+    /// The routes could not be read from the database and are older than it.
+    pub routes_stale: std::sync::atomic::AtomicBool,
     /// For a deployment that runs as several copies: its first port (the one
     /// in `routes`) to all of them. Changed only while `routes` is held.
     pub pools: RwLock<HashMap<u16, Arc<Pool>>>,
@@ -145,6 +147,7 @@ impl AppState {
             db,
             proxy_port,
             routes: RwLock::default(),
+            routes_stale: Default::default(),
             pools: RwLock::default(),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -283,11 +286,36 @@ impl AppState {
     }
 
     fn set_routes(&self, routes: &mut HashMap<String, u16>) {
-        let table = self.route_table();
+        let mut table = self.route_table();
+        for _ in 0..3 {
+            if table.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            table = self.route_table();
+        }
+        let failed = table.is_err();
+        self.routes_stale
+            .store(failed, std::sync::atomic::Ordering::Relaxed);
+        let table = match table {
+            Ok(table) => table,
+            // A failed read is not an empty answer: what is routed stays so.
+            Err(e) => {
+                crate::warn!("the routes could not be read and stay as they were for now: {e}");
+                return;
+            }
+        };
         *routes = table.routes;
         *self.pools.write().unwrap() = table.pools;
         *self.sleeping.write().unwrap() = table.sleeping;
         self.tallies.write().unwrap().refresh(table.owners);
+    }
+
+    /// Read the routes again if that failed the last time.
+    pub fn refresh_stale_routes(&self) {
+        if self.routes_stale.load(std::sync::atomic::Ordering::Relaxed) {
+            self.rebuild_routes();
+        }
     }
 
     /// Make a deployment the active one and retire the ones it replaces, as a
@@ -308,31 +336,27 @@ impl AppState {
         changed
     }
 
-    fn route_table(&self) -> RouteTable {
+    fn route_table(&self) -> rusqlite::Result<RouteTable> {
         let mut table = HashMap::new();
         let mut pools = HashMap::new();
         let mut sleeping = HashMap::new();
         let mut owners = HashMap::new();
-        for dep in self
-            .db
-            .deployments_with_status(&["active", "asleep"])
-            .unwrap_or_default()
-        {
+        for dep in self.db.deployments_with_status(&["active", "asleep"])? {
             let Some(port) = dep.host_port else { continue };
-            let Ok(Some(svc)) = self.db.service(&dep.service_id) else {
+            let Some(svc) = self.db.service(&dep.service_id)? else {
                 continue;
             };
             if svc.is_worker() {
                 continue;
             }
-            let Ok(Some(proj)) = self.db.project(&svc.project_id) else {
+            let Some(proj) = self.db.project(&svc.project_id)? else {
                 continue;
             };
-            let Ok(Some(env)) = self.db.environment_by_id(&dep.environment_id) else {
+            let Some(env) = self.db.environment_by_id(&dep.environment_id)? else {
                 continue;
             };
             let mut hosts = vec![self.default_host(&svc, &proj, &env)];
-            let domains = self.db.domains(&svc.id, &env.id).unwrap_or_default();
+            let domains = self.db.domains(&svc.id, &env.id)?;
             hosts.extend(domains.into_iter().map(|d| d.host));
             // Asleep or not, what is asked of these addresses is this service's.
             for host in &hosts {
@@ -345,7 +369,7 @@ impl AppState {
                 }
                 continue;
             }
-            let copies = self.db.copies(&dep.id).unwrap_or_default();
+            let copies = self.db.copies(&dep.id)?;
             // The first port may also be a copy's, once that copy has taken
             // over from a first one that kept stopping; counted once.
             let mut ports = vec![port];
@@ -361,12 +385,12 @@ impl AppState {
                 table.insert(host, port);
             }
         }
-        RouteTable {
+        Ok(RouteTable {
             routes: table,
             pools,
             sleeping,
             owners,
-        }
+        })
     }
 }
 
@@ -564,6 +588,13 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     tokio::spawn(disk::run_forever(st.clone()));
     tokio::spawn(tcp::run_forever(st.clone()));
     tokio::spawn(sleep::run_forever(st.clone()));
+    let routes = st.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            routes.refresh_stale_routes();
+        }
+    });
 
     // An app that dies on its own is started again; one that keeps dying
     // is taken out of rotation.

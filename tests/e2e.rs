@@ -1843,7 +1843,14 @@ fn a_request_in_progress_survives_a_deploy() {
         (slow.join().unwrap(), during)
     });
     assert_eq!(slow, (200, "one".to_string()));
-    assert_eq!(during, "two", "new requests do not wait for the old one");
+    assert_eq!(
+        during,
+        "two",
+        "new requests do not wait for the old one; a second try says {:?}\n{}\n{}",
+        s.site("web.drain.localhost", "/"),
+        printed(&s.cli(&app, &["status"])),
+        printed(&s.cli(&app, &["logs"]))
+    );
 }
 
 /// Two versions of an app must never have the same data open: a database

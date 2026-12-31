@@ -1237,8 +1237,13 @@ where
 
 fn still_wanted(st: &AppState, dep_id: &str) -> Result<(), String> {
     match st.db.deployment(dep_id) {
+        Ok(None) => Err("the service was deleted during this deployment".into()),
         Ok(Some(_)) => Ok(()),
-        _ => Err("the service was deleted during this deployment".into()),
+        // Not an answer: a version that works is not stopped for it.
+        Err(e) => {
+            crate::warn!("could not check that a deployment's service is still there: {e}");
+            Ok(())
+        }
     }
 }
 
@@ -2640,6 +2645,33 @@ mod tests {
             "requests no longer go to the dropped copy"
         );
         assert_eq!(st.db.deployment(&dep.id).unwrap().unwrap().status, "active");
+        // While the database cannot be read, what is routed stays routed.
+        let raw = rusqlite::Connection::open(st.cfg.data_dir.join("freeway.db")).unwrap();
+        let before = st.routes.read().unwrap().clone();
+        assert!(!before.is_empty());
+        for table in ["domains", "deployments"] {
+            raw.execute_batch(&format!("ALTER TABLE {table} RENAME TO away"))
+                .unwrap();
+            st.rebuild_routes();
+            assert_eq!(*st.routes.read().unwrap(), before, "{table}");
+            assert_eq!(still_wanted(&st, &dep.id), Ok(()));
+            raw.execute_batch(&format!("ALTER TABLE away RENAME TO {table}"))
+                .unwrap();
+        }
+        st.db.set_status(&dep.id, "removed", None).unwrap();
+        st.refresh_stale_routes();
+        assert!(
+            st.routes.read().unwrap().is_empty(),
+            "and is read again after"
+        );
+        st.db.set_status(&dep.id, "active", None).unwrap();
+        st.refresh_stale_routes();
+        assert!(
+            st.routes.read().unwrap().is_empty(),
+            "only if that had failed"
+        );
+        st.rebuild_routes();
+        assert!(still_wanted(&st, "gone").is_err());
         let log = std::fs::read_to_string(st.log_path(&dep.id)).unwrap();
         assert!(
             log.contains("Copy 2 keeps stopping or was stopped") && log.contains("2 still running"),
