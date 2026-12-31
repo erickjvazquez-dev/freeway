@@ -1043,11 +1043,6 @@ fn apply(svc: &mut Service, input: ServiceInput, docker: bool) -> Result<(), Api
         svc.tcp_port = (port != 0).then_some(port);
     }
     if let Some(minutes) = input.sleep_after {
-        if minutes != 0 && !docker {
-            return Err(bad(
-                "sleep when idle needs the docker runtime: this server runs apps as processes",
-            ));
-        }
         if minutes > 7 * 24 * 60 {
             return Err(bad(
                 "sleep after at most 10080 minutes (a week), or 0 to stay awake",
@@ -3796,7 +3791,7 @@ mod tests {
         set(&mut from_repo, pushes(true), true).unwrap();
         assert_eq!(from_repo.deploy_on_push, None);
 
-        // Sleep when idle: minutes, zero for never, and only with containers.
+        // Sleep when idle: minutes, zero for never, on either runtime.
         let sleep = |minutes| ServiceInput {
             sleep_after: Some(minutes),
             ..Default::default()
@@ -3812,9 +3807,9 @@ mod tests {
             .contains("at most 10080"));
         set(&mut svc, sleep(0), true).unwrap();
         assert_eq!(svc.sleep_after, None);
-        assert!(set(&mut blank(), sleep(5), false)
-            .unwrap_err()
-            .contains("needs the docker runtime"));
+        let mut plain = blank();
+        set(&mut plain, sleep(5), false).unwrap();
+        assert_eq!(plain.sleep_after, Some(5));
         // Turning it off is always allowed.
         set(&mut blank(), sleep(0), false).unwrap();
 

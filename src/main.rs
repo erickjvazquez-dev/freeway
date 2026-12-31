@@ -236,7 +236,7 @@ struct ServiceFlags {
     tcp_port: Option<u16>,
     /// Stop the service after this many minutes without a request, and
     /// start it again on the next one, which waits while it starts (0 keeps
-    /// it awake). Docker runtime only. Takes effect without a deploy.
+    /// it awake). Takes effect without a deploy.
     #[arg(long, value_name = "MINUTES")]
     sleep_after: Option<u32>,
     /// Whether a new commit in the service's repository is deployed by

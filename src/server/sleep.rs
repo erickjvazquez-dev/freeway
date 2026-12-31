@@ -1,6 +1,7 @@
 //! Sleep when idle: a service that asked for it is stopped after a while
 //! without a request, and started again by the next one, which waits while
-//! it starts. Its containers are kept, so waking is a start, not a deploy.
+//! it starts. Its containers are kept, so waking is a start, not a deploy. A
+//! plain process is started anew from the same build.
 
 use super::{
     deploy,
@@ -308,10 +309,6 @@ pub async fn settle(st: &Arc<AppState>, now: Instant) -> usize {
 }
 
 pub async fn run_forever(st: Arc<AppState>) {
-    // Without a container engine a stopped app cannot be started as it was.
-    if !st.runtime.is_docker() {
-        return;
-    }
     loop {
         tokio::time::sleep(EVERY).await;
         settle(&st, Instant::now()).await;

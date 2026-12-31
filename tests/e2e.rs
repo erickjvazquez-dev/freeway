@@ -1761,6 +1761,49 @@ fn apps_do_not_outlive_a_server_that_was_killed() {
 }
 
 #[test]
+fn a_plain_process_that_is_asleep_is_started_by_the_next_requests() {
+    let mut s = Server::start();
+    s.login();
+    let app = s.app("web", &[("index.html", "good morning")]);
+    s.ok(&app, &["init", "naps"]);
+    s.ok(&app, &["up"]);
+    s.ok(&app, &["set", "--sleep-after", "1"]);
+    let id = active_id(&s, "naps", "web");
+
+    // A minute without a request, without waiting for it: what putting it to
+    // sleep leaves behind is a stopped app and this word.
+    assert!(stop_server(&mut s.child));
+    let db = rusqlite::Connection::open(s.data().join("freeway.db")).unwrap();
+    let noted = db.execute("UPDATE deployments SET status='asleep' WHERE id=?1", [&id]);
+    assert_eq!(noted.unwrap(), 1);
+    drop(db);
+    (s.child, s.api, s.proxy) = spawn_server(&s.data());
+
+    s.login();
+
+    // A new server leaves it asleep.
+    let status = s.ok(&app, &["status"]);
+    assert!(status.contains("asleep"), "{status}");
+    // Several requests at once wake it once, and all of them are answered.
+    let answers: Vec<(u16, String)> = std::thread::scope(|all| {
+        let ask = || s.site("web.naps.localhost", "/");
+        let asked: Vec<_> = (0..6).map(|_| all.spawn(ask)).collect();
+        asked.into_iter().map(|a| a.join().unwrap()).collect()
+    });
+    for answer in answers {
+        assert_eq!(answer, (200, "good morning".to_string()));
+    }
+    assert_eq!(
+        active_id(&s, "naps", "web"),
+        id,
+        "nothing was deployed again"
+    );
+    let log = s.ok(&app, &["logs"]);
+    assert_eq!(log.matches("==> Waking for a request").count(), 1, "{log}");
+    assert_eq!(log.matches("==> Awake in").count(), 1, "{log}");
+}
+
+#[test]
 fn health_checks_volumes_and_rollback() {
     let s = Server::start();
     s.login();
