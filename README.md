@@ -54,7 +54,7 @@ and the command-line client. It stores everything in one SQLite file.
 
 ## Install
 
-Linux (x86_64 and ARM64):
+Linux (x86_64 and ARM64) and macOS:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/erickjvazquez-dev/freeway/main/install.sh | sh
@@ -69,8 +69,9 @@ irm https://raw.githubusercontent.com/erickjvazquez-dev/freeway/main/install.ps1
 Both download the [latest release](https://github.com/erickjvazquez-dev/freeway/releases/latest),
 check it against its checksums and put one program in a folder of yours. They
 say so if that folder is not in your `PATH`. The programs are not signed, so
-Windows may warn about one you download by hand. There is no build for macOS
-yet, and nothing here has been tried on it.
+Windows and macOS may warn about one you download by hand. On macOS (11 or later,
+Apple silicon and Intel) the tests and a deployment on the `process` runtime are
+run for every release; the `docker` runtime has not been tried there.
 
 With Rust, from source: `cargo install --git https://github.com/erickjvazquez-dev/freeway`.
 
