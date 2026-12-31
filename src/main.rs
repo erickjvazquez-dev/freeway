@@ -1,3 +1,4 @@
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use freeway::{cli, model::ServiceInput, project_file, server, staticserve};
 use std::path::PathBuf;
@@ -93,7 +94,13 @@ struct ServerArgs {
     /// Shut down cleanly when standard input closes (for supervisors that hold a pipe).
     #[arg(long)]
     stop_on_stdin_close: bool,
-    /// Print a systemd unit that runs the server with these settings, and exit.
+    /// Also write what the server says to this file. At 5 MiB it becomes
+    /// <FILE>.old and a new one is begun.
+    #[arg(long, env = "FREEWAY_LOG_FILE", value_name = "FILE")]
+    log_file: Option<PathBuf>,
+    /// Print what makes this system run the server with these settings from its
+    /// start on, and exit: a systemd unit, a launchd agent (macOS) or a task
+    /// (Windows).
     #[arg(long)]
     print_unit: bool,
 }
@@ -133,34 +140,46 @@ fn server_flags(a: &ServerArgs, data_dir: &std::path::Path) -> Vec<String> {
     for ip in &a.trusted_proxy {
         add("--trusted-proxy", ip.to_string());
     }
+    if let Some(file) = &a.log_file {
+        add("--log-file", file.to_string_lossy().into_owned());
+    }
     if a.keep_http {
         flags.push("--keep-http".to_string());
     }
     flags
 }
 
-/// Print a systemd unit for these settings instead of starting the server.
+/// Print a unit for these settings instead of starting the server.
 fn print_unit(mut a: ServerArgs) -> anyhow::Result<()> {
-    if !cfg!(target_os = "linux") {
-        anyhow::bail!(
-            "--print-unit writes a systemd unit, which is for Linux; on this system use its own way to start a program at boot"
-        );
-    }
     // Never print a unit for settings the server would refuse.
     server::acme::directory_url(&a.acme).map_err(anyhow::Error::msg)?;
     let data_dir = std::path::absolute(a.data_dir.clone().unwrap_or_else(cli::default_data_dir))?;
     if let Some(file) = &a.acme_ca_file {
         a.acme_ca_file = Some(std::path::absolute(file)?);
     }
+    // systemd keeps what a service prints; elsewhere it would be lost.
+    a.log_file = match a.log_file.take() {
+        Some(file) => Some(std::path::absolute(file)?),
+        None if cfg!(target_os = "linux") => None,
+        None => Some(data_dir.join("server.log")),
+    };
     let exe = std::env::current_exe()?;
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .ok();
-    let unit = freeway::unit::systemd(
-        &exe.to_string_lossy(),
-        user.as_deref(),
-        &server_flags(&a, &data_dir),
-    )
+    let exe = exe.to_string_lossy();
+    let flags = server_flags(&a, &data_dir);
+    let var = |name: &str| std::env::var(name).ok();
+    let unit = if cfg!(windows) {
+        let user = var("USERNAME").unwrap_or_default();
+        let user = match var("USERDOMAIN") {
+            Some(domain) if !user.is_empty() => format!("{domain}\\{user}"),
+            _ => user,
+        };
+        freeway::unit::windows_task(&exe, &user, &flags)
+    } else if cfg!(target_os = "macos") {
+        freeway::unit::launchd(&exe, &var("PATH").unwrap_or_default(), &flags)
+    } else {
+        let user = var("USER").or_else(|| var("LOGNAME"));
+        freeway::unit::systemd(&exe, user.as_deref(), &flags)
+    }
     .map_err(anyhow::Error::msg)?;
     freeway::out::print(format_args!("{unit}"));
     Ok(())
@@ -618,6 +637,10 @@ fn main() {
     let result = match args.cmd {
         Cmd::Server(a) if a.print_unit => print_unit(a),
         Cmd::Server(a) => runtime().and_then(|rt| {
+            if let Some(file) = a.log_file {
+                freeway::out::also_to(file.clone())
+                    .with_context(|| format!("the log file {}", file.display()))?;
+            }
             let ran = rt.block_on(server::run(server::Config {
                 data_dir: a.data_dir.unwrap_or_else(cli::default_data_dir),
                 api_addr: a.api_addr,
@@ -824,6 +847,7 @@ mod tests {
             ("--max-connections", "11"),
             ("--repo-poll", "12"),
             ("--build-cache-gb", "13"),
+            ("--log-file", "/var/log/freeway.log"),
             ("--trusted-proxy", "10.0.0.1"),
             ("--trusted-proxy", "::1"),
         ];

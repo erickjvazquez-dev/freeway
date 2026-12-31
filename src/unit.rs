@@ -1,4 +1,5 @@
-//! Writing a systemd unit that runs the server, for `server --print-unit`.
+//! Writing what makes a system run the server from its start on, for
+//! `server --print-unit`: a systemd unit, a launchd agent or a Windows task.
 
 /// One word of a systemd command line.
 pub fn quote(arg: &str) -> Result<String, String> {
@@ -69,9 +70,191 @@ pub fn systemd(exe: &str, user: Option<&str>, flags: &[String]) -> Result<String
     ))
 }
 
+/// Text between two XML tags. Anything beyond ASCII is written as a number, so
+/// it survives a console with another character set.
+fn xml(text: &str) -> Result<String, String> {
+    if text.chars().any(char::is_control) {
+        return Err(format!(
+            "a setting contains a control character, which this file cannot hold: {text:?}"
+        ));
+    }
+    let mut safe = String::new();
+    for c in text.chars() {
+        match c {
+            '&' => safe.push_str("&amp;"),
+            '<' => safe.push_str("&lt;"),
+            '>' => safe.push_str("&gt;"),
+            c if c.is_ascii() => safe.push(c),
+            c => safe.push_str(&format!("&#{};", c as u32)),
+        }
+    }
+    Ok(safe)
+}
+
+/// A launchd agent that runs `exe server <flags>` while its user is logged in.
+/// launchd gives a program a short PATH without the container command, so the
+/// present one goes in.
+pub fn launchd(exe: &str, path: &str, flags: &[String]) -> Result<String, String> {
+    let mut words = String::new();
+    for word in [exe, "server"]
+        .into_iter()
+        .chain(flags.iter().map(String::as_str))
+    {
+        words.push_str(&format!("    <string>{}</string>\n", xml(word)?));
+    }
+    let path = xml(path)?;
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>freeway</string>
+  <key>ProgramArguments</key>
+  <array>
+{words}  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>{path}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>
+"#
+    ))
+}
+
+/// One word of a Windows command line, as programs there take it apart.
+fn windows_word(arg: &str) -> String {
+    let mut word = String::from("\"");
+    let mut slashes = 0;
+    for c in arg.chars() {
+        // Backslashes count double only in front of a quote.
+        if c == '"' {
+            word.push_str(&"\\".repeat(slashes + 1));
+        }
+        slashes = if c == '\\' { slashes + 1 } else { 0 };
+        word.push(c);
+    }
+    word.push_str(&"\\".repeat(slashes));
+    word.push('"');
+    word
+}
+
+/// A Windows task that runs `exe server <flags>` as the user, without a
+/// window and without a stored password. It starts with the machine and when
+/// the user logs in: with fast startup, Windows may skip the first of these.
+/// The third trigger comes every minute and does nothing while the server runs:
+/// `RestartOnFailure` does not start a program again that ran and then died.
+pub fn windows_task(exe: &str, user: &str, flags: &[String]) -> Result<String, String> {
+    if user.is_empty() {
+        return Err("cannot tell which user this is".into());
+    }
+    let words: Vec<String> = flags.iter().map(|f| windows_word(f)).collect();
+    let (exe, user) = (xml(exe)?, xml(user)?);
+    let words = xml(&words.join(" "))?;
+    Ok(format!(
+        r#"<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>freeway deploy server</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger />
+    <LogonTrigger>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+    <TimeTrigger>
+      <Repetition>
+        <Interval>PT1M</Interval>
+      </Repetition>
+      <StartBoundary>2020-01-01T00:00:00</StartBoundary>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>S4U</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>server {words}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_launchd_agent_holds_each_word_and_the_path() {
+        let agent = launchd(
+            "/Users/me/.local/bin/freeway",
+            "/usr/local/bin:/usr/bin",
+            &flags(&["--data-dir=/Users/me/a & <b>", "--acme=off"]),
+        )
+        .unwrap();
+        let words = "    <string>/Users/me/.local/bin/freeway</string>\n    <string>server</string>\n    \
+                     <string>--data-dir=/Users/me/a &amp; &lt;b&gt;</string>\n    <string>--acme=off</string>\n  </array>";
+        assert!(agent.contains(words), "{agent}");
+        assert!(agent.contains("<string>/usr/local/bin:/usr/bin</string>"));
+        for bad in ["a\nb", "a\0b"] {
+            assert!(launchd("/f", "/bin", &flags(&[bad])).is_err());
+            assert!(launchd("/f", bad, &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn a_windows_task_runs_the_server_as_the_user() {
+        let task = windows_task(
+            r"C:\Program Files\freeway.exe",
+            r"PC\José",
+            &flags(&[r"--data-dir=C:\a b\", "--keep-http"]),
+        )
+        .unwrap();
+        assert!(task.contains(r"<Command>C:\Program Files\freeway.exe</Command>"));
+        assert!(
+            task.contains(r#"<Arguments>server "--data-dir=C:\a b\\" "--keep-http"</Arguments>"#),
+            "{task}"
+        );
+        assert_eq!(task.matches(r"<UserId>PC\Jos&#233;</UserId>").count(), 2);
+        assert!(task.is_ascii());
+        assert!(windows_task("f", "", &[]).is_err());
+        assert!(windows_task("f", "me", &flags(&["a\nb"])).is_err());
+        let sly = windows_task("f", "me", &flags(&["</Arguments><Command>x"])).unwrap();
+        assert_eq!(sly.matches("<Command>").count(), 1);
+    }
+
+    #[test]
+    fn a_windows_word_is_read_back_as_it_was() {
+        for (arg, word) in [
+            ("a b", r#""a b""#),
+            (r"C:\x\", r#""C:\x\\""#),
+            (r#"say "hi""#, r#""say \"hi\"""#),
+            (r#"a\"b"#, r#""a\\\"b""#),
+        ] {
+            assert_eq!(windows_word(arg), word, "{arg}");
+        }
+    }
 
     const EXE: &str = "/usr/local/bin/freeway";
 

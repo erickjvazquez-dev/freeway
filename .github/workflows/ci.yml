@@ -28,6 +28,9 @@ jobs:
         if: runner.os == 'Linux'
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # What `server --print-unit` prints for macOS and Windows, installed.
+      - run: bash ./.ccf/hooks/boot-qa.sh
+        if: runner.os != 'Linux'
 
   containers:
     # Real deployments on the docker runtime: a static site, a redis image,

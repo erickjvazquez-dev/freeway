@@ -100,6 +100,17 @@ impl Schedule {
     }
 }
 
+/// A moment given in seconds since 1970, as `2026-12-31T21:48:00Z`.
+pub fn utc(unix_seconds: i64) -> String {
+    let (month, day, _, hour, minute) = civil(unix_seconds);
+    let second = unix_seconds.rem_euclid(60);
+    // The middle of the same month is never in another year.
+    let since_january = i64::from(month - 1) * 30 + 15;
+    let days = unix_seconds.div_euclid(86_400) - i64::from(day) + 15 - since_january;
+    let year = 1970 + (days as f64 / 365.2425).round() as i64;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 /// Month, day of the month, day of the week (0 is Sunday), hour and minute,
 /// in UTC, of a moment given in seconds since 1970.
 fn civil(unix_seconds: i64) -> (u32, u32, u32, u32, u32) {
@@ -153,6 +164,18 @@ mod tests {
         ];
         days += lengths[..(month - 1) as usize].iter().sum::<i64>() + i64::from(day) - 1;
         days * 86_400 + hour * 3600 + minute * 60
+    }
+
+    #[test]
+    fn a_moment_is_written_with_its_year() {
+        assert_eq!(utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc(951_782_399), "2000-02-28T23:59:59Z");
+        for year in 1970..2200 {
+            for (month, day) in [(1, 1), (2, 28), (3, 1), (6, 30), (12, 31)] {
+                let said = utc(at(year, month, day, 23, 59) + 7);
+                assert_eq!(said, format!("{year}-{month:02}-{day:02}T23:59:07Z"));
+            }
+        }
     }
 
     #[test]

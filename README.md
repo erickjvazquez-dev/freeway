@@ -110,7 +110,7 @@ mounted at a path, and private networking need the `docker` runtime. Under
 ## Commands
 
 ```
-freeway server [--print-unit]      run the server; --print-unit prints a systemd unit that runs it with the same settings
+freeway server [--print-unit]      run the server; --print-unit prints what makes Linux, macOS or Windows run it from the start on with the same settings
 freeway login [--server URL --token T]
 freeway init [name]                create a project, link this folder
 freeway link <project> [service]   link this folder to an existing project
@@ -217,8 +217,30 @@ sudo systemctl daemon-reload && sudo systemctl enable --now freeway
 It prints a unit that runs the server as you, with the same settings (also those
 taken from `FREEWAY_*` variables), starts it again if it stops, and lets it
 listen on ports below 1024 without being root. Under the `docker` runtime your
-user must be allowed to use the container engine. There is no such command for
-Windows or macOS yet: use the system's own way to start a program at boot.
+user must be allowed to use the container engine.
+
+On macOS the same flag prints a launchd agent, which runs while you are logged in,
+as Docker Desktop does:
+
+```sh
+mkdir -p ~/Library/LaunchAgents
+freeway server --print-unit > ~/Library/LaunchAgents/freeway.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/freeway.plist
+```
+
+On Windows it prints a task, which runs without a window, from the start of the machine
+on. In a PowerShell opened as administrator, as the user who is to run it:
+
+```powershell
+Register-ScheduledTask -TaskName freeway -Xml (freeway server --print-unit | Out-String)
+Start-ScheduledTask -TaskName freeway
+```
+
+On both, what the server says is in `server.log` in its data folder (`--log-file` puts it
+elsewhere). A server that dies is started again, on Windows within a minute; to stop it
+there for a while, disable the task first (`Disable-ScheduledTask -TaskName freeway`).
+To undo it all: `launchctl bootout gui/$(id -u)/freeway` and delete the file, or
+`Stop-ScheduledTask -TaskName freeway` and `Unregister-ScheduledTask -TaskName freeway`.
 
 ## Security model
 

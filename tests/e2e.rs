@@ -2660,7 +2660,7 @@ fn a_pre_deploy_command_runs_before_the_new_version_and_can_stop_it() {
 }
 
 #[test]
-fn a_systemd_unit_can_be_printed_without_starting_a_server() {
+fn a_unit_can_be_printed_without_starting_a_server() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let print = |extra: &[&str]| {
@@ -2692,9 +2692,18 @@ fn a_systemd_unit_can_be_printed_without_starting_a_server() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!stdout.lines().any(|l| l == "User=root"), "{stdout}");
     } else {
-        assert!(!out.status.success(), "{}", printed(&out));
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("Linux"), "{err}");
+        assert!(out.status.success(), "{}", printed(&out));
+        let unit = String::from_utf8_lossy(&out.stdout).into_owned();
+        let tag = if cfg!(windows) {
+            "<Arguments>server "
+        } else {
+            "<key>KeepAlive</key>"
+        };
+        assert!(unit.contains(tag), "{unit}");
+        assert!(unit.contains("--proxy-addr=0.0.0.0:80"), "{unit}");
+        assert!(unit.contains("--log-file="), "{unit}");
+        assert!(!print(&["--acme", "nonsense"]).status.success());
+        assert!(!print(&["--base-domain", "a\nb"]).status.success());
     }
     assert!(!data.exists(), "nothing may be started or written");
 }
