@@ -1,0 +1,40 @@
+name: Freeway
+description: Deploy to a Freeway server, or run any other freeway command, from a workflow
+branding:
+  icon: upload-cloud
+  color: orange
+inputs:
+  server:
+    description: Address of the server's API, such as https://freeway.example.com
+    required: true
+  token:
+    description: An API token, from a secret
+    required: true
+  project:
+    description: The project to link the folder to. Not needed when the repository has a .freeway.json
+    default: ""
+  service:
+    description: The service in that project
+    default: ""
+  run:
+    description: The commands to run
+    default: freeway up
+  working-directory:
+    description: The folder to run them in
+    default: .
+  version:
+    description: The release of the command line, such as v0.1.4. The latest when left out
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: bash "$GITHUB_ACTION_PATH/.github/action/run.sh"
+      env:
+        FREEWAY_SERVER: ${{ inputs.server }}
+        FREEWAY_TOKEN: ${{ inputs.token }}
+        PROJECT: ${{ inputs.project }}
+        SERVICE: ${{ inputs.service }}
+        COMMANDS: ${{ inputs.run }}
+        VERSION: ${{ inputs.version }}

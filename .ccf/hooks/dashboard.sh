@@ -25,7 +25,7 @@ command -v cygpath >/dev/null && BROWSER="$(cygpath -m "$BROWSER")"
 if [ -z "${QA_NO_BUILD:-}" ]; then
   cargo build --quiet || { echo "DASHBOARD QA: RED — build failed"; exit 1; }
 fi
-FREEWAY="$ROOT/target/debug/freeway"
+FREEWAY="${CARGO_TARGET_DIR:-$ROOT/target}/debug/freeway"
 WORK="$(mktemp -d)"
 command -v cygpath >/dev/null && WORK="$(cygpath -m "$WORK")"
 export FREEWAY_CONFIG_DIR="$WORK/config"

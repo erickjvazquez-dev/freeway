@@ -6,6 +6,9 @@
 set -uo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")/../.."
+# In a folder of its own: in the usual one the next plain `cargo test` runs the
+# measured programs again, and each leaves a file of counts in the repository.
+export CARGO_TARGET_DIR="$(pwd -W 2>/dev/null || pwd)/target/coverage"
 floor="$(tr -d '[:space:]' < .ccf/coverage-floor)"
 summary() { grep -E "^TOTAL" | awk -v what="$1" '{print "COVERAGE (" what "): " $(NF-3) " of lines (" $(NF-4) " of " $(NF-5) " missed)"}'; }
 

@@ -55,6 +55,51 @@ jobs:
         env:
           UNIT_QA_REQUIRE: "1"
 
+  action:
+    # action.yml as another repository would use it, against the latest
+    # published server.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start a server with an empty service
+        run: |
+          sh ./install.sh
+          export PATH="$HOME/.local/bin:$PATH" FREEWAY_CONFIG_DIR="$RUNNER_TEMP/admin"
+          data="$RUNNER_TEMP/data"
+          nohup freeway server --data-dir "$data" --api-addr 127.0.0.1:7878 --proxy-addr 127.0.0.1:8080 --runtime process >"$RUNNER_TEMP/server.log" 2>&1 &
+          for _ in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:7878/ && break; sleep 0.5; done
+          freeway login --data-dir "$data"
+          mkdir -p "$RUNNER_TEMP/setup" site
+          (cd "$RUNNER_TEMP/setup" && freeway init demo && freeway add web)
+          token="$(freeway token create ci --role deploy --project demo | grep -oE 'freeway_[0-9a-f]+' | head -1)"
+          echo "::add-mask::$token"
+          echo "TOKEN=$token" >>"$GITHUB_ENV"
+          echo "hello from a workflow" >site/index.html
+      - uses: ./
+        with:
+          server: http://127.0.0.1:7878
+          token: ${{ env.TOKEN }}
+          project: demo
+          service: web
+          working-directory: site
+      - run: |
+          curl -fsS -H "Host: web.demo.localhost" http://127.0.0.1:8080/ | grep "hello from a workflow"
+      - id: refused
+        uses: ./
+        continue-on-error: true
+        with:
+          server: http://127.0.0.1:7878
+          token: freeway_wrong
+          project: demo
+      - run: test "${{ steps.refused.outcome }}" = failure
+      - if: failure()
+        run: cat "$RUNNER_TEMP/server.log"
+
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 15

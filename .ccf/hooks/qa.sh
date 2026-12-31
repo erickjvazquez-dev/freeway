@@ -19,7 +19,7 @@ exec > >(tee "$ROOT/target/qa-last.log") 2>&1
 if [ -z "${QA_NO_BUILD:-}" ]; then
   cargo build --quiet || { echo "QA: RED — build failed"; exit 1; }
 fi
-FREEWAY="$ROOT/target/debug/freeway"
+FREEWAY="${CARGO_TARGET_DIR:-$ROOT/target}/debug/freeway"
 unset FREEWAY_SERVER FREEWAY_TOKEN
 
 # The dashboard check and the certificate check have servers, folders and ports

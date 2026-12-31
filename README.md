@@ -140,6 +140,32 @@ freeway status | list | down | delete [--project] --yes
 
 Add `-e <environment>` to any command to work in another environment, and `-s <service>` to work on another service of the project than the one this folder is linked to.
 
+## From a GitHub workflow
+
+This repository is also a GitHub action. It installs the command line, checked against the
+release's checksums, links the folder and runs `freeway up`, or what you put in `run`. It
+works on Linux and macOS runners, which must be able to reach the server.
+
+```yaml
+- uses: actions/checkout@v4
+- uses: erickjvazquez-dev/freeway@main
+  with:
+    server: https://freeway.example.com
+    token: ${{ secrets.FREEWAY_TOKEN }}   # freeway token create ci --role deploy --project shop
+    project: shop
+    service: web
+```
+
+To show on each pull request what `freeway.toml` would change, and to apply it on `main`:
+
+```yaml
+    run: freeway config plan            # on main: freeway config apply --yes
+```
+
+The config commands read variables, which the `deploy` role may not: they need a token made
+with `--project shop` alone, which may do everything in that one project. Whoever can change
+the workflow can use the token, so give it to no more than the job needs, and use HTTPS.
+
 ## How an app must behave
 
 It must listen on the port in the `PORT` variable. freeway also sets
