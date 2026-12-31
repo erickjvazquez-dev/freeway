@@ -394,11 +394,65 @@ pub fn resolve_env(
     Ok(out.into_iter().collect())
 }
 
+/// Where the ports of apps come from. Below what any system gives to a
+/// program that asks for just any port (from 32768 on Linux, from 49152 on
+/// Windows and macOS). One of those could be given away again between here
+/// and the app listening on it, and whoever got it would then be taken
+/// for the app and get its visitors.
+const APP_PORTS: std::ops::Range<u16> = 23000..25000;
+
+/// Another Freeway server on this machine picks from the same ports. The one
+/// that picks a port also takes the port this much further on, and keeps it
+/// while the app starts: the system lets only one of them have it, and gives
+/// it back by itself if that server dies.
+const GUARD: u16 = 2000;
+
+/// How long: a little more than an app is given to start.
+const GUARDED: Duration = Duration::from_secs(200);
+
+/// Take a port for an app, unless another server has. It is only taken, not
+/// listened on, so nobody can connect to it.
+fn guard(port: u16) -> Option<tokio::net::TcpSocket> {
+    let socket = tokio::net::TcpSocket::new_v4().ok()?;
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], port + GUARD));
+    socket.bind(at).ok().map(|()| socket)
+}
+
 fn free_port() -> Result<u16, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // From a different place in every server, and one further each time, so
+    // that two apps started together do not get the same one.
+    static NEXT: std::sync::LazyLock<AtomicUsize> = std::sync::LazyLock::new(|| {
+        AtomicUsize::new(uuid::Uuid::new_v4().as_u128() as usize % APP_PORTS.len())
+    });
+    static GUARDS: std::sync::Mutex<Vec<(Instant, tokio::net::TcpSocket)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut guards = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+    guards.retain(|(since, _)| since.elapsed() < GUARDED);
+    for _ in APP_PORTS {
+        let step = NEXT.fetch_add(1, Ordering::Relaxed) % APP_PORTS.len();
+        let port = APP_PORTS.start + step as u16;
+        // Guarded before it is looked at: what another server guards is not
+        // listened on yet, and looks free.
+        let Some(guard) = guard(port) else { continue };
+        if is_free(port) {
+            guards.push((Instant::now(), guard));
+            return Ok(port);
+        }
+    }
+    // All taken: any port is better than none.
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .map(|a| a.port())
         .map_err(|e| format!("no free port: {e}"))
+}
+
+fn is_free(port: u16) -> bool {
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    // Outside Linux a port can be bound here while a program that listens on
+    // every address has it, so it is also asked whether anyone answers.
+    std::net::TcpListener::bind(at).is_ok()
+        && std::net::TcpStream::connect_timeout(&at, Duration::from_millis(20)).is_err()
 }
 
 /// Start a deployment from its artifact. Returns the local port it listens on.
@@ -2571,6 +2625,29 @@ mod tests {
     }
 
     #[test]
+    fn an_apps_port_is_one_no_system_gives_away() {
+        let ports: Vec<u16> = (0..50).map(|_| free_port().unwrap()).collect();
+        assert!(ports.iter().all(|p| APP_PORTS.contains(p)), "{ports:?}");
+        let different: std::collections::HashSet<_> = ports.iter().collect();
+        assert_eq!(different.len(), 50, "{ports:?}");
+        // What a program gets that asks for any port is never one of them.
+        for _ in 0..50 {
+            let any = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            assert!(!APP_PORTS.contains(&any.local_addr().unwrap().port()));
+        }
+        // Another server would find each of them guarded, and one that nobody
+        // starts an app on can be had, by one at a time.
+        assert!(ports.iter().all(|p| guard(*p).is_none()));
+        let mut others = APP_PORTS.filter(|p| !ports.contains(p));
+        let (port, first) = others.find_map(|p| Some((p, guard(p)?))).unwrap();
+        assert!(guard(port).is_none());
+        drop(first);
+        assert!(guard(port).is_some());
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(!is_free(held.local_addr().unwrap().port()));
+    }
+
+    #[test]
     fn a_taken_port_is_told_from_other_failures() {
         for said in [
             "error: Address already in use (os error 98)",
@@ -2729,7 +2806,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pull_request_gets_a_preview_built_from_its_branch_and_loses_it_when_closed() {
-        use crate::server::api::preview_event;
+        use crate::server::api::{preview_event, PullRequest};
         use serde_json::json;
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
@@ -2799,7 +2876,11 @@ mod tests {
         };
         let tell = |body: Vec<u8>| {
             let (st, id) = (st.clone(), svc.id.clone());
-            async move { preview_event(&st, &id, &body).await.map_err(|e| (e.0, e.1)) }
+            async move {
+                preview_event(&st, &id, &body, PullRequest::from_github)
+                    .await
+                    .map_err(|e| (e.0, e.1))
+            }
         };
         let envs = || {
             let mut names: Vec<String> = st
@@ -2967,6 +3048,19 @@ mod tests {
             st.db.variables(&svc.id, &prod.id).unwrap()["API_KEY"],
             "k-123"
         );
+
+        // The same from GitLab, from open to merged.
+        for (action, key) in [("open", "preview"), ("merge", "removed")] {
+            let body = json!({ "object_attributes": {
+                "iid": 12, "action": action, "source_branch": "feature",
+                "source_project_id": 2, "target_project_id": 2
+            }});
+            let body = serde_json::to_vec(&body).unwrap();
+            let said = preview_event(&st, &svc.id, &body, PullRequest::from_gitlab).await;
+            let said = said.map_err(|e| e.1).unwrap();
+            assert_eq!(said[key], "pr-12", "{said}");
+            assert_eq!(envs().contains(&"pr-12".to_string()), action == "open");
+        }
 
         // A project holds only so many previews.
         for n in 100..119 {

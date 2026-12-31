@@ -1653,18 +1653,17 @@ async fn receive_hook(
             "too many refused requests from this address. Wait a minute and try again.".into(),
         ));
     }
-    let event = req
-        .headers()
-        .get("x-github-event")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    let signature = req
-        .headers()
-        .get("x-hub-signature-256")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
+    let headers = req.headers().clone();
+    let header = |name: &str| {
+        let value = headers.get(name).and_then(|h| h.to_str().ok());
+        value.unwrap_or_default().to_string()
+    };
+    // Gitea and Forgejo send GitHub's headers too. GitLab has its own, and
+    // sends the secret itself where the others sign with it.
+    let event = header("x-github-event");
+    let gitlab_event = header("x-gitlab-event");
+    let signature = header("x-hub-signature-256");
+    let gitlab_token = header("x-gitlab-token");
     let body = axum::body::to_bytes(req.into_body(), MAX_HOOK_BYTES)
         .await
         .map_err(|_| {
@@ -1676,7 +1675,12 @@ async fn receive_hook(
     // An unknown service, one without a secret and a wrong signature all get
     // the same answer, so this cannot be used to find out which services exist.
     let secret = st.db.webhook_secret(&id).ok().flatten();
-    if !secret.is_some_and(|secret| signed_by(&secret, &body, &signature)) {
+    let proven = |secret: String| {
+        signed_by(&secret, &body, &signature)
+            // As hashes, so the time it takes says nothing about the secret.
+            || super::hash_token(&gitlab_token) == super::hash_token(&secret)
+    };
+    if !secret.is_some_and(proven) {
         if let Some(ip) = ip {
             st.logins.failed(ip, now);
         }
@@ -1685,8 +1689,13 @@ async fn receive_hook(
             "missing or invalid signature".into(),
         ));
     }
-    if event == "pull_request" {
-        return preview_event(&st, &id, &body)
+    let about_pull_request = match (event.as_str(), gitlab_event.as_str()) {
+        ("pull_request", _) => Some(PullRequest::from_github as ReadNotice),
+        (_, "Merge Request Hook") => Some(PullRequest::from_gitlab as ReadNotice),
+        _ => None,
+    };
+    if let Some(read) = about_pull_request {
+        return preview_event(&st, &id, &body, read)
             .await
             .map(|said| (StatusCode::ACCEPTED, Json(said)));
     }
@@ -1700,40 +1709,88 @@ async fn receive_hook(
 /// The most preview environments a project holds at once.
 const MAX_PREVIEWS: usize = 20;
 
+/// What is read from a notice about a pull request, and nothing else is.
+pub(super) struct PullRequest {
+    number: u64,
+    change: Change,
+    branch: String,
+    /// From another repository, or it does not say from which.
+    fork: bool,
+}
+
+enum Change {
+    Pushed,
+    Closed,
+    Other,
+}
+
+pub(super) type ReadNotice = fn(&Value) -> Option<PullRequest>;
+
+impl PullRequest {
+    /// GitHub's form, which Gitea and Forgejo follow but for one word.
+    pub(super) fn from_github(notice: &Value) -> Option<PullRequest> {
+        let pr = &notice["pull_request"];
+        let from = &pr["head"]["repo"]["full_name"];
+        Some(PullRequest {
+            number: notice["number"].as_u64()?,
+            change: match notice["action"].as_str()? {
+                "opened" | "reopened" | "synchronize" | "synchronized" => Change::Pushed,
+                "closed" => Change::Closed,
+                _ => Change::Other,
+            },
+            branch: pr["head"]["ref"].as_str().unwrap_or_default().into(),
+            fork: !from.is_string() || *from != pr["base"]["repo"]["full_name"],
+        })
+    }
+
+    /// GitLab's, for a merge request.
+    pub(super) fn from_gitlab(notice: &Value) -> Option<PullRequest> {
+        let mr = &notice["object_attributes"];
+        let from = &mr["source_project_id"];
+        Some(PullRequest {
+            number: mr["iid"].as_u64()?,
+            change: match mr["action"].as_str()? {
+                "open" | "reopen" => Change::Pushed,
+                // Also sent for a new title or label; only new commits have this.
+                "update" if mr["oldrev"].is_string() => Change::Pushed,
+                "close" | "merge" => Change::Closed,
+                _ => Change::Other,
+            },
+            branch: mr["source_branch"].as_str().unwrap_or_default().into(),
+            fork: !from.is_u64() || *from != mr["target_project_id"],
+        })
+    }
+}
+
 /// A signed notice about a pull request: deploy it to an environment of its
 /// own (`pr-<number>`) when it is opened or pushed to, and remove that
-/// when it is closed. Only what is needed is read from the notice: the
-/// action, the number, the branch, and whether it comes from a fork.
+/// when it is closed.
 pub(super) async fn preview_event(
     st: &Arc<AppState>,
     service_id: &str,
     body: &[u8],
+    read: ReadNotice,
 ) -> Result<Value, ApiError> {
     let ignored = |why: &str| Ok(json!({ "ignored": why }));
     if !st.db.webhook_previews(service_id) {
         return ignored("previews are off for this service");
     }
     let notice: Value = serde_json::from_slice(body).map_err(|_| bad("the notice is not JSON"))?;
-    let (Some(action), Some(number)) = (notice["action"].as_str(), notice["number"].as_u64())
-    else {
+    let Some(pr) = read(&notice) else {
         return Err(bad("the notice names no action or pull request"));
     };
+    let number = pr.number;
     let svc = service(st, service_id)?;
     let name = format!("pr-{number}");
     let existing = st.db.environment(&svc.project_id, &name)?;
-    match action {
-        "opened" | "reopened" | "synchronize" => {
-            let pr = &notice["pull_request"];
+    match pr.change {
+        Change::Pushed => {
             // Code from a fork is somebody else's code: it would run here
             // with this service's variables.
-            let (head, base) = (
-                &pr["head"]["repo"]["full_name"],
-                &pr["base"]["repo"]["full_name"],
-            );
-            if !head.is_string() || head != base {
+            if pr.fork {
                 return ignored("pull requests from forks are not deployed");
             }
-            let branch = pr["head"]["ref"].as_str().unwrap_or_default();
+            let branch = pr.branch.as_str();
             validate::branch(branch).map_err(bad)?;
             let env = match existing {
                 Some(env) => env,
@@ -1787,7 +1844,7 @@ pub(super) async fn preview_event(
                 "url": st.public_url(&st.default_host(&svc, &proj, &env))
             }))
         }
-        "closed" => {
+        Change::Closed => {
             let Some(env) = existing else {
                 return ignored("there is no preview of this pull request");
             };
@@ -1809,7 +1866,7 @@ pub(super) async fn preview_event(
             st.rebuild_routes();
             Ok(json!({ "removed": name }))
         }
-        _ => ignored("nothing to do for this action"),
+        Change::Other => ignored("nothing to do for this action"),
     }
 }
 
@@ -1823,22 +1880,41 @@ async fn remove_from_environment(
 ) -> Result<(), ApiError> {
     deploy::stop_in_flight_in(st, service_id, &env.id).await;
     deploy::stop_service(st, service_id, Some(&env.id)).await;
+    // An environment's data is its own and goes with it. First, and with an
+    // error if it cannot: left behind, it would turn up in the next
+    // environment of that name.
+    let data = st
+        .cfg
+        .data_dir
+        .join("volumes")
+        .join(format!("{service_id}-{}", env.name));
+    if !removed_in_time(&data).await {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("the data in {} could not be removed: another program has it open. Close that and delete again.", env.name),
+        ));
+    }
     let ids = st.db.deployment_ids_in(service_id, &env.id)?;
     remove_deployment_files(st, service_id, ids);
     backup::remove_all_in(st, service_id, &env.id);
     st.db.forget_service_in(service_id, &env.id)?;
     st.db.remove_preview(service_id, &env.id)?;
-    // An environment's data is its own and goes with it.
-    let _ = std::fs::remove_dir_all(
-        st.cfg
-            .data_dir
-            .join("volumes")
-            .join(format!("{service_id}-{}", env.name)),
-    );
     let volumes = runtime::volume_names(service_id, &env.name).to_vec();
     let st = st.clone();
     tokio::spawn(async move { st.runtime.remove("volume", volumes).await });
     Ok(())
+}
+
+/// Remove a folder. A process stopped a moment ago can still hold it (always
+/// on Windows), so it is tried for a few seconds.
+async fn removed_in_time(dir: &std::path::Path) -> bool {
+    for _ in 0..25 {
+        if !dir.exists() || std::fs::remove_dir_all(dir).is_ok() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    !dir.exists()
 }
 
 /// Remove the logs, builds and images of some of a service's deployments.
@@ -2697,6 +2773,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_folder_that_is_still_held_is_removed_once_it_is_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        assert!(removed_in_time(&data).await, "nothing to remove");
+        std::fs::create_dir(&data).unwrap();
+        let held = std::fs::File::create(data.join("db")).unwrap();
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(held);
+        });
+        assert!(removed_in_time(&data).await && !data.exists());
+        later.join().unwrap();
+    }
+
+    #[test]
+    fn a_merge_request_of_gitlab_and_a_pull_request_of_gitea_are_read() {
+        // The fields as in GitLab's documentation.
+        let gitlab = |changed: Value| {
+            let mut mr = json!({
+                "iid": 16, "action": "open", "source_branch": "feature/x",
+                "source_project_id": 2, "target_project_id": 2
+            });
+            for (key, value) in changed.as_object().unwrap() {
+                mr[key] = value.clone();
+            }
+            PullRequest::from_gitlab(&json!({ "object_attributes": mr }))
+        };
+        let pr = gitlab(json!({})).unwrap();
+        assert_eq!(
+            (pr.number, pr.branch.as_str(), pr.fork),
+            (16, "feature/x", false)
+        );
+        assert!(gitlab(json!({ "source_project_id": 3 })).unwrap().fork);
+        let unsaid = json!({ "source_project_id": null, "target_project_id": null });
+        assert!(gitlab(unsaid).unwrap().fork);
+        assert!(gitlab(json!({ "iid": null })).is_none());
+        assert!(gitlab(json!({ "action": null })).is_none());
+        for (changed, wanted) in [
+            (json!({ "action": "open" }), "pushed"),
+            (json!({ "action": "reopen" }), "pushed"),
+            (
+                json!({ "action": "update", "oldrev": "e59094b8" }),
+                "pushed",
+            ),
+            (json!({ "action": "update" }), "other"),
+            (json!({ "action": "approved" }), "other"),
+            (json!({ "action": "close" }), "closed"),
+            (json!({ "action": "merge" }), "closed"),
+        ] {
+            let said = match gitlab(changed.clone()).unwrap().change {
+                Change::Pushed => "pushed",
+                Change::Closed => "closed",
+                Change::Other => "other",
+            };
+            assert_eq!(said, wanted, "{changed}");
+        }
+        let gitea = json!({ "action": "synchronized", "number": 4 });
+        let pr = PullRequest::from_github(&gitea).unwrap();
+        assert!(matches!(pr.change, Change::Pushed) && pr.fork);
+    }
+
+    #[tokio::test]
     async fn push_notices_are_refused_without_a_valid_signature() {
         use hmac::Mac;
         use tower::ServiceExt;
@@ -2851,6 +2989,34 @@ mod tests {
             (status, answer),
             (StatusCode::ACCEPTED, json!({ "checking": true }))
         );
+
+        // GitLab sends the secret as it is, and nothing else will do.
+        let from_gitlab = |token: &str, event: &str| {
+            vec![
+                ("x-gitlab-token", token.to_string()),
+                ("x-gitlab-event", event.to_string()),
+            ]
+        };
+        for wrong in ["", "whsec_wrong", &secret[1..]] {
+            let (status, _) = call("POST", &hook, from_gitlab(wrong, "Push Hook"), body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{wrong}");
+        }
+        let nowhere = format!("/hooks/{plain}");
+        let (status, _) = call("POST", &nowhere, from_gitlab("", "Push Hook"), body).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "no secret is not an empty one"
+        );
+        let (status, answer) = call("POST", &hook, from_gitlab(&secret, "Push Hook"), body).await;
+        assert_eq!(
+            (status, answer),
+            (StatusCode::ACCEPTED, json!({ "checking": true }))
+        );
+        let merge = from_gitlab(&secret, "Merge Request Hook");
+        let (status, answer) = call("POST", &hook, merge, body).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(answer["ignored"].is_string(), "{answer}");
 
         // A notice about a pull request needs the same signature, and does
         // nothing unless previews were asked for with the webhook.

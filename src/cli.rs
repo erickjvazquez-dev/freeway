@@ -1117,8 +1117,9 @@ pub fn webhook(ctx: &Ctx, remove: bool, previews: bool) -> Result<()> {
     );
     say!();
     say!("The secret is shown once; running this again replaces it.");
+    say!("On GitLab, the secret goes in the field \"Secret token\".");
     if previews {
-        say!("Add these as a webhook for push and pull request events on the repository.");
+        say!("Add these as a webhook for push and pull request (GitLab: merge request) events.");
         say!("Each pull request from a branch of the repository is deployed to an environment");
         say!("of its own, pr-<number>, with production's variables, and removed when it closes.");
     } else {
