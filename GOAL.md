@@ -151,7 +151,7 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [x] Backups in the dashboard: make, restore, download, upload, delete and schedule.
 - [x] Volume backups on the process runtime too, where a volume is a folder. The archives are laid out the same, so one made on either runtime can be restored on the other (tried both ways on Windows, 2026-12-30).
 - [ ] More than one machine.
-- [ ] Release binaries and an install script: `install.sh`, `install.ps1` and `release.yml` are there; the first release (a `v0.1.0` tag) is the owner's to approve, and the README tells of them only after it. No macOS build: nothing here runs on macOS yet.
+- [x] Release binaries and an install script: v0.1.0 was published on 2026-12-31 for Linux (x86_64, ARM64) and Windows. Both public install commands were run against it: on a clean Ubuntu 24.04 container and on Windows 11. The programs are not signed. No macOS build: nothing here runs on macOS yet.
 
 ## Owner decisions (owner)
 

@@ -51,11 +51,31 @@ and the command-line client. It stores everything in one SQLite file.
 - **Templates**: `freeway add db --template postgres` (also `mysql`, `mongodb`, `redis` and `s3`): the image, a volume for its data, generated passwords, and an address other services can refer to. `s3` stores files over the S3 protocol ([VersityGW](https://github.com/versity/versitygw)): give an app's S3 library `${{files.S3_URL}}` as its endpoint, `${{files.ROOT_ACCESS_KEY_ID}}` and `${{files.ROOT_SECRET_ACCESS_KEY}}` as its keys, `us-east-1` as the region, and path-style addresses.
 - **A dashboard** on the API port.
 
+## Install
+
+Linux (x86_64 and ARM64):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/erickjvazquez-dev/freeway/main/install.sh | sh
+```
+
+Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/erickjvazquez-dev/freeway/main/install.ps1 | iex
+```
+
+Both download the [latest release](https://github.com/erickjvazquez-dev/freeway/releases/latest),
+check it against its checksums and put one program in a folder of yours. They
+say so if that folder is not in your `PATH`. The programs are not signed, so
+Windows may warn about one you download by hand. There is no build for macOS
+yet, and nothing here has been tried on it.
+
+With Rust, from source: `cargo install --git https://github.com/erickjvazquez-dev/freeway`.
+
 ## Quick start
 
 ```sh
-cargo install --path .
-
 # 1. Run the server (keep it running).
 freeway server
 
