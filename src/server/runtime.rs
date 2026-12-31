@@ -26,6 +26,9 @@ const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub struct Runtime {
     docker: bool,
     cli: String,
+    /// Process runtime only: the folder that holds the volumes, each of which
+    /// is a folder.
+    volumes: PathBuf,
     /// Process runtime only: deployment id to process id.
     procs: Arc<Mutex<HashMap<String, Proc>>>,
     /// Receives the id of a deployment whose process exited on its own.
@@ -441,12 +444,14 @@ impl Runtime {
     pub fn new(
         docker: bool,
         cli: String,
+        volumes: PathBuf,
         exits: UnboundedSender<String>,
         max_log_bytes: u64,
     ) -> Self {
         Runtime {
             docker,
             cli,
+            volumes,
             procs: Arc::default(),
             exits,
             max_log_bytes,
@@ -1037,7 +1042,16 @@ impl Runtime {
     }
 
     pub async fn has_volume(&self, volume: &str) -> bool {
-        self.docker && self.tell(&["volume", "inspect", volume]).await.is_ok()
+        if !self.docker {
+            return self.volume_folder(volume).is_dir();
+        }
+        self.tell(&["volume", "inspect", volume]).await.is_ok()
+    }
+
+    /// Where the process runtime keeps a volume.
+    pub fn volume_folder(&self, volume: &str) -> PathBuf {
+        self.volumes
+            .join(volume.strip_prefix("freeway-").unwrap_or(volume))
     }
 
     /// Run a command of the engine. What it says goes into the error.
@@ -1089,6 +1103,12 @@ impl Runtime {
         if !self.has_volume(volume).await {
             return Err("this service has no data yet".into());
         }
+        if !self.docker {
+            let (from, to) = (self.volume_folder(volume), to.to_path_buf());
+            return tokio::task::spawn_blocking(move || pack_folder(&from, &to))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         let name = self.open_volume(volume, image).await?;
         let (cli, to) = (self.cli.clone(), to.to_path_buf());
         let saved = tokio::task::spawn_blocking(move || copy_out(&cli, &name, &to)).await;
@@ -1099,6 +1119,12 @@ impl Runtime {
     /// Make a volume with an archive's contents. One of that name that is
     /// left from before is removed; if something uses it, this fails.
     pub async fn fill_volume(&self, volume: &str, image: &str, from: &Path) -> Result<(), String> {
+        if !self.docker {
+            let (from, to) = (from.to_path_buf(), self.volume_folder(volume));
+            return tokio::task::spawn_blocking(move || unpack_folder(&from, &to))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         self.close_volume(volume).await;
         if self.has_volume(volume).await {
             self.tell(&["volume", "rm", volume]).await?;
@@ -1159,10 +1185,22 @@ impl Runtime {
     /// uses (such as `redis:7`) or anything of the user's is never touched.
     /// Something still in use is left by the engine; that is not an error.
     pub async fn remove(&self, kind: &str, names: Vec<String>) {
+        let names: Vec<String> = names.into_iter().filter(|n| is_ours(kind, n)).collect();
         if !self.docker {
+            if kind == "volume" {
+                for name in &names {
+                    let folder = self.volume_folder(name);
+                    // An app that has just stopped can still hold it on Windows.
+                    for _ in 0..20 {
+                        if clear(&unpacking(&folder)).is_ok() && clear(&folder).is_ok() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+            }
             return;
         }
-        let names: Vec<String> = names.into_iter().filter(|n| is_ours(kind, n)).collect();
         if kind == "volume" {
             for name in &names {
                 self.close_volume(name).await;
@@ -1362,13 +1400,22 @@ fn copy_out(cli: &str, container: &str, to: &Path) -> Result<u64, String> {
 /// Compress into a new file that only this user can read, and make sure it
 /// is on the disk.
 fn write_archive(from: &mut impl std::io::Read, to: &Path) -> std::io::Result<u64> {
+    write_packed(to, |packed| std::io::copy(from, packed).map(|_| ()))
+}
+
+type Packed = flate2::write::GzEncoder<std::io::BufWriter<std::fs::File>>;
+
+fn write_packed(
+    to: &Path,
+    fill: impl FnOnce(&mut Packed) -> std::io::Result<()>,
+) -> std::io::Result<u64> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = std::io::BufWriter::new(options.open(to)?);
     let mut packed = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
-    std::io::copy(from, &mut packed)?;
+    fill(&mut packed)?;
     let file = packed.finish()?.into_inner().map_err(|e| e.into_error())?;
     file.sync_all()?;
     Ok(file.metadata()?.len())
@@ -1422,6 +1469,106 @@ fn check_entry(entry: &tar::Entry<impl std::io::Read>) -> Result<(), String> {
         && (!is_folder_itself || kind.is_dir());
     fits.then_some(())
         .ok_or_else(|| "this is not a backup made by freeway".into())
+}
+
+/// Where an archive is unpacked before it takes a volume's place.
+fn unpacking(folder: &Path) -> PathBuf {
+    folder.with_extension("part")
+}
+
+/// Remove a folder and what is in it, if it is there. Links in it are
+/// removed, not followed.
+fn clear(folder: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(folder) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Copy a volume that is a folder into a new archive, laid out as those of
+/// the docker runtime are, so either can be restored on the other.
+fn pack_folder(folder: &Path, to: &Path) -> Result<u64, String> {
+    fn add(files: &mut tar::Builder<&mut Packed>, from: &Path, name: &Path) -> std::io::Result<()> {
+        files.append_dir(name, from)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let (kind, name) = (entry.file_type()?, name.join(entry.file_name()));
+            if kind.is_dir() {
+                add(files, &entry.path(), &name)?;
+            } else if kind.is_file() || kind.is_symlink() {
+                files.append_path_with_name(entry.path(), &name)?;
+            }
+            // Sockets and pipes hold no data, and are made anew by the app.
+        }
+        Ok(())
+    }
+    write_packed(to, |packed| {
+        let mut files = tar::Builder::new(packed);
+        // A link is kept as a link: what it points to may not be the app's.
+        files.follow_symlinks(false);
+        add(
+            &mut files,
+            folder,
+            Path::new(VOLUME_AT.trim_start_matches('/')),
+        )?;
+        files.finish()
+    })
+    .map_err(|e| format!("could not write the backup: {e}"))
+}
+
+/// Unpack an archive beside the place of a volume and then move it there, so
+/// a volume is never a part of one. Nothing is written outside that place.
+fn unpack_folder(from: &Path, folder: &Path) -> Result<(), String> {
+    let part = unpacking(folder);
+    let done = unpack_into(from, &part)
+        .and_then(|()| clear(folder).map_err(|e| e.to_string()))
+        .and_then(|()| {
+            std::fs::rename(part.join(VOLUME_AT.trim_start_matches('/')), folder)
+                .map_err(|e| e.to_string())
+        });
+    let _ = clear(&part);
+    done
+}
+
+fn unpack_into(from: &Path, part: &Path) -> Result<(), String> {
+    let es = |e: std::io::Error| e.to_string();
+    clear(part).map_err(es)?;
+    std::fs::create_dir_all(part).map_err(es)?;
+    let mut files = tar::Archive::new(read_archive(from).map_err(es)?);
+    let mut folders = Vec::new();
+    let put = |entry: &mut tar::Entry<_>| match entry.unpack_in(part) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("this is not a backup made by freeway".to_string()),
+        // The library's own words name the file, not what was wrong with it.
+        Err(e) => Err(match std::error::Error::source(&e) {
+            Some(why) => format!("{e}: {why}"),
+            None => e.to_string(),
+        }),
+    };
+    for entry in files.entries().map_err(es)? {
+        let mut entry = entry.map_err(es)?;
+        check_entry(&entry)?;
+        let link = entry.link_name_bytes().unwrap_or_default();
+        for name in [entry.path_bytes(), link] {
+            if cfg!(windows) && name.iter().any(|b| matches!(b, b':' | b'\\')) {
+                let name = String::from_utf8_lossy(&name).into_owned();
+                return Err(format!("{name:?} cannot be a file's name on Windows"));
+            }
+        }
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            // Last, as one may not allow writing in it.
+            folders.push(entry);
+        } else if kind.is_file()
+            || kind.is_gnu_sparse()
+            || kind.is_contiguous()
+            || kind.is_symlink()
+            || kind.is_hard_link()
+        {
+            put(&mut entry)?;
+        }
+    }
+    folders.iter_mut().rev().try_for_each(put)
 }
 
 fn copy_in(cli: &str, container: &str, from: &Path) -> Result<(), String> {
@@ -1631,7 +1778,7 @@ mod tests {
     async fn a_build_cache_that_cannot_be_trimmed_is_an_error() {
         let runtime = |cli: &str| {
             let (exits, _) = tokio::sync::mpsc::unbounded_channel();
-            Runtime::new(true, cli.into(), exits, 1024)
+            Runtime::new(true, cli.into(), PathBuf::new(), exits, 1024)
         };
         // Programs that are not a container engine: one that is not there, and
         // one that does not know the command. No engine is touched here.
@@ -1673,6 +1820,141 @@ mod tests {
         for bad in ["cut", "half", "flipped", "text", "empty", "missing"] {
             assert!(check_archive(&at(bad), false).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_volume_that_is_a_folder_is_saved_and_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exits, _) = tokio::sync::mpsc::unbounded_channel();
+        let rt = Runtime::new(
+            false,
+            "none".into(),
+            dir.path().join("volumes"),
+            exits,
+            1024,
+        );
+        let [first, second] = volume_names("abc", "production");
+        let (one, two) = (rt.volume_folder(&first), rt.volume_folder(&second));
+        assert_eq!(one, dir.path().join("volumes").join("abc-production"));
+        let packed = dir.path().join("b.tar.gz");
+        assert!(rt.save_volume(&first, "", &packed).await.is_err());
+        assert!(!packed.exists(), "no volume, no file");
+
+        let long = "n".repeat(120);
+        std::fs::create_dir_all(one.join("deep/empty")).unwrap();
+        std::fs::write(one.join("deep").join(&long), "long name").unwrap();
+        std::fs::write(one.join("ñ.db"), vec![7u8; 300_000]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            std::fs::write(dir.path().join("outside"), "not the app's").unwrap();
+            symlink("../../outside", one.join("link")).unwrap();
+            let _socket = std::os::unix::net::UnixListener::bind(one.join("sock")).unwrap();
+            // A folder that allows no writing in it.
+            let closed = std::fs::Permissions::from_mode(0o555);
+            std::fs::set_permissions(one.join("deep"), closed).unwrap();
+        }
+        let size = rt.save_volume(&first, "", &packed).await.unwrap();
+        assert_eq!(size, std::fs::metadata(&packed).unwrap().len());
+        check_archive(&packed, true).unwrap();
+
+        // What was there before is replaced, also what an earlier try left.
+        for old in [two.clone(), unpacking(&two)] {
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::write(old.join("old"), "x").unwrap();
+        }
+        rt.fill_volume(&second, "", &packed).await.unwrap();
+        assert!(rt.has_volume(&second).await && !unpacking(&two).exists());
+        assert!(!two.join("old").exists() && two.join("deep/empty").is_dir());
+        let read = |name: &str| std::fs::read(two.join(name)).unwrap();
+        assert_eq!(read(&format!("deep/{long}")), b"long name");
+        assert_eq!(read("ñ.db"), vec![7u8; 300_000]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let link = std::fs::read_link(two.join("link")).unwrap();
+            assert_eq!(link, Path::new("../../outside"));
+            assert!(!two.join("sock").exists());
+            let mode = |at: &Path| std::fs::metadata(at).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&two.join("deep")), 0o555);
+            for at in [&one, &two] {
+                let open = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(at.join("deep"), open).unwrap();
+            }
+        }
+
+        // One that is damaged leaves what is there as it is.
+        let whole = std::fs::read(&packed).unwrap();
+        let cut = dir.path().join("cut");
+        std::fs::write(&cut, &whole[..whole.len() / 2]).unwrap();
+        assert!(rt.fill_volume(&second, "", &cut).await.is_err());
+        assert_eq!(read("ñ.db").len(), 300_000);
+        assert!(!unpacking(&two).exists());
+
+        // Only names that are freeway's own are removed.
+        rt.remove("volume", vec!["abc-production".into(), "../x".into()])
+            .await;
+        assert!(one.exists());
+        rt.remove("volume", vec![first, second]).await;
+        assert!(!one.exists() && !two.exists());
+    }
+
+    #[test]
+    fn nothing_is_unpacked_outside_a_volume() {
+        use tar::EntryType as T;
+        let dir = tempfile::tempdir().unwrap();
+        let unpack = |entries: &[(T, &str, &str)]| {
+            let mut files = tar::Builder::new(Vec::new());
+            for (kind, name, link) in entries {
+                let mut head = tar::Header::new_gnu();
+                head.set_entry_type(*kind);
+                head.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+                head.as_mut_bytes()[157..157 + link.len()].copy_from_slice(link.as_bytes());
+                head.set_size(0);
+                head.set_mode(0o600);
+                head.set_cksum();
+                files.append(&head, std::io::empty()).unwrap();
+            }
+            let path = dir.path().join(crate::server::db::new_id());
+            write_archive(&mut files.into_inner().unwrap().as_slice(), &path).unwrap();
+            let done = unpack_folder(&path, &dir.path().join("volumes/v"));
+            std::fs::remove_file(&path).unwrap();
+            done
+        };
+        let good = (T::Regular, "freeway-volume/fine", "");
+        unpack(&[good, (T::Link, "freeway-volume/h", "freeway-volume/fine")]).unwrap();
+        for bad in [
+            (T::Regular, "escaped", ""),
+            (T::Regular, "freeway-volume/../../../escaped", ""),
+            (T::Regular, "/escaped", ""),
+            (T::Link, "freeway-volume/h", "../../secret"),
+            (T::Char, "freeway-volume/d", ""),
+        ] {
+            assert!(unpack(&[good, bad]).is_err(), "{bad:?}");
+        }
+        if cfg!(windows) {
+            for name in ["C:/escaped", "a:stream", "..\\..\\..\\escaped"] {
+                let name = format!("freeway-volume/{name}");
+                let said = unpack(&[(T::Regular, &name, "")]).unwrap_err();
+                assert!(said.contains("Windows"), "{said}");
+            }
+        } else {
+            // Through a link that is itself in the archive.
+            let out = dir.path().to_str().unwrap();
+            let link = (T::Symlink, "freeway-volume/l", out);
+            assert!(unpack(&[link, (T::Regular, "freeway-volume/l/escaped", "")]).is_err());
+        }
+        // What went wrong is said, not only with which file.
+        let twice = (T::Directory, "freeway-volume/fine", "");
+        let said = unpack(&[good, twice]).unwrap_err();
+        assert!(said.contains("fine") && said.contains(": "), "{said}");
+        assert!(!dir.path().join("escaped").exists());
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(
+            dir.path().join("volumes/v/h").exists(),
+            "the good one stays"
+        );
     }
 
     #[test]
@@ -1879,7 +2161,9 @@ mod tests {
     #[tokio::test]
     async fn removing_is_a_no_op_on_the_process_runtime() {
         let (exits, _) = tokio::sync::mpsc::unbounded_channel();
-        let rt = Runtime::new(false, "no-such-cli".into(), exits, 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().to_path_buf();
+        let rt = Runtime::new(false, "no-such-cli".into(), at, exits, 1024);
         rt.remove("image", vec![image_tag("a", "b")]).await;
     }
 
@@ -2105,7 +2389,7 @@ mod tests {
 
     fn runtime(cap: u64) -> Runtime {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        Runtime::new(false, "docker".into(), tx, cap)
+        Runtime::new(false, "docker".into(), PathBuf::new(), tx, cap)
     }
 
     #[tokio::test]

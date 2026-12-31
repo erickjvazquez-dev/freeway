@@ -1748,7 +1748,7 @@ async fn set_backup_schedule(
             backup::MAX_SCHEDULED
         )));
     }
-    backup::check_schedule(&st, &svc).map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+    backup::check_schedule(&svc).map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
     let set = BackupSchedule {
         service_id: svc.id,
         environment_id: env.id,

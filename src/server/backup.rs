@@ -41,10 +41,8 @@ pub fn file(st: &AppState, backup: &Backup) -> PathBuf {
 }
 
 /// Why a service cannot have a backup made or restored now, if so.
-fn refusal(docker: bool, svc: &Service, kept: &[Backup]) -> Option<&'static str> {
-    if !docker {
-        Some("backups need the docker runtime")
-    } else if svc.volume_path.is_none() {
+fn refusal(svc: &Service, kept: &[Backup]) -> Option<&'static str> {
+    if svc.volume_path.is_none() {
         Some("this service has no volume, so there is nothing to back up")
     } else if kept.iter().any(Backup::is_busy) {
         Some("a backup or a restore of this service is still going on")
@@ -54,8 +52,8 @@ fn refusal(docker: bool, svc: &Service, kept: &[Backup]) -> Option<&'static str>
 }
 
 /// Whether a service's backups can be put on a schedule.
-pub fn check_schedule(st: &AppState, svc: &Service) -> Result<(), String> {
-    refusal(st.runtime.is_docker(), svc, &[]).map_or(Ok(()), |why| Err(why.into()))
+pub fn check_schedule(svc: &Service) -> Result<(), String> {
+    refusal(svc, &[]).map_or(Ok(()), |why| Err(why.into()))
 }
 
 /// Start every scheduled backup that is due at `now`, also one whose time
@@ -100,7 +98,7 @@ fn room_for_one(kept: &[Backup]) -> Result<(), String> {
 /// Whether a backup can be uploaded for a service, asked before its data is
 /// sent.
 pub fn check_upload(st: &AppState, svc: &Service, env: &Environment) -> Result<(), String> {
-    check_schedule(st, svc)?;
+    check_schedule(svc)?;
     room_for_one(&st.db.backups(&svc.id, &env.id).map_err(es)?)
 }
 
@@ -144,7 +142,7 @@ fn begin(
     kind: &str,
 ) -> Result<Backup, String> {
     let kept = st.db.backups(&svc.id, &env.id).map_err(es)?;
-    if let Some(why) = refusal(st.runtime.is_docker(), svc, &kept) {
+    if let Some(why) = refusal(svc, &kept) {
         return Err(why.into());
     }
     if kind == BY_HAND {
@@ -192,7 +190,7 @@ pub fn begin_restore(st: &Arc<AppState>, backup: &Backup) -> Result<(), String> 
         return Err("the service of this backup is gone".into());
     };
     let kept = st.db.backups(&svc.id, &env.id).map_err(es)?;
-    if let Some(why) = refusal(st.runtime.is_docker(), &svc, &kept) {
+    if let Some(why) = refusal(&svc, &kept) {
         return Err(why.into());
     }
     if backup.state != "ready" {
@@ -446,8 +444,11 @@ async fn start_new(
 }
 
 /// An image to reach the volume through, best one that is on this machine.
-/// Nothing in it is run.
+/// Nothing in it is run. The process runtime reaches a volume without one.
 async fn image_of(st: &AppState, svc: &Service, env: &Environment) -> Result<String, String> {
+    if !st.runtime.is_docker() {
+        return Ok(String::new());
+    }
     let live = st.db.active_for_service(&svc.id, Some(&env.id));
     let past = st.db.deployments(&svc.id, &env.id, 50);
     let mut images: Vec<String> = live
@@ -577,19 +578,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let st = testing::state(dir.path());
         let (mut svc, env) = with_volume(&st);
-        assert_eq!(refusal(true, &svc, &[]), None);
-        assert!(refusal(false, &svc, &[]).unwrap().contains("docker"));
+        assert_eq!(refusal(&svc, &[]), None);
         for state in ["running", "restoring", "starting"] {
             let busy = st.db.add_backup(&svc.id, &env.id, BY_HAND, state).unwrap();
             assert!(remove(&st, &busy).is_err(), "{state}");
-            assert!(refusal(true, &svc, &[busy]).unwrap().contains("going on"));
+            assert!(refusal(&svc, &[busy]).unwrap().contains("going on"));
         }
         svc.volume_path = None;
-        assert!(refusal(true, &svc, &[]).unwrap().contains("no volume"));
-        // This server runs apps as processes.
+        assert!(refusal(&svc, &[]).unwrap().contains("no volume"));
         assert!(begin_by_hand(&st, &svc, &env)
             .unwrap_err()
-            .contains("docker"));
+            .contains("no volume"));
+        assert!(check_upload(&st, &svc, &env).is_err());
     }
 
     #[tokio::test]
@@ -717,7 +717,7 @@ mod tests {
     async fn a_scheduled_backup_that_cannot_be_made_is_noted_once_and_reported() {
         let dir = tempfile::tempdir().unwrap();
         let st = testing::state(dir.path());
-        let (svc, env) = with_volume(&st);
+        let (mut svc, env) = with_volume(&st);
         let mut events = st.db.status_events().unwrap();
         // 2026-12-26 03:00:00 UTC.
         let three = 1_798_254_000;
@@ -742,7 +742,9 @@ mod tests {
         assert_eq!(listed().len(), 1);
         st.db.delete_backup(&busy.id).unwrap();
 
-        // This server runs apps as processes, so it fails. Hours late, and once.
+        // Its volume is gone from the settings, so it fails. Hours late, and once.
+        svc.volume_path = None;
+        st.db.update_service(&svc).unwrap();
         start_due(&st, three + 7200);
         start_due(&st, three + 7230);
         let made = listed();
@@ -751,7 +753,7 @@ mod tests {
             (made[0].kind.as_str(), made[0].state.as_str()),
             (ON_SCHEDULE, "failed")
         );
-        assert!(made[0].error.as_ref().unwrap().contains("docker"));
+        assert!(made[0].error.as_ref().unwrap().contains("no volume"));
         assert_eq!(
             events.try_recv().unwrap(),
             (
@@ -836,10 +838,9 @@ mod tests {
         assert!(room_for_one(&all).is_ok());
         all.extend(kept(BY_HAND, "ready", 1));
         assert!(room_for_one(&all).unwrap_err().contains("remove one"));
-        // This server runs apps as processes.
         assert!(check_upload(&st, &svc, &env)
             .unwrap_err()
-            .contains("docker"));
+            .contains("remove one"));
     }
 
     #[test]

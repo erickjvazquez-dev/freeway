@@ -1514,7 +1514,8 @@ fn health_checks_volumes_and_rollback() {
 
 /// Not a test: the app that the tests below deploy, so that they need no other
 /// program on the machine. It holds the port in `lock.txt` and answers every
-/// request with `version.txt`, one for `/slow` after three seconds.
+/// request with `version.txt`, one for `/slow` after three seconds, and one
+/// for `/data` with what is in its volume.
 #[test]
 #[ignore = "an app for another test"]
 fn app_that_locks_its_data() {
@@ -1541,6 +1542,12 @@ fn app_that_locks_its_data() {
             if asked[..n].starts_with(b"GET /slow") {
                 std::thread::sleep(Duration::from_secs(3));
             }
+            let version = match std::env::var("FREEWAY_VOLUME_DIR") {
+                Ok(dir) if asked[..n].starts_with(b"GET /data") => {
+                    std::fs::read_to_string(PathBuf::from(dir).join("data.txt")).unwrap_or_default()
+                }
+                _ => version,
+            };
             let _ = write!(
                 client,
                 "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{version}",
@@ -1647,6 +1654,81 @@ fn versions_that_share_a_volume_never_run_at_the_same_time() {
     assert!(!s.cli(&app, &["up"]).status.success());
     assert_eq!(s.site("store.keep.localhost", "/").1, "two");
     assert_eq!(active_id(&s, "keep", "store"), before);
+}
+
+/// Backups without a container engine: the volume is a folder.
+#[test]
+fn a_volume_is_backed_up_and_restored_on_the_process_runtime() {
+    let s = Server::start();
+    s.login();
+    let app = locking_app(&s, "store", 0);
+    s.ok(&app, &["init", "safe"]);
+    s.ok(&app, &["add", "store"]);
+    s.ok(&app, &["link", "safe", "store"]);
+    s.ok(&app, &["set", "--volume", "/data"]);
+    s.ok(&app, &["up"]);
+    let link: Value =
+        serde_json::from_str(&std::fs::read_to_string(app.join(".freeway.json")).unwrap()).unwrap();
+    let id = link["service"].as_str().unwrap().to_string();
+    let volumes = s.data().join("volumes");
+    let first = volumes.join(format!("{id}-production"));
+    let second = volumes.join(format!("{id}-production.b"));
+    let data = || s.site("store.safe.localhost", "/data").1;
+
+    std::fs::write(first.join("data.txt"), "monday").unwrap();
+    assert_eq!(data(), "monday");
+    let made = s.ok(&app, &["backup"]);
+    let backup = made
+        .split_whitespace()
+        .skip_while(|w| *w != "backup")
+        .nth(1)
+        .unwrap()
+        .to_string();
+    assert_eq!(data(), "monday", "it runs again after the backup");
+
+    // Damaged since, and put back: the app is started on the other folder.
+    std::fs::write(first.join("data.txt"), "damaged").unwrap();
+    assert_eq!(data(), "damaged");
+    s.ok(&app, &["backup", "restore", &backup]);
+    assert_eq!(data(), "monday");
+    assert!(second.is_dir() && !first.exists(), "one folder is in use");
+    // A new version keeps to that folder.
+    std::fs::write(app.join("version.txt"), "two").unwrap();
+    s.ok(&app, &["up"]);
+    assert_eq!(data(), "monday");
+
+    // What the restore replaced was saved, and can be had back.
+    let list = s.ok(&app, &["backup", "list"]);
+    let before = list
+        .lines()
+        .find(|l| l.contains("before restoring"))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or_else(|| panic!("{list}"));
+    s.ok(&app, &["backup", "restore", before]);
+    assert_eq!(data(), "damaged");
+    assert!(first.is_dir() && !second.exists());
+
+    // Downloaded and taken in again, as on another server.
+    let file = app.join("saved.tar.gz");
+    s.ok(&app, &["backup", "download", &backup, "saved.tar.gz"]);
+    assert!(file.is_file());
+    s.ok(&app, &["backup", "upload", "saved.tar.gz"]);
+    let list = s.ok(&app, &["backup", "list"]);
+    let uploaded = list
+        .lines()
+        .find(|l| l.contains("uploaded"))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or_else(|| panic!("{list}"));
+    s.ok(&app, &["backup", "restore", uploaded]);
+    assert_eq!(data(), "monday");
+
+    // Deleting the service deletes its data, in either folder.
+    s.ok(&app, &["delete", "--yes"]);
+    let started = Instant::now();
+    while first.exists() || second.exists() {
+        assert!(started.elapsed() < Duration::from_secs(15), "data is left");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// The id of a service's active deployment.

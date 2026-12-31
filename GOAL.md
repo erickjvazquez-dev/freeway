@@ -134,7 +134,7 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [x] Volume backups on a schedule, with a number to keep, catching up after the server was off, and an alert when one fails.
 - [x] A downloaded backup can be uploaded and restored, also on another server.
 - [x] Backups in the dashboard: make, restore, download, upload, delete and schedule.
-- [ ] Volume backups, next steps: the process runtime.
+- [x] Volume backups on the process runtime too, where a volume is a folder. The archives are laid out the same, so one made on either runtime can be restored on the other (tried both ways on Windows, 2026-12-30).
 - [ ] More than one machine.
 - [ ] Release binaries and an install script: `install.sh`, `install.ps1` and `release.yml` are there; the first release (a `v0.1.0` tag) is the owner's to approve, and the README tells of them only after it. No macOS build: nothing here runs on macOS yet.
 

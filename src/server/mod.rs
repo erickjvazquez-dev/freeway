@@ -518,6 +518,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let runtime = Runtime::new(
         docker,
         cfg.container_cli.clone(),
+        cfg.data_dir.join("volumes"),
         exit_tx,
         cfg.max_log_bytes,
     );
@@ -717,7 +718,13 @@ pub mod testing {
         )
         .unwrap();
         let (exits, _) = tokio::sync::mpsc::unbounded_channel();
-        let runtime = Runtime::new(false, "docker".into(), exits, cfg.max_log_bytes);
+        let runtime = Runtime::new(
+            false,
+            "docker".into(),
+            cfg.data_dir.join("volumes"),
+            exits,
+            cfg.max_log_bytes,
+        );
         Arc::new(AppState::new(cfg, db, runtime, 8080).unwrap())
     }
 
@@ -905,6 +912,7 @@ pub mod testing {
             Runtime::new(
                 false,
                 "docker".into(),
+                dir.path().join("volumes"),
                 tokio::sync::mpsc::unbounded_channel().0,
                 1,
             ),

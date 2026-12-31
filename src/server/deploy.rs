@@ -401,11 +401,7 @@ fn plan_launch(
         }
         let plan = detect::detect(&dir, start_command.as_deref(), None)?;
         if svc.volume_path.is_some() {
-            let vol = st
-                .cfg
-                .data_dir
-                .join("volumes")
-                .join(format!("{}-{}", svc.id, env.name));
+            let vol = st.runtime.volume_folder(&st.volume_of(&svc.id, env)?);
             std::fs::create_dir_all(&vol).map_err(es)?;
             envs.push((
                 "FREEWAY_VOLUME_DIR".into(),

@@ -1448,8 +1448,13 @@ mod tests {
         let mut st = crate::server::testing::state(dir.path());
         // An engine that is not there, so that waking fails.
         let (exits, _) = tokio::sync::mpsc::unbounded_channel();
-        Arc::get_mut(&mut st).unwrap().runtime =
-            crate::server::runtime::Runtime::new(false, "no-such-engine".into(), exits, 1024);
+        Arc::get_mut(&mut st).unwrap().runtime = crate::server::runtime::Runtime::new(
+            false,
+            "no-such-engine".into(),
+            dir.path().join("volumes"),
+            exits,
+            1024,
+        );
         let nap = deployed(&st, "nap", 1, "asleep");
         let status = through(&st, get("nap.shop.localhost", "/")).await.0;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
