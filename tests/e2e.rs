@@ -338,6 +338,12 @@ fn deploy_update_configure_and_stop() {
     assert_eq!(s.site("site.demo.localhost", "/").1, "version two");
 
     // Deleting needs an explicit confirmation.
+    // PHP is run by what is in its image, and there is none here.
+    std::fs::write(app.join("index.php"), "<?php").unwrap();
+    let out = s.cli(&app, &["up"]);
+    assert!(!out.status.success());
+    assert!(printed(&out).contains("needs the docker runtime"));
+
     assert!(!s.cli(&app, &["delete", "--project"]).status.success());
     s.ok(&app, &["delete", "--project", "--yes"]);
     assert_eq!(s.site("site.demo.localhost", "/").0, 404);

@@ -1184,6 +1184,13 @@ async fn pipeline(
                 built?;
                 tag
             } else {
+                if plan.needs_docker {
+                    return Err(format!(
+                        "a {} app needs the docker runtime, or a start command of its own \
+                         (`freeway set --start \"...\"`)",
+                        plan.kind
+                    ));
+                }
                 let build_env = resolve_env(st, &svc, &proj, &env, 0)?;
                 for step in [&plan.install, &plan.build].into_iter().flatten() {
                     logline(&log, &format!("==> {step}"));

@@ -138,6 +138,12 @@ echo "static two" >"$WORK/site/index.html"
 (cd "$WORK/site" && "$FREEWAY" up >"$WORK/up2.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up2.log"; }
 check "redeploy replaces the old version" site.qa.localhost / "static two"
 
+# Built beside the next parts, as its extensions take a while; looked at below.
+mkdir -p "$WORK/php/vendor"
+echo '<?php echo "php ", $_SERVER["REQUEST_URI"];' >"$WORK/php/index.php"
+for f in .env vendor/x.php page.txt; do echo secret >"$WORK/php/$f"; done
+(cd "$WORK/php" && "$FREEWAY" link qa >/dev/null && "$FREEWAY" add phpapp >/dev/null && "$FREEWAY" link qa phpapp >/dev/null && "$FREEWAY" up >"$WORK/php.log" 2>&1) &
+php=$!
 echo "QA: a deno app"
 mkdir -p "$WORK/deno"
 echo '{"imports":{"ms":"npm:ms@2.1.3"}}' >"$WORK/deno/deno.json"
@@ -226,6 +232,14 @@ JS
 (cd "$WORK/site" && "$FREEWAY" add flappy >/dev/null)
 (cd "$WORK/flappy" && "$FREEWAY" link qa flappy >/dev/null && "$FREEWAY" up --detach >"$WORK/up4.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up4.log"; }
 
+echo "QA: a php app"
+wait "$php" || { fails=$((fails + 1)); tail -20 "$WORK/php.log"; }
+said=""
+for p in / /none /page.txt /.env /%2eenv //.env /index.php/../.env /vendor/x.php; do
+  said="$said$(curl -s -m 20 --path-as-is -o "$WORK/php.out" -w '%{http_code}' -H "Host: phpapp.qa.localhost" "http://127.0.0.1:$PROXY$p") "
+done
+[ "$said" = "200 200 200 403 403 403 403 403 " ] && echo "  ok   a php app answers, and its .env and libraries are refused" || { echo "  FAIL php said: $said"; fails=$((fails + 1)); }
+(cd "$WORK/php" && "$FREEWAY" delete --yes >/dev/null 2>&1)
 echo "QA: node app with variables and a health check"
 (cd "$WORK/site" && "$FREEWAY" add api >/dev/null)
 (cd "$WORK/api" && "$FREEWAY" link qa api >/dev/null \

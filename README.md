@@ -12,7 +12,7 @@ and the command-line client. It stores everything in one SQLite file.
 ## What it does
 
 - **Deploy a folder** with `freeway up`. freeway works out how to build and start
-  Node, Python, Rust, Go, Ruby, Deno and static sites; a `Dockerfile` or `Procfile` overrides that. The version is the one the app asks for (`.nvmrc`, `.node-version`, `engines`, `.python-version`, `runtime.txt`, `requires-python`, `go.mod`, `.ruby-version`, `Gemfile`); without one, Node 24, Python 3.13, Go 1.27, Ruby 3.4.
+  Node, Python, Rust, Go, Ruby, PHP, Java, Elixir, Deno, static sites and a `start.sh`; a `Dockerfile` or `Procfile` overrides that. The version is the one the app asks for (`.nvmrc`, `.node-version`, `engines`, `.python-version`, `runtime.txt`, `requires-python`, `go.mod`, `.ruby-version`, `Gemfile`, `composer.json`, `pom.xml`, `build.gradle`, `mix.exs`); without one, Node 24, Python 3.13, Go 1.27, Ruby 3.4, PHP 8.4, Java 21, Elixir 1.18.
 - **Deploy an image or a git repository** as a service (`freeway add web --image nginx:1`). The port is the one the image names; with several, or none, `--port` says which. A start command, if set, takes the place of the image's own entry point and runs in `sh`.
 - **No-downtime deploys.** The new version must start answering before traffic
   moves to it. If it never does, the old version keeps serving. The version

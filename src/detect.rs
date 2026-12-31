@@ -5,8 +5,8 @@ use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
-    /// `dockerfile`, `node`, `python`, `rust`, `go`, `ruby`, `deno`, `static`
-    /// or `custom`.
+    /// `dockerfile`, `node`, `python`, `rust`, `go`, `ruby`, `deno`, `php`,
+    /// `java`, `elixir`, `shell`, `static` or `custom`.
     pub kind: String,
     pub install: Option<String>,
     pub build: Option<String>,
@@ -14,6 +14,8 @@ pub struct Plan {
     pub start: Option<String>,
     /// A generated Dockerfile. `None` means: use the app's own Dockerfile.
     pub dockerfile: Option<String>,
+    /// What starts it is in its image, so it cannot run without one.
+    pub needs_docker: bool,
 }
 
 fn has(dir: &Path, file: &str) -> bool {
@@ -26,6 +28,9 @@ const NODE: u32 = 24;
 const PYTHON: u32 = 13; // 3.13
 const GO: u32 = 27; // 1.27
 const RUBY: &str = "3.4";
+const PHP: u32 = 4; // 8.4
+const ELIXIR: u32 = 18; // 1.18
+const JAVA: u32 = 21;
 
 fn read(dir: &Path, file: &str) -> Option<String> {
     std::fs::read_to_string(dir.join(file)).ok()
@@ -33,10 +38,12 @@ fn read(dir: &Path, file: &str) -> Option<String> {
 
 /// The version to use for a requirement such as `>=18 <21`, `^20.1`, `20.x` or
 /// `18 || 20`: the default if it fits, and else the newest that is asked for.
-/// Only one part of a version counts, the `nth`: the first for Node, the
-/// second for Python. The answer is a number, so nothing an app writes there
-/// can get into a Dockerfile.
-fn version(asked: &str, nth: usize, default: u32) -> u32 {
+/// Only one part of a version counts: the first, or the second for a language
+/// that stays at one `major` (Python 3), and then what is said of other majors
+/// is passed over. The answer is a number, so nothing an app writes there can
+/// get into a Dockerfile.
+fn version(asked: &str, major: Option<u32>, default: u32) -> u32 {
+    let nth = usize::from(major.is_some());
     let one = |asked: &str| {
         let (mut exact, mut least, mut most) = (None, 0, u32::MAX);
         let mut rest = asked;
@@ -50,9 +57,20 @@ fn version(asked: &str, nth: usize, default: u32) -> u32 {
             let Some(n) = parts.get(nth).and_then(|p| p.parse::<u32>().ok()) else {
                 continue;
             };
+            if major.is_some_and(|m| parts[0].parse() != Ok(m)) {
+                continue;
+            }
+            // Of a second part, `^3.11` and `~3.11` mean that or a later one.
+            let or_later = nth > 0
+                && (before.ends_with('^')
+                    || (parts.len() == nth + 1
+                        && ["~", "~=", "~>"].iter().any(|s| before.ends_with(s))));
             let nothing_after = parts[nth + 1..].iter().all(|p| *p == "0");
             if before.ends_with("!=") {
-            } else if before.ends_with(">=") || before.ends_with('>') {
+            } else if or_later
+                || before.ends_with(">=")
+                || (before.ends_with('>') && !before.ends_with("~>"))
+            {
                 least = n;
             } else if before.ends_with("<=") {
                 most = n;
@@ -62,15 +80,14 @@ fn version(asked: &str, nth: usize, default: u32) -> u32 {
                 } else {
                     n
                 };
-            } else if before.ends_with("~=") && parts.len() == nth + 1 {
-                least = n; // Python: this or any later one.
             } else {
                 exact = Some(n);
             }
         }
         exact.unwrap_or_else(|| default.max(least).min(most))
     };
-    asked.split("||").map(one).max().unwrap_or(default)
+    let choices = asked.split('|').filter(|a| !a.trim().is_empty());
+    choices.map(one).max().unwrap_or(default)
 }
 
 fn node_version(dir: &Path, pkg: &serde_json::Value) -> u32 {
@@ -78,7 +95,7 @@ fn node_version(dir: &Path, pkg: &serde_json::Value) -> u32 {
         .iter()
         .find_map(|f| read(dir, f))
         .or_else(|| pkg["engines"]["node"].as_str().map(str::to_string));
-    version(&asked.unwrap_or_default(), 0, NODE)
+    version(&asked.unwrap_or_default(), None, NODE)
 }
 
 fn python_version(dir: &Path) -> u32 {
@@ -90,7 +107,7 @@ fn python_version(dir: &Path) -> u32 {
             let asked = project.get("project")?.get("requires-python")?;
             asked.as_str().map(str::to_string)
         });
-    version(&asked.unwrap_or_default(), 1, PYTHON)
+    version(&asked.unwrap_or_default(), Some(3), PYTHON)
 }
 
 /// A newer Go builds what was written for an older one, not the reverse.
@@ -128,6 +145,209 @@ fn ruby_version(dir: &Path) -> String {
     parts[..if loose { 2 } else { parts.len() }].join(".")
 }
 
+fn elixir_version(dir: &Path) -> u32 {
+    let after = |file, start: &str| {
+        let text = read(dir, file)?;
+        let line = text.lines().find_map(|l| l.trim().strip_prefix(start))?;
+        Some(line.to_string())
+    };
+    let asked = read(dir, ".elixir-version")
+        .or_else(|| after(".tool-versions", "elixir "))
+        .or_else(|| after("mix.exs", "elixir: "));
+    version(&asked.unwrap_or_default(), Some(1), ELIXIR)
+}
+
+/// The first number after a text, in a file.
+fn number_after(text: &str, start: &str) -> Option<u32> {
+    let rest = text.split_once(start)?.1.trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit());
+    rest[..end.unwrap_or(rest.len())].parse().ok()
+}
+
+/// A newer Java compiles for the older ones.
+fn maven_java(dir: &Path) -> u32 {
+    let pom = read(dir, "pom.xml").unwrap_or_default();
+    let tags = [
+        "<java.version>",
+        "<maven.compiler.release>",
+        "<maven.compiler.source>",
+        "<release>",
+    ];
+    let asked = tags.iter().filter_map(|t| number_after(&pom, t)).max();
+    asked.unwrap_or(0).max(JAVA)
+}
+
+/// Gradle takes the Java a build names and no other, and an old Gradle does
+/// not start on a new Java.
+fn gradle_java(dir: &Path) -> u32 {
+    let named = ["build.gradle.kts", "build.gradle"]
+        .iter()
+        .find_map(|f| number_after(&read(dir, f)?, "JavaLanguageVersion.of("));
+    let wrapper = read(dir, "gradle/wrapper/gradle-wrapper.properties").unwrap_or_default();
+    let gradle = number_after(&wrapper, "/gradle-").unwrap_or(9);
+    let minor = number_after(&wrapper, &format!("/gradle-{gradle}.")).unwrap_or(0);
+    named.unwrap_or(match (gradle, minor) {
+        (..=5, _) => 8,
+        (6, _) => 11,
+        (7, _) | (8, ..=4) => 17,
+        _ => JAVA,
+    })
+}
+
+/// How to get the packages of an app that has a `package.json`.
+fn node_install(dir: &Path, node: u32) -> String {
+    // Node 25 and later come without it.
+    let corepack = if node < 25 {
+        "corepack enable"
+    } else {
+        "npm install -g corepack && corepack enable"
+    };
+    if has(dir, "pnpm-lock.yaml") {
+        format!("{corepack} && pnpm install --frozen-lockfile")
+    } else if has(dir, "yarn.lock") {
+        format!("{corepack} && yarn install --frozen-lockfile")
+    } else if has(dir, "package-lock.json") {
+        "npm ci".to_string()
+    } else {
+        "npm install".to_string()
+    }
+}
+
+fn package_json(dir: &Path) -> serde_json::Value {
+    let text = read(dir, "package.json");
+    text.and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Node, for an app in another language that builds its pages' scripts and
+/// styles with it: what the image needs, and the command that installs them.
+fn with_node(dir: &Path) -> Option<(String, String)> {
+    let pkg = package_json(dir);
+    pkg["scripts"]["build"].as_str()?;
+    let node = node_version(dir, &pkg);
+    let image = format!(
+        "COPY --from=node:{node}-slim /usr/local /opt/node\nENV PATH=/opt/node/bin:$PATH\n"
+    );
+    Some((image, node_install(dir, node)))
+}
+
+/// PHP's extensions that are not in its image, and what each needs to be
+/// built. An app's own words never get into the Dockerfile, only these do.
+const PHP_EXTENSIONS: [(&str, &str); 17] = [
+    ("bcmath", ""),
+    ("bz2", "libbz2-dev"),
+    ("calendar", ""),
+    ("exif", ""),
+    ("gd", "libpng-dev libjpeg-dev libfreetype-dev"),
+    ("gettext", ""),
+    ("gmp", "libgmp-dev"),
+    ("intl", "libicu-dev"),
+    ("mysqli", ""),
+    ("pcntl", ""),
+    ("pdo_mysql", ""),
+    ("pdo_pgsql", "libpq-dev"),
+    ("pgsql", "libpq-dev"),
+    ("soap", "libxml2-dev"),
+    ("sockets", ""),
+    ("xsl", "libxslt1-dev"),
+    ("zip", "libzip-dev"),
+];
+
+/// Folders a PHP app writes to. Apache's workers are not root.
+const PHP_WRITES: [&str; 6] = [
+    "storage",
+    "bootstrap/cache",
+    "database",
+    "var",
+    "wp-content",
+    "uploads",
+];
+
+/// What a PHP app's image needs besides PHP. Apache, and not a server that
+/// decides by the address of a request: it refuses hidden files by where they
+/// are on the disk, however they are asked for.
+fn php_image(dir: &Path, composer: &serde_json::Value) -> String {
+    let asked = |name: &str| !composer["require"][format!("ext-{name}")].is_null();
+    let laravel = has(dir, "artisan");
+    let wanted: Vec<_> = PHP_EXTENSIONS
+        .iter()
+        .filter(|(name, _)| match *name {
+            "pdo_mysql" | "mysqli" => true,
+            "pdo_pgsql" | "bcmath" | "zip" if laravel => true,
+            name => asked(name),
+        })
+        .collect();
+    let names: Vec<&str> = wanted.iter().map(|(name, _)| *name).collect();
+    let mut packages = String::from("unzip");
+    for (_, needs) in wanted.iter().filter(|(_, needs)| !needs.is_empty()) {
+        packages.push_str(&format!(" {needs}"));
+    }
+    let mut d = format!(
+        "RUN apt-get update && apt-get install -y --no-install-recommends {packages} \
+         && rm -rf /var/lib/apt/lists/*\n"
+    );
+    if asked("gd") {
+        d.push_str("RUN docker-php-ext-configure gd --with-jpeg --with-freetype\n");
+    }
+    d.push_str(&format!(
+        "RUN docker-php-ext-install -j2 {}\n",
+        names.join(" ")
+    ));
+    if asked("redis") {
+        d.push_str("RUN pecl install redis && docker-php-ext-enable redis\n");
+    }
+    d.push_str("COPY --from=composer:2 /usr/bin/composer /usr/bin/composer\n");
+    let root = if has(dir, "public/index.php") {
+        "/app/public"
+    } else {
+        "/app"
+    };
+    let config = [
+        "ServerName localhost",
+        "ServerTokens Prod",
+        "SetEnvIf X-Forwarded-Proto https HTTPS=on",
+        "<VirtualHost *:${PORT}>",
+        &format!("DocumentRoot {root}"),
+        &format!("<Directory {root}>"),
+        "Options -Indexes +FollowSymLinks",
+        "AllowOverride All",
+        "Require all granted",
+        "FallbackResource /index.php",
+        "</Directory>",
+        r#"<DirectoryMatch "^/app/(.*/)?\.(?!well-known(/|$))">"#,
+        "Require all denied",
+        "</DirectoryMatch>",
+        r#"<DirectoryMatch "^/app/(vendor|node_modules)(/|$)">"#,
+        "Require all denied",
+        "</DirectoryMatch>",
+        r#"<FilesMatch "^(\.|(composer|package|package-lock)\.(json|lock)$|Procfile$)">"#,
+        "Require all denied",
+        "</FilesMatch>",
+        "</VirtualHost>",
+    ];
+    d.push_str(&format!(
+        "RUN a2enmod -q rewrite && echo 'Listen ${{PORT}}' > /etc/apache2/ports.conf \
+         && printf '%s\\n' '{}' > /etc/apache2/sites-available/000-default.conf\n",
+        config.join("' '")
+    ));
+    d
+}
+
+/// The jar a build made that is the app, and not its sources or a part of it.
+fn run_jar(folder: &str) -> String {
+    format!(
+        "exec java $JAVA_OPTS -Dserver.port=${{PORT:-8080}} -jar $(ls {folder}/*.jar \
+         | grep -vE '/original-|-(plain|sources|javadoc)\\.jar$' | head -n 1)"
+    )
+}
+
+/// The app's name in `mix.exs`, which is its release's name too.
+fn mix_app(mix: &str) -> Option<&str> {
+    let rest = mix.split_once("app:")?.1.trim_start().strip_prefix(':')?;
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+    Some(&rest[..end.unwrap_or(rest.len())]).filter(|n| !n.is_empty())
+}
+
 fn first_of(dir: &Path, files: &[&str]) -> Option<String> {
     let found = files.iter().find(|f| has(dir, f));
     found.map(|f| f.to_string())
@@ -148,12 +368,14 @@ fn one_line(s: &str) -> bool {
 
 fn render(
     base: &str,
+    prepare: &str,
     install: Option<&str>,
     build: Option<&str>,
     start: &str,
     env: &[&str],
 ) -> String {
-    let mut d = format!("FROM {base}\nWORKDIR /app\nCOPY . .\n");
+    // What does not depend on the app comes first, so it is built once.
+    let mut d = format!("FROM {base}\n{prepare}WORKDIR /app\nCOPY . .\n");
     for step in [install, build].into_iter().flatten() {
         d.push_str(&format!("RUN {step}\n"));
     }
@@ -187,9 +409,11 @@ pub fn detect(
             build: None,
             start: start_override.map(str::to_string),
             dockerfile: None,
+            needs_docker: false,
         });
     }
 
+    let mut prepare = String::new();
     let (kind, base, install, build, start, env): (
         &str,
         String,
@@ -197,7 +421,38 @@ pub fn detect(
         Option<String>,
         Option<String>,
         Vec<&str>,
-    ) = if has(dir, "Gemfile")
+    ) = if (has(dir, "composer.json") || has(dir, "index.php"))
+        && (has(dir, "index.php") || has(dir, "public/index.php") || !has(dir, "package.json"))
+    {
+        // Before Node, as for Ruby.
+        let composer = read(dir, "composer.json");
+        let needs: serde_json::Value = composer
+            .as_ref()
+            .and_then(|t| serde_json::from_str(t).ok())
+            .unwrap_or_default();
+        prepare = php_image(dir, &needs);
+        let build = with_node(dir).map(|(image, install)| {
+            prepare.push_str(&image);
+            format!("{install} && npm run build")
+        });
+        let asked = needs["require"]["php"].as_str().unwrap_or_default();
+        let writes = PHP_WRITES.iter().filter(|f| dir.join(f).is_dir());
+        let writes: String = writes.map(|f| format!(" {f}")).collect();
+        let start = match writes.as_str() {
+            "" => "exec apache2-foreground".to_string(),
+            _ => format!("chown -R www-data:{writes} && exec apache2-foreground"),
+        };
+        (
+            "php",
+            format!("php:8.{}-apache", version(asked, Some(8), PHP)),
+            composer.map(|_| {
+                "composer install --no-dev --no-interaction --optimize-autoloader".to_string()
+            }),
+            build,
+            Some(start),
+            vec!["LOG_CHANNEL=stderr"],
+        )
+    } else if has(dir, "Gemfile")
         && (has(dir, "config.ru") || has(dir, "config/application.rb") || !has(dir, "package.json"))
     {
         // Before Node: a Rails app often has a package.json for its scripts,
@@ -214,10 +469,15 @@ pub fn detect(
             first_of(dir, &["main.rb", "app.rb", "server.rb"])
                 .map(|f| format!("bundle exec ruby {f}"))
         };
+        let mut install = "bundle install".to_string();
+        if let Some((image, packages)) = with_node(dir) {
+            prepare = image;
+            install.push_str(&format!(" && {packages}"));
+        }
         (
             "ruby",
             format!("ruby:{}", ruby_version(dir)),
-            Some("bundle install".to_string()),
+            Some(install),
             (rails && dir.join("app/assets").is_dir()).then(|| RAILS_ASSETS.to_string()),
             start,
             vec![
@@ -228,27 +488,9 @@ pub fn detect(
             ],
         )
     } else if has(dir, "package.json") {
-        let pkg: serde_json::Value = std::fs::read_to_string(dir.join("package.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let pkg = package_json(dir);
         let script = |n: &str| pkg["scripts"][n].as_str().is_some();
         let node = node_version(dir, &pkg);
-        // Node 25 and later come without it.
-        let corepack = if node < 25 {
-            "corepack enable"
-        } else {
-            "npm install -g corepack && corepack enable"
-        };
-        let install = if has(dir, "pnpm-lock.yaml") {
-            format!("{corepack} && pnpm install --frozen-lockfile")
-        } else if has(dir, "yarn.lock") {
-            format!("{corepack} && yarn install --frozen-lockfile")
-        } else if has(dir, "package-lock.json") {
-            "npm ci".to_string()
-        } else {
-            "npm install".to_string()
-        };
         let start = if script("start") {
             Some("npm start".to_string())
         } else if let Some(main) = pkg["main"].as_str() {
@@ -260,7 +502,7 @@ pub fn detect(
         (
             "node",
             format!("node:{node}-slim"),
-            Some(install),
+            Some(node_install(dir, node)),
             build,
             start,
             vec!["NODE_ENV=production"],
@@ -308,6 +550,41 @@ pub fn detect(
             Some("./app".to_string()),
             vec![],
         )
+    } else if has(dir, "gradlew") {
+        (
+            "java",
+            format!("eclipse-temurin:{}-jdk", gradle_java(dir)),
+            None,
+            Some("sh gradlew --no-daemon assemble".to_string()),
+            Some(run_jar("build/libs")),
+            vec![],
+        )
+    } else if has(dir, "pom.xml") {
+        (
+            "java",
+            format!("maven:3-eclipse-temurin-{}", maven_java(dir)),
+            None,
+            Some("mvn -B -DskipTests package".to_string()),
+            Some(run_jar("target")),
+            vec![],
+        )
+    } else if let Some(mix) = read(dir, "mix.exs") {
+        let prod = "export MIX_ENV=prod";
+        let assets = if mix.contains("\"assets.deploy\"") {
+            "mix compile && mix assets.deploy && "
+        } else {
+            ""
+        };
+        (
+            "elixir",
+            format!("elixir:1.{}", elixir_version(dir)),
+            Some(format!(
+                "{prod} && mix local.hex --force && mix local.rebar --force && mix deps.get --only prod"
+            )),
+            Some(format!("{prod} && {assets}mix release")),
+            mix_app(&mix).map(|app| format!("exec _build/prod/rel/{app}/bin/{app} start")),
+            vec!["MIX_ENV=prod", "PHX_SERVER=true"],
+        )
     } else if let Some(config) = read(dir, "deno.json").or_else(|| read(dir, "deno.jsonc")) {
         // Whole lines of comment are left out; what is more than that is not
         // understood, and the file names below then decide.
@@ -354,14 +631,38 @@ pub fn detect(
             // A static site serves every file it holds, so hidden files
             // (.env, .git and the like) are removed from the image first.
             dockerfile: Some(
-                render("busybox:1.36", None, pick_build(None).as_deref(), &cmd, &[]).replacen(
+                render(
+                    "busybox:1.36",
+                    "",
+                    None,
+                    pick_build(None).as_deref(),
+                    &cmd,
+                    &[],
+                )
+                .replacen(
                     "COPY . .\n",
                     "COPY . .\nRUN find /app -mindepth 1 -name '.*' -prune -exec rm -rf {} +\n",
                     1,
                 ),
             ),
             start,
+            needs_docker: false,
         });
+    } else if let Some(script) = read(dir, "start.sh") {
+        // Last, as such a script is often one of an app in some language.
+        let first = script.lines().next().unwrap_or_default();
+        let shell = match first.trim_end().rsplit(['/', ' ']).next() {
+            Some("sh" | "dash") => "sh",
+            _ => "bash",
+        };
+        (
+            "shell",
+            "debian:stable-slim".to_string(),
+            None,
+            None,
+            Some(format!("{shell} start.sh")),
+            vec![],
+        )
     } else if let Some(start) = custom_start.clone() {
         return Ok(Plan {
             kind: "custom".into(),
@@ -369,16 +670,18 @@ pub fn detect(
             build: pick_build(None),
             start: Some(start),
             dockerfile: None,
+            needs_docker: false,
         });
     } else {
         return Err(
             "could not tell what kind of app this is: expected a Dockerfile, package.json, \
-                 requirements.txt, pyproject.toml, Cargo.toml, go.mod, Gemfile, deno.json or \
-                 index.html"
+                 requirements.txt, pyproject.toml, Cargo.toml, go.mod, Gemfile, composer.json, \
+                 index.php, pom.xml, gradlew, mix.exs, deno.json, index.html or start.sh"
                 .into(),
         );
     };
 
+    let needs_docker = kind == "php" && custom_start.is_none();
     let start = custom_start.or(start).ok_or(NO_START)?;
     let build = pick_build(build);
     for cmd in [Some(&start), build.as_ref(), install.as_ref()]
@@ -389,7 +692,14 @@ pub fn detect(
             return Err("build and start commands must each be a single line".into());
         }
     }
-    let dockerfile = render(&base, install.as_deref(), build.as_deref(), &start, &env);
+    let dockerfile = render(
+        &base,
+        &prepare,
+        install.as_deref(),
+        build.as_deref(),
+        &start,
+        &env,
+    );
     Ok(Plan {
         kind: kind.into(),
         // Rails wants its secret even to build this. A stand-in is given to
@@ -401,6 +711,7 @@ pub fn detect(
         install,
         build,
         start: Some(start),
+        needs_docker,
     })
 }
 
@@ -507,7 +818,7 @@ mod tests {
             ("20\nRUN evil", 20),
             ("99999999999999999999", 24),
         ] {
-            assert_eq!(version(asked, 0, 24), wanted, "{asked:?}");
+            assert_eq!(version(asked, None, 24), wanted, "{asked:?}");
         }
         for (asked, wanted) in [
             ("3", 13),
@@ -521,8 +832,23 @@ mod tests {
             ("~=3.11.2", 11),
             ("==3.12.*", 12),
             (">3.13", 13),
+            // What a new Poetry project says.
+            (">=3.12,<4.0", 13),
+            ("^3.11", 13),
+            ("~3.11.2", 11),
         ] {
-            assert_eq!(version(asked, 1, 13), wanted, "{asked:?}");
+            assert_eq!(version(asked, Some(3), 13), wanted, "{asked:?}");
+        }
+        for (asked, wanted) in [
+            (">=5.6", 4),
+            ("^7.4|^8.0", 4),
+            ("^7.4 || ^8.5", 5),
+            ("~8.2.0 || ~8.3.0", 3),
+            ("8.2.*", 2),
+            ("~> 8.2.1", 2),
+            ("~> 8.5", 5),
+        ] {
+            assert_eq!(version(asked, Some(8), 4), wanted, "{asked:?}");
         }
     }
 
@@ -590,6 +916,142 @@ mod tests {
             files.extend(file.map(|f| (".ruby-version", f)));
             assert_eq!(base(&files), wanted, "{gemfile:?} {file:?}");
         }
+    }
+
+    #[test]
+    fn php_keeps_its_own_files_private_and_gets_what_it_names() {
+        let plan = |files: &[(&str, &str)]| detect(dir(files).path(), None, None).unwrap();
+        let p = plan(&[("index.php", "<?php")]);
+        assert_eq!((p.kind.as_str(), p.install), ("php", None));
+        assert!(p.needs_docker);
+        assert_eq!(p.start.as_deref(), Some("exec apache2-foreground"));
+        let text = p.dockerfile.unwrap();
+        assert!(text.starts_with("FROM php:8.4-apache\n"), "{text}");
+        assert!(text.contains("'DocumentRoot /app'"), "{text}");
+        assert!(text.contains(r#"'<FilesMatch "^(\.|"#), "{text}");
+        assert!(text.contains("'Listen ${PORT}'"), "{text}");
+
+        let needs = r#"{"require":{"php":"^8.5","ext-gd":"*","ext-redis":"*","ext-x; evil":"*"}}"#;
+        let p = plan(&[("composer.json", needs)]);
+        assert!(p.install.unwrap().starts_with("composer install --no-dev"));
+        let text = p.dockerfile.unwrap();
+        assert!(text.starts_with("FROM php:8.5-apache\n"), "{text}");
+        assert!(text.contains("-j2 gd mysqli pdo_mysql\n"), "{text}");
+        assert!(text.contains("unzip libpng-dev"), "{text}");
+        assert!(text.contains("gd --with-jpeg"), "{text}");
+        assert!(text.contains("pecl install redis"), "{text}");
+        assert!(!text.contains("evil"), "{text}");
+
+        // A new Laravel app, which builds its pages with Node.
+        let d = dir(&[
+            ("composer.json", "{}"),
+            ("artisan", ""),
+            ("package.json", r#"{"scripts":{"build":"vite build"}}"#),
+        ]);
+        for folder in ["public", "storage"] {
+            fs::create_dir(d.path().join(folder)).unwrap();
+        }
+        fs::write(d.path().join("public/index.php"), "").unwrap();
+        let p = detect(d.path(), None, None).unwrap();
+        assert_eq!(p.build.as_deref(), Some("npm install && npm run build"));
+        assert!(p
+            .start
+            .unwrap()
+            .starts_with("chown -R www-data: storage &&"));
+        let text = p.dockerfile.unwrap();
+        assert!(text.contains("'DocumentRoot /app/public'"), "{text}");
+        assert!(text.contains("COPY --from=node:24-slim"), "{text}");
+        assert!(text.contains("pdo_pgsql zip"), "{text}");
+        // With a start command of its own it needs no image.
+        assert!(
+            !detect(d.path(), Some("php -S x"), None)
+                .unwrap()
+                .needs_docker
+        );
+        // A tool's composer.json does not make a Node app a PHP one.
+        let mixed = [
+            ("composer.json", "{}"),
+            ("package.json", r#"{"main":"x.js"}"#),
+        ];
+        assert_eq!(plan(&mixed).kind, "node");
+    }
+
+    #[test]
+    fn java_elixir_and_shell_scripts() {
+        let plan = |files: &[(&str, &str)]| detect(dir(files).path(), None, None).unwrap();
+        let base = |files: &[(&str, &str)]| {
+            let text = plan(files).dockerfile.unwrap();
+            text.lines().next().unwrap().to_string()
+        };
+        let p = plan(&[("pom.xml", "<java.version>17</java.version>")]);
+        assert_eq!(p.kind, "java");
+        assert!(p.start.unwrap().contains("ls target/*.jar"));
+        let pom = "<maven.compiler.release> 25 </maven.compiler.release>";
+        assert_eq!(base(&[("pom.xml", pom)]), "FROM maven:3-eclipse-temurin-25");
+        assert_eq!(
+            base(&[("pom.xml", "<java.version>1.8</java.version>")]),
+            "FROM maven:3-eclipse-temurin-21"
+        );
+
+        let gradle = |wrapper: &str, build: &str| {
+            let d = dir(&[("gradlew", ""), ("build.gradle", build)]);
+            fs::create_dir_all(d.path().join("gradle/wrapper")).unwrap();
+            let file = d.path().join("gradle/wrapper/gradle-wrapper.properties");
+            fs::write(
+                file,
+                format!("distributionUrl=https\\://x/gradle-{wrapper}-bin.zip"),
+            )
+            .unwrap();
+            gradle_java(d.path())
+        };
+        for (wrapper, java) in [
+            ("5.6.4", 8),
+            ("6.9", 11),
+            ("7.6", 17),
+            ("8.4", 17),
+            ("8.14.3", 21),
+            ("9.1.0", 21),
+        ] {
+            assert_eq!(gradle(wrapper, ""), java, "{wrapper}");
+        }
+        let named = "languageVersion = JavaLanguageVersion.of(25)";
+        assert_eq!(gradle("9.1.0", named), 25);
+        let p = plan(&[("gradlew", "")]);
+        assert!(p.start.unwrap().contains("ls build/libs/*.jar"));
+
+        let mix =
+            "def project do\n [\n  app: :shop,\n  elixir: \"~> 1.15\",\n ]\n\"assets.deploy\": []";
+        let p = plan(&[("mix.exs", mix)]);
+        assert_eq!(p.kind, "elixir");
+        assert_eq!(
+            p.start.as_deref(),
+            Some("exec _build/prod/rel/shop/bin/shop start")
+        );
+        assert!(p
+            .build
+            .unwrap()
+            .contains("mix assets.deploy && mix release"));
+        assert_eq!(base(&[("mix.exs", mix)]), "FROM elixir:1.18");
+        let tools = "erlang 27.3\nelixir 1.17.3-otp-27\n";
+        assert_eq!(
+            base(&[("mix.exs", mix), (".tool-versions", tools)]),
+            "FROM elixir:1.17"
+        );
+        assert!(detect(dir(&[("mix.exs", "")]).path(), None, None).is_err());
+
+        for (first, wanted) in [
+            ("#!/bin/sh", "sh start.sh"),
+            ("#!/usr/bin/env bash", "bash start.sh"),
+            ("echo hi", "bash start.sh"),
+        ] {
+            let p = plan(&[("start.sh", first)]);
+            assert_eq!(
+                (p.kind.as_str(), p.start.as_deref()),
+                ("shell", Some(wanted))
+            );
+        }
+        // A page with a script beside it is still a page.
+        assert_eq!(plan(&[("start.sh", ""), ("index.html", "")]).kind, "static");
     }
 
     #[test]
