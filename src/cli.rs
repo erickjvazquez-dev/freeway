@@ -1939,29 +1939,51 @@ pub fn token_revoke(id: String) -> Result<()> {
     Ok(())
 }
 
-pub fn environment(name: Option<String>) -> Result<()> {
+pub fn environment(name: Option<String>, from: Option<String>) -> Result<()> {
     let mut link = read_link()?;
     let client = Client::load()?;
     let detail: ProjectDetail = client.get(&format!("/projects/{}", link.project))?;
-    match name {
-        None => {
-            let current = link.environment.as_deref().unwrap_or("production");
-            for e in detail.environments {
-                say!("{} {}", if e.name == current { "*" } else { " " }, e.name);
-            }
+    let Some(name) = name else {
+        let current = link.environment.as_deref().unwrap_or("production");
+        for e in detail.environments {
+            say!("{} {}", if e.name == current { "*" } else { " " }, e.name);
         }
-        Some(name) => {
-            if !detail.environments.iter().any(|e| e.name == name) {
-                let _: Environment = client.post(
-                    &format!("/projects/{}/environments", link.project),
-                    &json!({ "name": name }),
-                )?;
-                say!("Created environment {name}.");
-            }
-            link.environment = Some(name.clone());
-            write_link(&link)?;
-            say!("This folder now uses the {name} environment.");
+        return Ok(());
+    };
+    let exists = detail.environments.iter().any(|e| e.name == name);
+    if exists && from.is_some() {
+        bail!("there is already an environment {name}; --from is for a new one");
+    }
+    if !exists {
+        let _: Environment = client.post(
+            &format!("/projects/{}/environments", link.project),
+            &json!({ "name": name, "from": from }),
+        )?;
+        match from {
+            None => say!("Created environment {name}."),
+            Some(from) => say!(
+                "Created environment {name} with the variables of {from}. Look through them: a value typed in there, such as the address of a database, still points to the same place."
+            ),
         }
+    }
+    link.environment = Some(name.clone());
+    write_link(&link)?;
+    say!("This folder now uses the {name} environment.");
+    Ok(())
+}
+
+pub fn environment_delete(name: &str, yes: bool) -> Result<()> {
+    if !yes {
+        bail!("this stops everything in the {name} environment and deletes its deployments, variables, volumes and backups. Run it again with --yes to confirm.");
+    }
+    let mut link = read_link()?;
+    let path = format!("/projects/{}/environments/{name}", link.project);
+    let _: Value = Client::load()?.delete(&path)?;
+    say!("Deleted environment {name}.");
+    if link.environment.as_deref() == Some(name) {
+        link.environment = None;
+        write_link(&link)?;
+        say!("This folder now uses the production environment.");
     }
     Ok(())
 }

@@ -578,7 +578,18 @@ enum Cmd {
     /// Stop the linked service.
     Down,
     /// List environments, or switch this folder to one (created if new).
-    Environment { name: Option<String> },
+    Environment {
+        name: Option<String>,
+        /// Start a new environment with the variables of this one.
+        #[arg(long, value_name = "ENVIRONMENT", requires = "name")]
+        from: Option<String>,
+        /// Delete the environment and everything in it, its data too.
+        #[arg(long, requires = "name", conflicts_with = "from")]
+        delete: bool,
+        /// Confirm --delete.
+        #[arg(long, requires = "delete")]
+        yes: bool,
+    },
     /// Manage the API tokens of the server
     Token {
         #[command(subcommand)]
@@ -750,7 +761,13 @@ fn main() {
         }),
         Cmd::Stats => ctx().and_then(|c| cli::stats(&c)),
         Cmd::Down => ctx().and_then(|c| cli::down(&c)),
-        Cmd::Environment { name } => cli::environment(name),
+        Cmd::Environment {
+            name: Some(name),
+            delete: true,
+            yes,
+            ..
+        } => cli::environment_delete(&name, yes),
+        Cmd::Environment { name, from, .. } => cli::environment(name, from),
         Cmd::Token { cmd } => match cmd {
             TokenCmd::List => cli::token_list(),
             TokenCmd::Create {

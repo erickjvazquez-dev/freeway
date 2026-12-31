@@ -346,14 +346,26 @@ async function projectView(id) {
   crumbs.replaceChildren(el("a", { href: "#/" }, "Projects"), " / " + d.project.name);
   const envSel = el("select", { "aria-label": "Environment", onchange: () => { envName = envSel.value; route(); } },
     d.environments.map(e => el("option", { value: e.name, selected: e.name === envName }, e.name)));
+  const newEnv = el("input", { placeholder: "new-environment", required: true, "aria-label": "New environment name" });
+  const copyVars = el("input", { type: "checkbox", checked: true });
   const name = el("input", { placeholder: "service-name", "aria-label": "Service name" });
   const src = el("input", { placeholder: "image (postgres:16) or https:// git URL \u2014 optional", class: "grow", "aria-label": "Image or repository" });
   show(
-    el("div", { class: "row" }, el("span", { class: "dim" }, "Environment"), envSel, el("span", { class: "grow" }),
+    el("div", { class: "row" }, el("span", { class: "dim" }, "Environment"), envSel,
+      envName === "production" ? null : el("button", { class: "btn quiet", onclick: act(async () => {
+        if (!confirm("Delete the environment " + envName + " with everything in it: deployments, variables, volumes and backups?")) return;
+        await api("DELETE", "/projects/" + d.project.id + "/environments/" + envName); envName = "production"; route();
+      }) }, "Delete environment"),
+      el("span", { class: "grow" }),
       el("button", { class: "btn quiet", onclick: act(async () => {
         if (!confirm("Delete project " + d.project.name + " and stop all of its services?")) return;
         await api("DELETE", "/projects/" + d.project.id); location.hash = "#/";
       }) }, "Delete project")),
+    el("form", { class: "row", onsubmit: act(async () => {
+      const made = newEnv.value.trim();
+      await api("POST", "/projects/" + d.project.id + "/environments", { name: made, from: copyVars.checked ? envName : null });
+      envName = made; route();
+    }) }, newEnv, el("label", { class: "dim" }, copyVars, " with the variables of " + envName), el("button", { class: "btn quiet" }, "Add environment")),
     el("h2", null, "Services"),
     d.services.length ? d.services.map(s => el("div", { class: "card row" },
       el("a", { href: "#/s/" + s.service.id }, s.service.name),

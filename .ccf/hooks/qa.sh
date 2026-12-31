@@ -588,6 +588,18 @@ grep -q "keeps data in /data but the service has no volume" "$WORK/plain.log" &&
 unnamed="$(docker ps -q --filter "network=$net" --filter ancestor=redis:7 | xargs docker inspect --format '{{range .Mounts}}{{.Name}}{{"\n"}}{{end}}' | grep -E '^[0-9a-f]{64}$' | sort)"
 [ -n "$unnamed" ] || { echo "  FAIL the image has no unnamed volume, so the check below shows nothing"; fails=$((fails + 1)); }
 
+echo "QA: an environment is made from another and deleted"
+trial="${net%-production}-trial"
+of_trial() { docker ps -a --filter "network=$trial" --format 'container {{.Names}}'; docker volume ls --format 'volume {{.Name}}' | grep -E -- '^volume freeway-.*-trial(\.b)?$'; docker network ls --format 'network {{.Name}}' | grep -xF "network $trial"; }
+mkdir -p "$WORK/envs"
+(cd "$WORK/envs" && "$FREEWAY" link qa cache && "$FREEWAY" environment trial --from production && "$FREEWAY" deploy) >"$WORK/envs.log" 2>&1 || { echo "  FAIL redis was not deployed to a new environment"; tail -12 "$WORK/envs.log"; fails=$((fails + 1)); }
+kinds="$(of_trial | cut -d' ' -f1 | sort -u | tr '\n' ' ')"
+[ "$kinds" = "container network volume " ] && echo "  ok   it runs there with a volume and a network of its own" || { echo "  FAIL the new environment has only: $kinds"; fails=$((fails + 1)); }
+(cd "$WORK/envs" && "$FREEWAY" environment trial --delete --yes) >"$WORK/envs.log" 2>&1 || { echo "  FAIL it could not be deleted"; tail -5 "$WORK/envs.log"; fails=$((fails + 1)); }
+for _ in $(seq 1 60); do left="$(of_trial)"; [ -z "$left" ] && break; sleep 0.5; done
+[ -z "$left" ] && echo "  ok   deleting it leaves no container, volume or network" || { echo "  FAIL left after deleting it: $(echo "$left" | tr '\n' ',')"; fails=$((fails + 1)); }
+(cd "$WORK/envs" && "$FREEWAY" status 2>/dev/null | grep -qE "cache +active") && echo "  ok   and production's own still runs" || { echo "  FAIL production's service is not active after it"; fails=$((fails + 1)); }
+
 echo "QA: a request in progress during a deploy"
 # Where a deploy takes longer than the short request, a long one is tried. The
 # old version is given 30 seconds to finish.

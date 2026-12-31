@@ -1172,6 +1172,37 @@ fn the_cli_lists_links_and_adds_services() {
     let out = s.ok(&other, &["environment", "production"]);
     assert!(!out.contains("Created"), "{out}");
 
+    // One that starts with another's variables, and is deleted with its data.
+    s.ok(&other, &["variables", "set", "WHERE=prod"]);
+    s.ok(&other, &["variables", "--shared", "set", "ALL=shared"]);
+    let out = s.ok(&other, &["environment", "trial", "--from", "production"]);
+    assert!(out.contains("with the variables of production"), "{out}");
+    assert!(s.ok(&other, &["variables"]).contains("WHERE=prod"));
+    assert!(s
+        .ok(&other, &["variables", "--shared"])
+        .contains("ALL=shared"));
+    s.ok(&other, &["variables", "set", "WHERE=trial"]);
+    assert!(!s
+        .cli(&other, &["environment", "trial", "--from", "production"])
+        .status
+        .success());
+    assert!(!s
+        .cli(&other, &["environment", "new", "--from", "nosuch"])
+        .status
+        .success());
+    let out = printed(&s.cli(&other, &["environment", "trial", "--delete"]));
+    assert!(out.contains("with --yes"), "{out}");
+    let out = s.ok(&other, &["environment", "trial", "--delete", "--yes"]);
+    assert!(out.contains("now uses the production"), "{out}");
+    let listed = s.ok(&other, &["environment"]);
+    assert!(
+        !listed.contains("trial") && !listed.contains("new"),
+        "{listed}"
+    );
+    assert!(s.ok(&other, &["variables"]).contains("WHERE=prod"));
+    let out = printed(&s.cli(&other, &["environment", "production", "--delete", "--yes"]));
+    assert!(out.contains("goes with the whole project"), "{out}");
+
     // Deleting needs --yes, then really deletes.
     // Another service of the project: this folder stays linked to its own.
     s.ok(&other, &["add", "spare"]);
@@ -1858,6 +1889,37 @@ fn locking_app(s: &Server, name: &str, lock: u16) -> PathBuf {
             ("version.txt", "one"),
         ],
     )
+}
+
+/// Deleting an environment stops what runs in it and takes its data, and
+/// touches nothing of the others.
+#[test]
+fn deleting_an_environment_leaves_the_others_running() {
+    let s = Server::start();
+    s.login();
+    let app = locking_app(&s, "web", 0);
+    s.ok(&app, &["init", "envs"]);
+    s.ok(&app, &["add", "web"]);
+    s.ok(&app, &["link", "envs", "web"]);
+    s.ok(&app, &["set", "--volume", "/data"]);
+    s.ok(&app, &["up"]);
+    s.ok(&app, &["environment", "trial", "--from", "production"]);
+    s.ok(&app, &["up"]);
+    let folders = || -> Vec<String> {
+        let all = std::fs::read_dir(s.data().join("volumes")).unwrap();
+        all.map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    assert_eq!(folders().len(), 2, "{:?}", folders());
+    assert_eq!(s.site("web.trial.envs.localhost", "/").1, "one");
+    s.ok(&app, &["environment", "trial", "--delete", "--yes"]);
+    assert_eq!(s.site("web.trial.envs.localhost", "/").0, 404);
+    assert_eq!(s.site("web.envs.localhost", "/").1, "one");
+    let left = folders();
+    assert!(
+        left.len() == 1 && left[0].ends_with("-production"),
+        "{left:?}"
+    );
 }
 
 /// The version that is replaced finishes what it was answering.

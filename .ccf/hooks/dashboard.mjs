@@ -302,6 +302,17 @@ try {
   await shot("branch");
   await ev(`${branch("staging")}.value='';${branch("staging")}.form.requestSubmit()`);
   expect(await until("Not in staging until it has a branch of its own"), "and emptying the field undoes that");
+  // Environments: one made with another's variables, and deleted.
+  await ev(`(async()=>{await api("PUT","/services/${repoSvc}/variables?environment=staging",{set:{COPIED:"yes"}});location.hash='#/p/'+(await api("GET","/projects"))[0].id})()`);
+  expect(await until("with the variables of staging"), "the project page can add an environment");
+  await ev("(() => { const i = document.querySelector('[aria-label=\"New environment name\"]'); i.value = 'trial'; i.form.requestSubmit(); })()");
+  expect(await until("with the variables of trial") && (await ev(`api("GET","/services/${repoSvc}/variables?environment=trial").then((v) => v.COPIED)`)) === "yes", "which starts with the other one's variables");
+  const press = "[...document.querySelectorAll('button')].find((b) => b.textContent === 'Delete environment')";
+  await ev(`window.confirm = () => false; ${press}.click()`); await sleep(300);
+  expect(await ev("envName === 'trial'"), "deleting it asks first");
+  await ev(`window.confirm = () => true; ${press}.click()`);
+  expect(await until("with the variables of production") && !(await ev("[...document.querySelectorAll('select option')].map((o) => o.value).join()")).includes("trial"), "and then it is gone, and production is shown");
+  expect(!(await ev(`!!${press}`)), "production itself cannot be deleted there");
   await ev("envName='production'");
   expect(problems.length === 0, "no script errors" + (problems.length ? ": " + problems.join("; ") : ""));
   ws.close();

@@ -131,7 +131,7 @@ freeway backup [schedule "0 3 * * *" --keep N | unschedule | list | restore ID |
 freeway activity [--all] [--limit N]   who did what, newest first
 freeway alerts [set URL | remove | test | limits]   where failures are reported, and from where on high use is
 freeway domain [host] [--remove]   show addresses, attach or detach a custom domain
-freeway environment [name]         list environments, or switch (creates it if new)
+freeway environment [name [--from ENV | --delete --yes]]   list environments, or switch (creates it if new; --from starts it with ENV's variables; --delete removes it with its data)
 freeway token list|create|revoke   manage API tokens (a new token is shown once); --role deploy for CI (look, deploy, roll back), --role read to look only; neither reads variables; --project P limits a token to one project; --expires 30d ends it by itself; the list says when each was last used
 freeway branch [NAME | --remove]   which branch each environment is built from and follows
 freeway webhook [--remove]         address and secret for deploys on push

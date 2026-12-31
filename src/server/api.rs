@@ -298,6 +298,7 @@ fn act_of(st: &AppState, method: &axum::http::Method, uri: &axum::http::Uri) -> 
                 }
                 ("DELETE", ["tokens", _]) => "revoked the token",
                 ("DELETE", ["projects", _]) => "deleted the project",
+                ("DELETE", ["projects", _, "environments", _]) => "deleted the environment",
                 ("PUT", ["projects", _, "variables"]) => "changed the shared variables",
                 ("PUT", ["projects", _, "alerts"]) => "set where alerts go",
                 ("DELETE", ["projects", _, "alerts"]) => "turned alerts off",
@@ -316,6 +317,7 @@ fn act_of(st: &AppState, method: &axum::http::Method, uri: &axum::http::Uri) -> 
                 what = format!("{what} {}", token.name);
             }
         }
+        (["projects", _, "environments", name], _) => what = format!("{what} {name}"),
         (_, Some(svc)) if of_service => what = format!("{what} {}", svc.name),
         _ => {}
     }
@@ -676,6 +678,17 @@ pub(super) fn start_deployment(
     let dep = st
         .db
         .create_deployment(&svc.id, &env.id, source, artifact)?;
+    // Looked at once it is in the list: whoever deletes says so first and then
+    // reads the list, so one of the two always sees the other. Otherwise an
+    // app started now would run on with nothing left to stop it.
+    if st.is_leaving(&svc.id) || st.is_leaving(&env.id) {
+        let why = "the service or its environment is being deleted";
+        let _ = st.db.set_status(&dep.id, "failed", Some(why));
+        if let Some(part) = &upload {
+            let _ = std::fs::remove_file(part);
+        }
+        return Err(ApiError(StatusCode::CONFLICT, why.into()));
+    }
     let tarball = match upload {
         Some(part) => {
             let path = part.with_file_name(format!("{}.tgz", dep.id));
@@ -841,14 +854,107 @@ async fn delete_project(State(st): St, Path(key): Path<String>) -> Res<Value> {
     Ok(Json(json!({ "deleted": proj.name })))
 }
 
+#[derive(Deserialize)]
+struct NewEnvironment {
+    name: String,
+    /// The environment whose variables it starts with; none when left out.
+    from: Option<String>,
+}
+
 async fn create_environment(
     State(st): St,
     Path(key): Path<String>,
-    Json(input): Json<NameInput>,
+    Json(input): Json<NewEnvironment>,
 ) -> Res<Environment> {
     let proj = project(&st, &key)?;
     validate::name(&input.name).map_err(bad)?;
-    Ok(Json(st.db.create_environment(&proj.id, &input.name)?))
+    let from = match input.from {
+        Some(_) => Some(environment(
+            &st,
+            &proj.id,
+            &EnvQuery {
+                environment: input.from,
+            },
+        )?),
+        None => None,
+    };
+    let env = st.db.create_environment(&proj.id, &input.name)?;
+    if let Some(from) = from {
+        let copied = copy_shared_variables(&st, &from.id, &env.id).and_then(|()| {
+            st.db
+                .services(&proj.id)?
+                .iter()
+                .try_for_each(|svc| copy_variables(&st, &svc.id, &from.id, &env.id))
+        });
+        // All of them or no environment at all.
+        if let Err(e) = copied {
+            st.db.delete_environment(&env.id)?;
+            return Err(e);
+        }
+    }
+    Ok(Json(env))
+}
+
+fn copy_shared_variables(st: &AppState, from: &str, to: &str) -> Result<(), ApiError> {
+    let copy = VariablesUpdate {
+        set: st.db.shared_variables(from)?,
+        ..Default::default()
+    };
+    Ok(st.db.update_shared_variables(to, &copy)?)
+}
+
+fn copy_variables(st: &AppState, service_id: &str, from: &str, to: &str) -> Result<(), ApiError> {
+    let copy = VariablesUpdate {
+        set: st.db.variables(service_id, from)?,
+        ..Default::default()
+    };
+    Ok(st.db.update_variables(service_id, to, &copy)?)
+}
+
+/// Stop everything in an environment and remove it with its data.
+async fn delete_environment(
+    State(st): St,
+    Path((key, name)): Path<(String, String)>,
+) -> Res<Value> {
+    let proj = project(&st, &key)?;
+    let named = EnvQuery {
+        environment: Some(name),
+    };
+    let env = environment(&st, &proj.id, &named)?;
+    if env.name == "production" {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "production is where commands go when no environment is named, so it only goes with the whole project".into(),
+        ));
+    }
+    // Held until it is gone, so that nothing is deployed to it meanwhile.
+    let _leaving = st.leaving(&env.id);
+    for svc in st.db.services(&proj.id)? {
+        remove_from_environment(&st, &svc.id, &env).await?;
+    }
+    drop_environment(&st, &env)?;
+    Ok(Json(json!({ "deleted": env.name })))
+}
+
+/// Remove an environment that has nothing running in it any more.
+fn drop_environment(st: &Arc<AppState>, env: &Environment) -> Result<(), ApiError> {
+    st.db.delete_environment(&env.id)?;
+    st.rebuild_routes();
+    let (st, env) = (st.clone(), env.clone());
+    tokio::spawn(async move {
+        let network = runtime::network_name(&env.project_id, &env.name);
+        // The containers are removed in the background too, and a network
+        // still in use is refused: asked for now, and once more when they have
+        // surely gone. Not if an environment of that name was made again.
+        for wait in [0, 3, 12] {
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            if !matches!(st.db.environment(&env.project_id, &env.name), Ok(None)) {
+                return;
+            }
+            st.runtime.remove("network", vec![network.clone()]).await;
+        }
+    });
+    Ok(())
 }
 
 // Services.
@@ -1646,21 +1752,13 @@ pub(super) async fn preview_event(
                         .find(|e| e.name == "production")
                         .or(envs.first());
                     if let Some(from) = from {
-                        let copy = VariablesUpdate {
-                            set: st.db.shared_variables(&from.id)?,
-                            ..Default::default()
-                        };
-                        st.db.update_shared_variables(&env.id, &copy)?;
+                        copy_shared_variables(st, &from.id, &env.id)?;
                     }
                     let with_variables = |id: &str| -> Result<(), ApiError> {
-                        if let Some(from) = from {
-                            let copy = VariablesUpdate {
-                                set: st.db.variables(id, &from.id)?,
-                                ..Default::default()
-                            };
-                            st.db.update_variables(id, &env.id, &copy)?;
+                        match from {
+                            Some(from) => copy_variables(st, id, &from.id, &env.id),
+                            None => Ok(()),
                         }
-                        Ok(())
                     };
                     with_variables(&svc.id)?;
                     // What the app talks to comes along: the project's
@@ -1697,27 +1795,16 @@ pub(super) async fn preview_event(
             if st.db.preview_branch(&svc.id, &env.id)?.is_none() {
                 return ignored("there is no preview of this pull request");
             }
-            remove_from_preview(st, &svc.id, &env).await?;
+            let _leaving = st.leaving(&env.id);
+            remove_from_environment(st, &svc.id, &env).await?;
             // With no other app previewed here, what came along goes too,
             // and then the environment itself.
             let rest = st.db.previews_in(&env.id)?;
             if rest.iter().all(|(_, branch)| branch.is_empty()) {
                 for (id, _) in rest {
-                    remove_from_preview(st, &id, &env).await?;
+                    remove_from_environment(st, &id, &env).await?;
                 }
-                st.db.delete_environment(&env.id)?;
-                // The environment's own network has nothing on it now.
-                let network = runtime::network_name(&svc.project_id, &env.name);
-                let st = st.clone();
-                tokio::spawn(async move {
-                    // The containers are removed in the background too, and a
-                    // network still in use is refused: asked for now, and
-                    // once more when they have surely gone.
-                    for wait in [0, 3, 12] {
-                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                        st.runtime.remove("network", vec![network.clone()]).await;
-                    }
-                });
+                drop_environment(st, &env)?;
             }
             st.rebuild_routes();
             Ok(json!({ "removed": name }))
@@ -1726,14 +1813,14 @@ pub(super) async fn preview_event(
     }
 }
 
-/// Take one service out of a preview: stop it there and remove its
-/// deployments, files, variables and data in that environment.
-async fn remove_from_preview(
+/// Take one service out of an environment: stop it there and remove its
+/// deployments, files, variables and data in it. The caller marks the
+/// environment as leaving first.
+async fn remove_from_environment(
     st: &Arc<AppState>,
     service_id: &str,
     env: &Environment,
 ) -> Result<(), ApiError> {
-    let _leaving = st.leaving(&env.id);
     deploy::stop_in_flight_in(st, service_id, &env.id).await;
     deploy::stop_service(st, service_id, Some(&env.id)).await;
     let ids = st.db.deployment_ids_in(service_id, &env.id)?;
@@ -1741,7 +1828,7 @@ async fn remove_from_preview(
     backup::remove_all_in(st, service_id, &env.id);
     st.db.forget_service_in(service_id, &env.id)?;
     st.db.remove_preview(service_id, &env.id)?;
-    // A preview's data is its own and goes with it.
+    // An environment's data is its own and goes with it.
     let _ = std::fs::remove_dir_all(
         st.cfg
             .data_dir
@@ -2279,6 +2366,10 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{id}", get(get_project).delete(delete_project))
         .route("/projects/{id}/environments", post(create_environment))
+        .route(
+            "/projects/{id}/environments/{name}",
+            delete(delete_environment),
+        )
         .route("/projects/{id}/services", post(create_service))
         .route(
             "/projects/{id}/variables",
@@ -3135,6 +3226,27 @@ mod tests {
         assert_eq!((&*last[0].what, &*last[1].what), ("broke", "hung up"));
     }
 
+    #[tokio::test]
+    async fn nothing_is_deployed_to_what_is_being_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = testing::state(dir.path());
+        let proj = st.db.create_project("shop").unwrap();
+        let env = st.db.create_environment(&proj.id, "trial").unwrap();
+        let web = testing::service(&st, &proj.id, "web");
+        for id in [&env.id, &web.id] {
+            let part = dir.path().join("up.part");
+            std::fs::write(&part, "x").unwrap();
+            let leaving = st.leaving(id);
+            let refused = start_deployment(&st, &web, &env, "upload", None, Some(part.clone()));
+            assert_eq!(refused.unwrap_err().0, StatusCode::CONFLICT);
+            assert!(!part.exists(), "the upload is not kept");
+            drop(leaving);
+        }
+        let all = st.db.deployments(&web.id, &env.id, 9).unwrap();
+        assert!(all.len() == 2 && all.iter().all(|d| d.status == "failed"));
+        assert!(start_deployment(&st, &web, &env, "upload", None, None).is_ok());
+    }
+
     #[test]
     fn everything_that_changes_something_has_words_for_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -3172,7 +3284,10 @@ mod tests {
                 "backups" => &backup,
                 _ => "shop",
             };
-            let path = path.replace("{id}", item).replace("{session}", "x");
+            let path = path
+                .replace("{id}", item)
+                .replace("{session}", "x")
+                .replace("{name}", "staging");
             for method in ["post", "put", "patch", "delete"] {
                 let called = [format!("{method}("), format!("{method}::{method}(")];
                 if !called.iter().any(|c| route.contains(c.as_str())) || path.starts_with("/shells")
