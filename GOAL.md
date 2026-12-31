@@ -75,7 +75,7 @@ From my knowledge of Railway, not checked against its current documentation. "Ye
 |---|---|
 | Deploy a folder from the CLI | Yes |
 | Dockerfile builds; automatic builds for Node, Python, Go, PHP, static, Java, Ruby, Deno, Rust, Elixir, shell scripts | Yes: all of them; the version is the one the app asks for |
-| Variables, shared variables, references between services, encrypted at rest | Yes; a reference inside a value that was itself referred to is not followed |
+| Variables, shared variables, references between services, encrypted at rest | Yes: `${{service.KEY}}`, `${{shared.KEY}}` and its own `${{KEY}}`, also inside one another. A change reaches a service on its next deploy; `config apply` deploys those that name a changed shared variable directly |
 | Environments | Yes |
 | Volumes | Yes, with backups made by hand or on a schedule (docker runtime) |
 | Health checks, restart on crash | Yes |

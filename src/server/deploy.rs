@@ -344,7 +344,7 @@ async fn clone_repo(
 }
 
 /// The environment a deployment runs with: variables freeway provides, then the
-/// service's own, with `${{service.KEY}}` and `${{shared.KEY}}` resolved.
+/// service's own, with `${{service.KEY}}`, `${{shared.KEY}}` and `${{KEY}}` resolved.
 pub fn resolve_env(
     st: &AppState,
     svc: &Service,
@@ -362,8 +362,12 @@ pub fn resolve_env(
             return shared.get(key).filter(|_| service == SHARED).cloned();
         };
         match key {
-            "FREEWAY_PRIVATE_DOMAIN" => Some(other.name.clone()),
-            "FREEWAY_PUBLIC_DOMAIN" => Some(st.default_host(other, proj, env)),
+            // Railway's names too, so that a value brought from there works.
+            "FREEWAY_PRIVATE_DOMAIN" | "RAILWAY_PRIVATE_DOMAIN" => Some(other.name.clone()),
+            "FREEWAY_PUBLIC_DOMAIN" | "RAILWAY_PUBLIC_DOMAIN" => {
+                Some(st.default_host(other, proj, env))
+            }
+            "PORT" if other.id == svc.id => Some(port.to_string()),
             _ => st.db.variables(&other.id, &env.id).ok()?.get(key).cloned(),
         }
     };
@@ -383,7 +387,7 @@ pub fn resolve_env(
         .variables(&svc.id, &env.id)
         .map_err(|e| format!("this service's variables could not be read: {e}"))?;
     for (k, v) in own {
-        out.insert(k, vars::interpolate(&v, &lookup));
+        out.insert(k, vars::interpolate(&v, &svc.name, &lookup));
     }
     // Last, so the app always listens where freeway will look for it.
     out.insert("PORT".to_string(), port.to_string());
@@ -2824,6 +2828,10 @@ mod tests {
             set: [
                 ("A".to_string(), "<${{shared.API_KEY}}>".to_string()),
                 (
+                    "C".to_string(),
+                    "${{A}} ${{RAILWAY_PRIVATE_DOMAIN}}:${{PORT}}".to_string(),
+                ),
+                (
                     "B".to_string(),
                     "${{shared.NONE}}${{none.API_KEY}}".to_string(),
                 ),
@@ -2838,6 +2846,7 @@ mod tests {
         let value = |key: &str| env.iter().find(|(k, _)| k == key).unwrap().1.clone();
         assert_eq!(value("A"), "<k-123>", "shared variables come along");
         assert_eq!(value("B"), "${{shared.NONE}}${{none.API_KEY}}");
+        assert_eq!(value("C"), "<k-123> web:1");
         // The cache comes along, with its variables; the other app, which
         // has a repository and requests of its own, does not.
         assert_eq!(
