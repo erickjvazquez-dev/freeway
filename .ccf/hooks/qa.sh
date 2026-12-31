@@ -57,14 +57,20 @@ fails=0
 
 # The server's input is a pipe this script holds open. Closing it asks the
 # server to stop by itself, which also lets a coverage build write its results.
-exec 9> >("$FREEWAY" server --data-dir "$WORK/data" --api-addr 127.0.0.1:18478 --proxy-addr 127.0.0.1:$PROXY \
-  --runtime docker --health-timeout 180 --stop-on-stdin-close >"$WORK/server.log" 2>&1)
-SERVER=$!
+start_server() {
+  exec 9> >("$FREEWAY" server --data-dir "$WORK/data" --api-addr 127.0.0.1:18478 --proxy-addr 127.0.0.1:$PROXY \
+    --runtime docker --health-timeout 180 --stop-on-stdin-close >>"$WORK/server.log" 2>&1)
+  SERVER=$!
+}
+stop_server() {
+  exec 9>&-
+  for _ in $(seq 1 100); do kill -0 "$SERVER" 2>/dev/null || break; sleep 0.2; done
+}
+start_server
 
 cleanup() {
   (cd "$WORK/site" 2>/dev/null && "$FREEWAY" delete --project --yes >/dev/null 2>&1)
-  exec 9>&-
-  for _ in $(seq 1 100); do kill -0 "$SERVER" 2>/dev/null || break; sleep 0.2; done
+  stop_server
   # A server that has to be killed writes no coverage data, so say so.
   kill -0 "$SERVER" 2>/dev/null && echo "QA: note — the server did not stop by itself within 20 s and was killed"
   kill "$SERVER" 2>/dev/null
@@ -146,7 +152,7 @@ check "redeploy replaces the old version" site.qa.localhost / "static two"
 mkdir -p "$WORK/php/vendor"
 echo '<?php echo "php ", $_SERVER["REQUEST_URI"];' >"$WORK/php/index.php"
 for f in .env vendor/x.php page.txt; do echo secret >"$WORK/php/$f"; done
-(cd "$WORK/php" && "$FREEWAY" link qa >/dev/null && "$FREEWAY" add phpapp >/dev/null && "$FREEWAY" link qa phpapp >/dev/null && "$FREEWAY" up >"$WORK/php.log" 2>&1) &
+(cd "$WORK/php" && "$FREEWAY" link qa >/dev/null && "$FREEWAY" add phpapp >/dev/null && "$FREEWAY" link qa phpapp >/dev/null && "$FREEWAY" up >"$WORK/php.log" 2>&1) 9>&- &
 php=$!
 echo "QA: a Dockerfile in another place"
 mkdir -p "$WORK/mono/apps/one/docker"
@@ -255,7 +261,7 @@ backup="$(sed -n 's/^Uploaded as backup \([0-9a-f]*\).*/\1/p' <<<"$said")"
 (cd "$WORK/store" && mkdir -p etc && echo x >etc/passwd && tar -czf bad.tar.gz etc)
 said="$(cd "$WORK/store" && "$FREEWAY" backup upload bad.tar.gz 2>&1)"
 grep -q "not a backup made by freeway" <<<"$said" && echo "  ok   any other archive is refused" || { echo "  FAIL a foreign archive: $said"; fails=$((fails + 1)); }
-(cd "$WORK/store" && "$FREEWAY" set --start 'exit 7' >/dev/null && "$FREEWAY" deploy >"$WORK/store3.log" 2>&1; echo $? >"$WORK/store3.exit") &
+(cd "$WORK/store" && "$FREEWAY" set --start 'exit 7' >/dev/null && "$FREEWAY" deploy >"$WORK/store3.log" 2>&1; echo $? >"$WORK/store3.exit") 9>&- &
 broken=$!
 
 # An app that exits every 4 s. It is given its time to crash while the checks
@@ -289,8 +295,11 @@ check "node app sees its variable" api.qa.localhost / "greeting=hola"
 check "reference to another service resolves" api.qa.localhost / "redis=redis://default:"
 check "a value of several lines arrives whole" api.qa.localhost / "lines=3"
 check "spaces, quotes and # arrive as typed" api.qa.localhost / 'spaced=[ "two  spaces" # kept ]'
-api_container="$(docker ps --filter "network=$net" --filter network-alias=api --format '{{.Names}}' | head -1)"
-[ -z "$api_container" ] && api_container="$(docker ps --filter "network=$net" --format '{{.Names}} {{.Image}}' | while read -r n i; do docker inspect "$n" --format '{{.HostConfig.Memory}}' | grep -qx 100663296 && echo "$n"; done | head -1)"
+find_api() {
+  # The one with the api's memory limit: the engine cannot filter by alias.
+  api_container="$(docker ps --filter "network=$net" --format '{{.Names}} {{.Image}}' | while read -r n i; do docker inspect "$n" --format '{{.HostConfig.Memory}}' | grep -qx 100663296 && echo "$n"; done | head -1)"
+}
+find_api
 limits="$(docker inspect "$api_container" --format '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}' 2>/dev/null)"
 [ "$limits" = "100663296 500000000" ] && echo "  ok   the memory and processor limits are on the container" || { echo "  FAIL limits on the container: '$limits', wanted '100663296 500000000'"; fails=$((fails + 1)); }
 stats="$(cd "$WORK/api" && "$FREEWAY" stats 2>&1)"
@@ -437,7 +446,7 @@ done
 # Waited for by name: a bare wait would also wait for the server.
 pids=""
 for i in 1 2 3 4 5 6; do
-  curl -s -o /dev/null --max-time 60 -w '%{http_code}' -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" >"$WORK/wake$i.code" &
+  curl -s -o /dev/null --max-time 60 -w '%{http_code}' -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" >"$WORK/wake$i.code" 9>&- &
   pids="$pids $!"
 done
 wait $pids
@@ -529,7 +538,7 @@ echo "QA: a request in progress during a deploy"
 # Where a deploy takes longer than the short request, a long one is tried. The
 # old version is given 30 seconds to finish.
 for secs in 8 25; do
-  curl -s --max-time 60 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/slow/$secs" >"$WORK/slow.txt" & slow=$!
+  curl -s --max-time 60 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/slow/$secs" >"$WORK/slow.txt" 9>&- & slow=$!
   sleep 0.5
   (cd "$WORK/api" && "$FREEWAY" deploy >"$WORK/slow.log" 2>&1) || { fails=$((fails + 1)); tail -5 "$WORK/slow.log"; }
   kill -0 "$slow" 2>/dev/null && break
@@ -537,6 +546,23 @@ done
 kill -0 "$slow" 2>/dev/null && echo "  ok   the new version is live while the old one still answers" || { echo "  FAIL the request ended before the deploy did, so this shows nothing"; fails=$((fails + 1)); }
 wait "$slow"
 grep -q "slow answer" "$WORK/slow.txt" && echo "  ok   and the old one finishes its answer" || { echo "  FAIL the request got: $(head -c 200 "$WORK/slow.txt")"; fails=$((fails + 1)); }
+
+echo "QA: the server stops and starts again"
+# What an app says meanwhile belongs in its log, once.
+find_api
+boots="$(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null | grep -c "^boot ")"
+api_port="$(docker port "$api_container" | sed -n 's/.*127.0.0.1:\([0-9]*\)$/\1/p' | head -1)"
+stop_server
+kill -0 "$SERVER" 2>/dev/null && { echo "  FAIL the server did not stop within 20 s"; fails=$((fails + 1)); } || echo "  ok   the server stops while its containers run"
+curl -s -o /dev/null --max-time 3 "http://127.0.0.1:$PROXY/" && { echo "  FAIL something still answers for the server"; fails=$((fails + 1)); }
+curl -s --max-time 10 "http://127.0.0.1:$api_port/crash" >/dev/null
+for _ in $(seq 1 60); do sleep 0.5; curl -s --max-time 5 "http://127.0.0.1:$api_port/health" | grep -q "^ok$" && break; done
+start_server
+for _ in $(seq 1 60); do curl -s --max-time 5 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/health" | grep -q "^ok$" && break; sleep 0.5; done
+check "the app is served by the new server" api.qa.localhost / "greeting=hola"
+sleep 3
+said="$(cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null)"
+[ "$(grep -c "^boot " <<<"$said") $(grep -c "^crashing on request" <<<"$said")" = "$((boots + 1)) 1" ] && echo "  ok   what the app said while the server was down is in the logs, once" || { echo "  FAIL wanted $((boots + 1)) boots and 1 crash in the logs:"; echo "$said" | tail -12; fails=$((fails + 1)); }
 
 remember
 kinds="$(mine -a | cut -d' ' -f1 | sort -u | tr '\n' ' ')"

@@ -567,7 +567,7 @@ fn main() {
     let result = match args.cmd {
         Cmd::Server(a) if a.print_unit => print_unit(a),
         Cmd::Server(a) => runtime().and_then(|rt| {
-            rt.block_on(server::run(server::Config {
+            let ran = rt.block_on(server::run(server::Config {
                 data_dir: a.data_dir.unwrap_or_else(cli::default_data_dir),
                 api_addr: a.api_addr,
                 api_domain: a.api_domain.map(|name| name.to_ascii_lowercase()),
@@ -589,7 +589,10 @@ fn main() {
                 acme_ca_file: a.acme_ca_file,
                 trusted_proxies: a.trusted_proxy,
                 stop_on_stdin_close: a.stop_on_stdin_close,
-            }))
+            }));
+            // Not for ever: a read from another program cannot be called off.
+            rt.shutdown_timeout(std::time::Duration::from_secs(3));
+            ran
         }),
         Cmd::StaticServe { dir } => runtime().and_then(|rt| rt.block_on(staticserve::serve(dir))),
         Cmd::Supervise {

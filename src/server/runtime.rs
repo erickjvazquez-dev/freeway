@@ -605,7 +605,7 @@ impl Runtime {
             let mut since = match from {
                 OutputFrom::Start => None,
                 OutputFrom::LastStop => stopped.clone().or_else(|| Some(now_stamp())),
-                OutputFrom::Now => Some(now_stamp()),
+                OutputFrom::Time(at) => Some(stamp(at)),
             };
             loop {
                 let mut follow = Command::new(&cli);
@@ -615,6 +615,9 @@ impl Runtime {
                 }
                 follow.arg(&name);
                 piped(&mut follow);
+                // It ends with this server. Left alone it runs for as long as
+                // the container does, and on Windows the server waited for it.
+                follow.kill_on_drop(true);
                 let Ok(mut child) = follow.spawn() else {
                     return;
                 };
@@ -1729,7 +1732,15 @@ pub enum OutputFrom {
     Start,
     /// What it said since it last stopped: it was started again.
     LastStop,
-    Now,
+    /// What it said after this moment.
+    Time(std::time::SystemTime),
+}
+
+/// From where an app's output is missing in its log, for a server that has
+/// just started: the last thing the one before it wrote there.
+pub fn missing_from(log: &Path) -> OutputFrom {
+    let written = std::fs::metadata(log).and_then(|m| m.modified());
+    OutputFrom::Time(written.unwrap_or_else(|_| std::time::SystemTime::now()))
 }
 
 /// When a container last stopped, by the engine's own clock.
@@ -1752,12 +1763,14 @@ fn stop_stamp(said: &str) -> Option<String> {
     (usable && !said.starts_with("0001")).then(|| said.to_string())
 }
 
-/// The time now, in the form the engine's `logs --since` takes.
 fn now_stamp() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{}.{:09}", now.as_secs(), now.subsec_nanos())
+    stamp(std::time::SystemTime::now())
+}
+
+/// A moment, in the form the engine's `logs --since` takes.
+fn stamp(at: std::time::SystemTime) -> String {
+    let at = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{}.{:09}", at.as_secs(), at.subsec_nanos())
 }
 
 /// True if a container exists, is not running, and is not about to be
@@ -1816,6 +1829,23 @@ async fn end(mut proc: Proc) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_server_asks_for_what_came_after_the_last_line_in_the_log() {
+        let at = std::time::UNIX_EPOCH + Duration::new(1_798_694_751, 5_000_000);
+        assert_eq!(stamp(at), "1798694751.005000000");
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("a.log");
+        std::fs::write(&log, "last line\n").unwrap();
+        let file = std::fs::File::options().write(true).open(&log).unwrap();
+        file.set_modified(at).unwrap();
+        drop(file);
+        assert!(matches!(missing_from(&log), OutputFrom::Time(t) if t == at));
+        // No log: nothing from before is asked for.
+        let before = std::time::SystemTime::now();
+        let none = missing_from(&dir.path().join("none.log"));
+        assert!(matches!(none, OutputFrom::Time(t) if t >= before));
+    }
 
     #[test]
     fn the_time_of_a_stop_is_used_only_if_the_engine_understands_it() {

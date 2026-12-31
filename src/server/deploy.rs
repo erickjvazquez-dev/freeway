@@ -5,7 +5,7 @@
 //! same data open, and is started again if the new one never is healthy.
 
 use super::{
-    runtime::{logline, same_run, Launch, OutputFrom},
+    runtime::{logline, missing_from, same_run, Launch},
     AppState,
 };
 use crate::{
@@ -1696,15 +1696,10 @@ pub async fn reconcile(st: &Arc<AppState>) {
             let copies = st.db.copies(&dep.id).unwrap_or_default();
             let skip = usize::from(first_is_out(&dep, &copies));
             let mut up = false;
+            // Asked once, before anything is written to it: the copies share it.
+            let from = missing_from(&st.log_path(&dep.id));
             for (i, id) in copy_ids(st, &dep.id).iter().enumerate().skip(skip) {
-                let from = if st.runtime.is_running(id).await {
-                    Some(OutputFrom::Now)
-                } else if st.runtime.restart_existing(id).await {
-                    Some(OutputFrom::LastStop)
-                } else {
-                    None
-                };
-                if let Some(from) = from {
+                if st.runtime.is_running(id).await || st.runtime.restart_existing(id).await {
                     // The copy of its output into the log ended with the old server.
                     st.runtime.follow_container(id, &st.log_path(&dep.id), from);
                     up |= i == skip;
