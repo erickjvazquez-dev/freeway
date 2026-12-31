@@ -74,7 +74,7 @@ From my knowledge of Railway, not checked against its current documentation. "Ye
 | Railway has | Freeway |
 |---|---|
 | Deploy a folder from the CLI | Yes |
-| Dockerfile builds; automatic builds for Node, Python, Go, Rust, static | Yes (fewer languages detected) |
+| Dockerfile builds; automatic builds for Node, Python, Go, PHP, static, Java, Ruby, Deno, Rust, Elixir, shell scripts | Partly: not PHP, Java, Elixir or shell scripts; the version is the one the app asks for |
 | Variables, references between services, encrypted at rest | Yes |
 | Environments | Yes |
 | Volumes | Yes, with backups made by hand or on a schedule (docker runtime) |
@@ -120,6 +120,8 @@ Order of work toward parity: automatic HTTPS, deploy on git push, watch paths an
 - [x] `freeway add db --image redis:7` waited two minutes and failed: without `--port` the app was expected on 8080. The port the image names is now used when there is exactly one; with several the log lists them.
 - [x] Images that declare a volume of their own left an unnamed one behind on every deploy. With a volume set on the service, or when the service is deleted, they now go with the container. A service with no volume keeps them, as they may hold the only copy of its data, and its deploy log says that the data is lost to the next deploy and how to keep it (it said so only for apps built from a Dockerfile). Those of earlier deploys stay when such a service is deleted.
 - [x] File storage: an `s3` template with VersityGW. Not minio: its images were withdrawn and its project archived (checked 2026-12-30). What was looked at before choosing is in docs/quality.md. The version is pinned; look for a newer one now and then.
+- [x] LANG-1 The language version was fixed whatever an app asked for. A Go app whose go.mod says 1.26 could not be built at all (golang:1.23: "go.mod requires go >= 1.26"). The version is now read from the app's own files, only as numbers. Ruby and Deno apps are recognised as well. Built and answering on Docker (2026-12-30): Go 1.26 asked, Node `>=20 <23`, Node 26, Python >=3.14, Ruby 3.3.6 with puma, rackup, Deno with an npm package, and a new Rails app; the container QA keeps the Deno one. Apps that name no version move from Node 22 to 24, Python 3.12 to 3.13 and Go 1.23 to 1.27.
+- [ ] LANG-2 PHP, Java, Elixir and shell scripts, which Railway recognises.
 - [x] CMD-1 A start command, and one-off commands, were given to the image's entry point as arguments, so an image whose entry point is a program ignored them or failed. They take its place now, as on Railway.
 - [x] Roles: read-only and deploy-only tokens (`freeway token create NAME --role read|deploy`). The check is one function over method and path that refuses what it does not know; the last token that may do everything cannot be revoked.
 - [x] Tokens scoped to one project: `freeway token create NAME --project P [--role R]`. Such a token sees and changes only that project, cannot make projects or manage tokens, and goes when the project is deleted. Paths with percent-encoding are refused to every limited token, so a name cannot read one way to the check and another way to the handler.

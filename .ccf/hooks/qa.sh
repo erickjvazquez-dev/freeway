@@ -138,6 +138,15 @@ echo "static two" >"$WORK/site/index.html"
 (cd "$WORK/site" && "$FREEWAY" up >"$WORK/up2.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up2.log"; }
 check "redeploy replaces the old version" site.qa.localhost / "static two"
 
+echo "QA: a deno app"
+mkdir -p "$WORK/deno"
+echo '{"imports":{"ms":"npm:ms@2.1.3"}}' >"$WORK/deno/deno.json"
+echo 'import ms from "ms"; Deno.serve({ port: +Deno.env.get("PORT")! }, () => new Response("deno " + ms(60000)));' >"$WORK/deno/main.ts"
+(cd "$WORK/deno" && "$FREEWAY" link qa >/dev/null && "$FREEWAY" add denoapp >/dev/null && "$FREEWAY" link qa denoapp >/dev/null \
+  && "$FREEWAY" up >"$WORK/deno.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/deno.log"; }
+said="$(curl -s -m 20 -H "Host: denoapp.qa.localhost" "http://127.0.0.1:$PROXY/")"
+[ "$said" = "deno 1m" ] && echo "  ok   a deno app is built with its package and answers" || { echo "  FAIL deno said: $said"; fails=$((fails + 1)); }
+(cd "$WORK/deno" && "$FREEWAY" delete --yes >/dev/null 2>&1)
 echo "QA: redis template"
 (cd "$WORK/site" && "$FREEWAY" add cache --template redis >"$WORK/redis.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/redis.log"; }
 said="$(cd "$WORK/site" && "$FREEWAY" -s cache run -- redis-cli -h cache ping 2>&1)"
