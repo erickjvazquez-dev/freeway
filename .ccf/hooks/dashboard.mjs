@@ -183,11 +183,22 @@ try {
     for (let i = 0; i < 30 && (await buttons()).includes("aaaaaaaaaaaa"); i++) await sleep(100);
     expect(!(await buttons()).includes("aaaaaaaaaaaa") && !existsSync(`${scratch}/data/backups/${svc}/aaaaaaaaaaaa.tar.gz`), "a deleted one is gone from the list and the disk");
     problems.length = 0;
+    db.prepare("INSERT INTO backups(id,service_id,environment_id,kind,state,size,created_at) VALUES('dddddddddddd',?,?,'by hand','running',0,?)").run(svc, env, now);
     await ev("document.querySelector('#backups .btn').click()");
     let said = "";
     for (let i = 0; i < 30 && !said; i++) { await sleep(100); said = await ev("document.querySelector('#error').textContent"); }
-    expect(said.includes("docker runtime"), "a refusal is shown in the server's words");
+    expect(said.includes("still going on"), "a refusal is shown in the server's words");
     problems.length = 0; // The refusal is logged by the browser as a failed request.
+    db.prepare("DELETE FROM backups WHERE id='dddddddddddd'").run();
+    const volume = `${scratch}/data/volumes/${svc}-production`;
+    mkdirSync(volume, { recursive: true }); writeFileSync(`${volume}/note.txt`, "kept");
+    await ev("route()"); await sleep(300);
+    await ev("document.querySelector('#backups .btn').click()");
+    let made;
+    for (let i = 0; i < 100 && made?.state !== "ready"; i++) { await sleep(100); made = db.prepare("SELECT id, state FROM backups WHERE id NOT IN ('bbbbbbbbbbbb','cccccccccccc')").get(); }
+    expect(made?.state === "ready" && existsSync(`${scratch}/data/backups/${svc}/${made.id}.tar.gz`), "a backup asked for here is made");
+    for (let i = 0; i < 50 && !(await buttons()).includes("Restore " + made?.id); i++) await sleep(100);
+    expect((await buttons()).includes("Restore " + made?.id), "and is listed when it is ready, without reloading");
     db.prepare("INSERT INTO backup_schedules(service_id,environment_id,schedule,keep,last_run) VALUES(?,?,?,?,?)").run(svc, env, "0 3 * * *", 7, now);
     db.close();
     await ev("route()");
