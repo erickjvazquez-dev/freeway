@@ -129,6 +129,10 @@ JS
 echo "QA: static site"
 (cd "$WORK/site" && "$FREEWAY" init qa >/dev/null && "$FREEWAY" up >"$WORK/up1.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/up1.log"; }
 check "static site is served" site.qa.localhost / "static one"
+# This project's own network. Checks that look for a container by what it is
+# called there look only here: another run, or a real app, can have one too.
+net="freeway-$(sed -n 's/.*"project": *"\([0-9a-f]*\)".*/\1/p' "$WORK/site/.freeway.json" | head -1)-production"
+docker network inspect "$net" >/dev/null 2>&1 || { echo "  FAIL no network named $net"; fails=$((fails + 1)); }
 if curl -s --max-time 10 -H "Host: site.qa.localhost" "http://127.0.0.1:$PROXY/.env" | grep -q "do-not-serve"; then
   echo "  FAIL a hidden file was served from the container"; fails=$((fails + 1))
 else
@@ -159,6 +163,27 @@ said="$(cd "$WORK/site" && "$FREEWAY" -s cache run -- redis-cli -h cache ping 2>
 grep -q NOAUTH <<<"$said" && echo "  ok   redis refuses a client without the password" || { echo "  FAIL redis without the password said: $said"; fails=$((fails + 1)); }
 said="$(cd "$WORK/site" && "$FREEWAY" -s cache run -- 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli -h cache ping' 2>&1)"
 grep -q PONG <<<"$said" && echo "  ok   and answers one that has it" || { echo "  FAIL redis with the password said: $said"; fails=$((fails + 1)); }
+echo "QA: a project from a file"
+mkdir -p "$WORK/file"
+cat >"$WORK/file/freeway.toml" <<'TOML'
+[services.store]
+image = "redis:7-alpine"
+start = 'exec redis-server --requirepass "$PW"'
+port = 6379
+volume = "/data"
+memory = 128
+variables = { PW = { generate = true } }
+[services.front]
+image = "busybox:1.36"
+start = 'mkdir -p /www && printf "AUTH %s\r\nECHO it-works\r\nQUIT\r\n" "$PW" | nc store 6379 | tr -d "\r" >/www/index.html && exec httpd -f -p 8080 -h /www'
+port = 8080
+variables = { PW = "${{store.PW}}" }
+TOML
+(cd "$WORK/file" && "$FREEWAY" init fromfile >/dev/null && "$FREEWAY" config apply --yes >"$WORK/file.log" 2>&1) || { fails=$((fails + 1)); tail -20 "$WORK/file.log"; }
+said="$(curl -s -m 20 -H "Host: front.fromfile.localhost" "http://127.0.0.1:$PROXY/" | grep -c '^it-works$')"
+(cd "$WORK/file" && "$FREEWAY" config plan --check >"$WORK/file-plan.log" 2>&1); code=$?
+[ "$said $code" = "1 0" ] && echo "  ok   two services from a file reach each other, and the plan is then empty" || { echo "  FAIL from a file: $said, plan $code"; cat "$WORK/file-plan.log"; fails=$((fails + 1)); }
+(cd "$WORK/file" && "$FREEWAY" delete --project --yes >/dev/null 2>&1)
 echo "QA: s3 template"
 # Its image has an entry point that is not a shell, which the start command and
 # one-off commands have to take the place of.
@@ -250,8 +275,8 @@ check "node app sees its variable" api.qa.localhost / "greeting=hola"
 check "reference to another service resolves" api.qa.localhost / "redis=redis://default:"
 check "a value of several lines arrives whole" api.qa.localhost / "lines=3"
 check "spaces, quotes and # arrive as typed" api.qa.localhost / 'spaced=[ "two  spaces" # kept ]'
-api_container="$(docker ps --filter label=freeway=1 --filter network-alias=api --format '{{.Names}}' | head -1)"
-[ -z "$api_container" ] && api_container="$(docker ps --filter label=freeway=1 --format '{{.Names}} {{.Image}}' | while read -r n i; do docker inspect "$n" --format '{{.HostConfig.Memory}}' | grep -qx 100663296 && echo "$n"; done | head -1)"
+api_container="$(docker ps --filter "network=$net" --filter network-alias=api --format '{{.Names}}' | head -1)"
+[ -z "$api_container" ] && api_container="$(docker ps --filter "network=$net" --format '{{.Names}} {{.Image}}' | while read -r n i; do docker inspect "$n" --format '{{.HostConfig.Memory}}' | grep -qx 100663296 && echo "$n"; done | head -1)"
 limits="$(docker inspect "$api_container" --format '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}' 2>/dev/null)"
 [ "$limits" = "100663296 500000000" ] && echo "  ok   the memory and processor limits are on the container" || { echo "  FAIL limits on the container: '$limits', wanted '100663296 500000000'"; fails=$((fails + 1)); }
 stats="$(cd "$WORK/api" && "$FREEWAY" stats 2>&1)"
@@ -282,7 +307,7 @@ lingering="$(left_by_shell)"
 running_before="$(docker inspect "$api_container" --format '{{.State.Running}} {{.RestartCount}}' 2>/dev/null)"
 [ "$running_before" = "true 0" ] && echo "  ok   the app kept running through both" || { echo "  FAIL after the shells, the app's container: '$running_before'"; fails=$((fails + 1)); }
 sleep 2
-left="$(docker ps --format '{{.Names}}' | grep -c '^freeway-run-' || true)"
+left="$(docker ps --filter "network=$net" --format '{{.Names}}' | grep -c '^freeway-run-' || true)"
 [ "$left" = 0 ] && echo "  ok   a shell that ended left no container" || { echo "  FAIL $left one-off containers left after the shell"; fails=$((fails + 1)); }
 # A port of its own: plain TCP from outside reaches the service's container.
 (cd "$WORK/api" && "$FREEWAY" set --tcp-port 17391 >/dev/null 2>&1) || { echo "  FAIL a public port could not be set"; fails=$((fails + 1)); }
@@ -323,10 +348,10 @@ state="$(docker inspect "$api_container" --format '{{.State.Running}}' 2>/dev/nu
 # The schedule added above may be having its turn at this very moment (it
 # runs through the same path), so a container seen here gets time to finish.
 for _ in $(seq 1 40); do
-  [ "$(docker ps -aq --filter name=freeway-run- | wc -l | tr -d ' ')" = "0" ] && [ "$(find "$WORK/data/logs" -name '*.env' | wc -l | tr -d ' ')" = "0" ] && break
+  [ "$(docker ps -aq --filter "network=$net" --filter name=freeway-run- | wc -l | tr -d ' ')" = "0" ] && [ "$(find "$WORK/data/logs" -name '*.env' | wc -l | tr -d ' ')" = "0" ] && break
   sleep 0.5
 done
-left_run="$(docker ps -aq --filter name=freeway-run- | wc -l | tr -d ' ')"
+left_run="$(docker ps -aq --filter "network=$net" --filter name=freeway-run- | wc -l | tr -d ' ')"
 [ "$left_run" = "0" ] && echo "  ok   no one-off container is left behind" || { echo "  FAIL $left_run one-off container(s) left"; fails=$((fails + 1)); }
 left_env="$(find "$WORK/data/logs" -name '*.env' | wc -l | tr -d ' ')"
 [ "$left_env" = "0" ] && echo "  ok   no variables file is left on disk" || { echo "  FAIL $left_env variables file(s) left on disk"; fails=$((fails + 1)); }
@@ -369,7 +394,7 @@ echo "QA: several copies of a service"
 # The engine cannot filter by a name on a network, so each container is asked.
 # With -a, stopped ones count too.
 copies_of_api() {
-  docker ps $1 --filter label=freeway=1 --format '{{.Names}}' | sort | while read -r n; do
+  docker ps $1 --filter "network=$net" --format '{{.Names}}' | sort | while read -r n; do
     docker inspect "$n" --format '{{range .NetworkSettings.Networks}}{{.Aliases}}{{end}}' 2>/dev/null | grep -qw api && echo "$n"
   done
 }
@@ -482,7 +507,7 @@ said="$(kept "get v")"
 echo "QA: an image that keeps data, without a volume"
 (cd "$WORK/site" && "$FREEWAY" add plain --image redis:7 >"$WORK/plain.log" 2>&1) || { fails=$((fails + 1)); tail -5 "$WORK/plain.log"; }
 grep -q "keeps data in /data but the service has no volume" "$WORK/plain.log" && echo "  ok   the deploy log says the data is not kept" || { echo "  FAIL no note about the data"; tail -5 "$WORK/plain.log"; fails=$((fails + 1)); }
-unnamed="$(docker ps -q --filter label=freeway=1 --filter ancestor=redis:7 | xargs docker inspect --format '{{range .Mounts}}{{.Name}}{{"\n"}}{{end}}' | grep -E '^[0-9a-f]{64}$' | sort)"
+unnamed="$(docker ps -q --filter "network=$net" --filter ancestor=redis:7 | xargs docker inspect --format '{{range .Mounts}}{{.Name}}{{"\n"}}{{end}}' | grep -E '^[0-9a-f]{64}$' | sort)"
 [ -n "$unnamed" ] || { echo "  FAIL the image has no unnamed volume, so the check below shows nothing"; fails=$((fails + 1)); }
 
 echo "QA: a request in progress during a deploy"

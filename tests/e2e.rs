@@ -361,6 +361,80 @@ fn deploy_update_configure_and_stop() {
 }
 
 #[test]
+fn a_project_is_described_in_a_file() {
+    let s = Server::start();
+    s.login();
+    let app = s.app("web", &[("index.html", "from the file")]);
+    let file = app.join("freeway.toml");
+    s.ok(&app, &["init", "shop"]);
+    assert!(printed(&s.cli(&app, &["config", "plan"])).contains("config pull"));
+    s.ok(&app, &["up"]);
+    s.ok(&app, &["variables", "set", "TOKEN=s3cret", "OLD=1"]);
+
+    // What is pulled is what is there, without the values.
+    s.ok(&app, &["config", "pull"]);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("s3cret"), "{text}");
+    let out = s.ok(&app, &["config", "plan", "--check"]);
+    assert!(out.contains("The server matches the file."), "{out}");
+    let again = s.cli(&app, &["config", "pull"]);
+    assert!(printed(&again).contains("--force"));
+    s.ok(&app, &["config", "pull", "--force"]);
+
+    let text = "[services.web]\nhealthcheck = \"/index.html\"\ndomains = [\"www.shop.test\"]\n\
+                crons = [{ schedule = \"0 3 * * *\", command = \"echo hi\" }]\n\
+                [services.web.variables]\nTOKEN = { keep = true }\nPW = { generate = true }\n\
+                [services.worker]\nstart = \"./work\"\n";
+    std::fs::write(&file, text).unwrap();
+    let out = s.cli(&app, &["config", "plan", "--check"]);
+    assert_eq!(out.status.code(), Some(2), "{}", printed(&out));
+    // Without --yes it is a plan too.
+    let out = s.ok(&app, &["config", "apply"]);
+    assert!(out.contains("Nothing was changed."), "{out}");
+    assert!(out.contains("+ worker (new)"), "{out}");
+    assert!(!s.ok(&app, &["status"]).contains("worker"));
+
+    let out = s.ok(&app, &["config", "apply", "--yes"]);
+    assert!(out.contains("Deploying web"), "{out}");
+    assert_eq!(s.site("www.shop.test", "/").1, "from the file");
+    let vars = s.ok(&app, &["variables"]);
+    assert!(
+        vars.contains("TOKEN=s3cret") && vars.contains("OLD=1"),
+        "{vars}"
+    );
+    assert!(vars.contains("PW="), "{vars}");
+    assert!(s.ok(&app, &["cron"]).contains("echo hi"));
+    assert!(s.ok(&app, &["status"]).contains("worker"));
+    let out = s.ok(&app, &["config", "plan", "--check"]);
+    assert!(out.contains("variable OLD is not in the file"), "{out}");
+
+    // Removing is asked for, and a service is never removed.
+    std::fs::write(&file, "[services.web]\n").unwrap();
+    let out = s.ok(
+        &app,
+        &["config", "apply", "--yes", "--remove", "--no-deploy"],
+    );
+    assert!(
+        out.contains("worker (not in the file, left alone)"),
+        "{out}"
+    );
+    assert!(out.contains("on its next deploy"), "{out}");
+    assert_eq!(s.site("www.shop.test", "/").0, 404);
+    assert!(!s.ok(&app, &["variables"]).contains("TOKEN"));
+    assert!(!s.ok(&app, &["cron"]).contains("echo hi"));
+
+    // A setting the server refuses is an error that says how far it got.
+    std::fs::write(&file, "[services.web]\nport = 1\nvolume = \"no\"\n").unwrap();
+    let out = s.cli(&app, &["config", "apply", "--yes"]);
+    assert!(!out.status.success());
+    assert!(
+        printed(&out).contains("only partly changed"),
+        "{}",
+        printed(&out)
+    );
+}
+
+#[test]
 fn requests_are_counted_and_kept_across_a_restart() {
     let mut s = Server::start();
     s.login();

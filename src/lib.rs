@@ -7,6 +7,7 @@ pub mod detect;
 pub mod fsutil;
 pub mod model;
 pub mod out;
+pub mod project_file;
 pub mod schedule;
 pub mod server;
 pub mod staticserve;

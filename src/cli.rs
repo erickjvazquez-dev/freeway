@@ -150,23 +150,23 @@ impl Client {
         Ok(res)
     }
 
-    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+    pub(crate) fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.send(self.http.get(format!("{}{path}", self.base)))
     }
 
-    fn post<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
+    pub(crate) fn post<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
         self.send(self.http.post(format!("{}{path}", self.base)).json(body))
     }
 
-    fn put<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
+    pub(crate) fn put<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
         self.send(self.http.put(format!("{}{path}", self.base)).json(body))
     }
 
-    fn patch<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
+    pub(crate) fn patch<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
         self.send(self.http.patch(format!("{}{path}", self.base)).json(body))
     }
 
-    fn delete<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+    pub(crate) fn delete<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.send(self.http.delete(format!("{}{path}", self.base)))
     }
 }
@@ -219,7 +219,7 @@ impl Ctx {
         Ok(self)
     }
 
-    fn q(&self) -> String {
+    pub(crate) fn q(&self) -> String {
         format!("?environment={}", self.env)
     }
 
@@ -444,7 +444,7 @@ fn follow(
     }
 }
 
-fn watch(ctx: &Ctx, dep: &Deployment, detach: bool) -> Result<()> {
+pub(crate) fn watch(ctx: &Ctx, dep: &Deployment, detach: bool) -> Result<()> {
     if detach {
         say!(
             "Deployment {} started. Follow it with `freeway logs -f`.",
@@ -596,7 +596,7 @@ pub fn link(project: String, service: Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn random_secret() -> String {
+pub(crate) fn random_secret() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 

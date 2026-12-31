@@ -1,5 +1,5 @@
 use clap::{Args, Parser, Subcommand};
-use freeway::{cli, model::ServiceInput, server, staticserve};
+use freeway::{cli, model::ServiceInput, project_file, server, staticserve};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -251,6 +251,46 @@ enum VarCmd {
 }
 
 #[derive(Subcommand)]
+enum ConfigCmd {
+    /// Write the file from what the server has. Values of variables are
+    /// left out of it.
+    Pull {
+        #[arg(long, default_value = freeway::project_file::FILE)]
+        file: PathBuf,
+        /// Write over a file that is there
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show what would change on the server to match the file
+    Plan {
+        #[arg(long, default_value = freeway::project_file::FILE)]
+        file: PathBuf,
+        /// Also remove variables, domains, schedules and volumes that are
+        /// not in the file
+        #[arg(long)]
+        remove: bool,
+        /// End with exit code 2 if there is anything to change (for CI)
+        #[arg(long)]
+        check: bool,
+    },
+    /// Change the server to match the file, and deploy what that touches
+    Apply {
+        #[arg(long, default_value = freeway::project_file::FILE)]
+        file: PathBuf,
+        /// Also remove variables, domains, schedules and volumes that are
+        /// not in the file. Services are never removed.
+        #[arg(long)]
+        remove: bool,
+        /// Without this the plan is shown and nothing is changed
+        #[arg(long)]
+        yes: bool,
+        /// Save the changes and leave the deploys to you
+        #[arg(long)]
+        no_deploy: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum CronCmd {
     /// Run a command in the service on a schedule (five cron fields, UTC):
     /// freeway cron add "0 3 * * *" -- npm run cleanup
@@ -429,6 +469,12 @@ enum Cmd {
     Set {
         #[command(flatten)]
         flags: ServiceFlags,
+    },
+    /// Keep the project's services in one file, freeway.toml: write it, compare
+    /// the server with it, or change the server to match it.
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
     },
     /// Show which branch each environment is built from, or have this folder's
     /// environment follow one: freeway branch develop
@@ -621,6 +667,25 @@ fn main() {
                     slow_ms: slow,
                 },
             ),
+        }),
+        Cmd::Config { cmd } => ctx().and_then(|c| match cmd {
+            ConfigCmd::Pull { file, force } => project_file::pull(&c, &file, force),
+            ConfigCmd::Plan {
+                file,
+                remove,
+                check,
+            } => {
+                if project_file::show(&c, &file, remove)? && check {
+                    std::process::exit(2);
+                }
+                Ok(())
+            }
+            ConfigCmd::Apply {
+                file,
+                remove,
+                yes,
+                no_deploy,
+            } => project_file::apply(&c, &file, remove, yes, no_deploy),
         }),
         Cmd::Stats => ctx().and_then(|c| cli::stats(&c)),
         Cmd::Down => ctx().and_then(|c| cli::down(&c)),
