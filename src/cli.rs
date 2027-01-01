@@ -1122,6 +1122,7 @@ pub fn webhook(ctx: &Ctx, remove: bool, previews: bool) -> Result<()> {
         say!("Add these as a webhook for push and pull request (GitLab: merge request) events.");
         say!("Each pull request from a branch of the repository is deployed to an environment");
         say!("of its own, pr-<number>, with production's variables, and removed when it closes.");
+        say!("The project's other services are started there too.");
     } else {
         say!("Add these as a webhook for push events on the repository.");
     }

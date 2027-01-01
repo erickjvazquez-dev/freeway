@@ -2804,6 +2804,121 @@ mod tests {
         assert_eq!(std::fs::read_to_string(st.log_path(&dep.id)).unwrap(), log);
     }
 
+    /// A new repository with one commit and nothing freeway knows how to run;
+    /// returns the commit.
+    fn commit_notes(repo: &Path) -> String {
+        std::fs::create_dir_all(repo).unwrap();
+        git(repo, &["init", "-q"]);
+        std::fs::write(repo.join("notes.txt"), "one").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "one"]);
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn previews_of_several_repositories_share_an_environment() {
+        use crate::server::api::{preview_event, PullRequest};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let (front, back) = (dir.path().join("front"), dir.path().join("back"));
+        for repo in [&front, &back] {
+            commit_notes(repo);
+            git(repo, &["branch", "feature"]);
+        }
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let st = crate::server::testing::state(&data);
+        let project = st.db.create_project("duo").unwrap();
+        let add = |name: &str, repo: &Path, end: &str| {
+            let url = format!("{}{end}", repo.to_str().unwrap());
+            let mut svc = repo_service(&url, None);
+            (svc.name, svc.project_id) = (name.into(), project.id.clone());
+            st.db.insert_service(&svc).unwrap();
+            svc
+        };
+        // Two services from the first repository, one from the second.
+        let (web, jobs) = (add("web", &front, ""), add("jobs", &front, "/"));
+        let api = add("api", &back, "");
+        for svc in [&web, &api] {
+            st.db.set_webhook_secret(&svc.id, "whsec_x").unwrap();
+            st.db.set_webhook_previews(&svc.id, true).unwrap();
+        }
+        let tell = |svc: &Service, action: &str| {
+            let body = json!({ "action": action, "number": 5, "pull_request": {
+                "head": { "ref": "feature", "repo": { "full_name": "me/x" } },
+                "base": { "repo": { "full_name": "me/x" } } } });
+            let (st, id) = (st.clone(), svc.id.clone());
+            async move {
+                let body = serde_json::to_vec(&body).unwrap();
+                let said = preview_event(&st, &id, &body, PullRequest::from_github).await;
+                said.map_err(|e| e.1).unwrap()
+            }
+        };
+        let env = || st.db.environment(&project.id, "pr-5").unwrap();
+        let branch = |svc: &Service| {
+            let env = env().unwrap();
+            st.db.preview_branch(&svc.id, &env.id).unwrap()
+        };
+        let (usual, feature) = (Some(String::new()), Some("feature".to_string()));
+
+        // Both services of the repository are built from the request's branch,
+        // told of it by the one notice; the third from its usual one.
+        tell(&web, "opened").await;
+        assert_eq!(
+            (branch(&web), branch(&jobs)),
+            (feature.clone(), feature.clone())
+        );
+        assert_eq!(branch(&api), usual);
+        let id = env().unwrap().id;
+        for svc in [&web, &jobs, &api] {
+            assert_eq!(settled(&st, &svc.id, &id).await.len(), 1, "{}", svc.name);
+        }
+        // A push builds what comes from that repository again, and only that.
+        tell(&web, "synchronize").await;
+        for (svc, builds) in [(&web, 2), (&jobs, 2), (&api, 1)] {
+            assert_eq!(
+                settled(&st, &svc.id, &id).await.len(),
+                builds,
+                "{}",
+                svc.name
+            );
+        }
+
+        // The other repository has a request of that number as well. Once the
+        // first is closed, its services stay for it, as they usually are.
+        tell(&api, "opened").await;
+        assert_eq!(branch(&api), feature);
+        let said = tell(&web, "closed").await;
+        assert_eq!(said["back to its usual branch in"], "pr-5", "{said}");
+        assert_eq!((branch(&web), branch(&jobs)), (usual.clone(), usual));
+        assert_eq!(settled(&st, &web.id, &id).await.len(), 3);
+        assert_eq!(settled(&st, &jobs.id, &id).await.len(), 3);
+        // With the last one closed all of it goes.
+        assert_eq!(tell(&api, "closed").await["removed"], "pr-5");
+        assert!(env().is_none());
+        for svc in [&web, &jobs, &api] {
+            assert!(st.db.deployment_ids_in(&svc.id, &id).unwrap().is_empty());
+        }
+
+        // A service with a webhook of its own is left to its own notice, and
+        // the environment goes with the last of the two.
+        st.db.set_webhook_secret(&jobs.id, "whsec_y").unwrap();
+        st.db.set_webhook_previews(&jobs.id, true).unwrap();
+        tell(&web, "opened").await;
+        assert_eq!(branch(&jobs), None);
+        tell(&jobs, "opened").await;
+        assert_eq!(branch(&jobs), feature);
+        tell(&web, "closed").await;
+        assert!(env().is_some());
+        tell(&jobs, "closed").await;
+        assert!(env().is_none());
+    }
+
     #[tokio::test]
     async fn a_pull_request_gets_a_preview_built_from_its_branch_and_loses_it_when_closed() {
         use crate::server::api::{preview_event, PullRequest};
@@ -2827,6 +2942,8 @@ mod tests {
             .unwrap();
         let feature = String::from_utf8_lossy(&out.stdout).trim().to_string();
         git(&repo, &["checkout", "-q", "-"]);
+        let other_repo = dir.path().join("other");
+        let usual = commit_notes(&other_repo);
 
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -2858,10 +2975,14 @@ mod tests {
             ..Default::default()
         };
         st.db.update_variables(&cache.id, &prod.id, &size).unwrap();
-        let mut other = repo_service("elsewhere", None);
+        let mut other = repo_service(other_repo.to_str().unwrap(), None);
         other.name = "other".into();
         other.project_id = project.id.clone();
         st.db.insert_service(&other).unwrap();
+        let mut uploaded = repo_service("unused", None);
+        (uploaded.name, uploaded.repo) = ("uploaded".into(), None);
+        uploaded.project_id = project.id.clone();
+        st.db.insert_service(&uploaded).unwrap();
 
         let notice = |action: &str, number: u64, branch: &str, from: &str| {
             serde_json::to_vec(&json!({
@@ -2960,13 +3081,23 @@ mod tests {
         assert_eq!(value("A"), "<k-123>", "shared variables come along");
         assert_eq!(value("B"), "${{shared.NONE}}${{none.API_KEY}}");
         assert_eq!(value("C"), "<k-123> web:1");
-        // The cache comes along, with its variables; the other app, which
-        // has a repository and requests of its own, does not.
+        // The cache comes along, with its variables, and so does the app
+        // from the other repository; the uploaded one cannot.
         assert_eq!(
             st.db.previews_in(&preview.id).unwrap().len(),
-            2,
-            "the app and the cache"
+            3,
+            "the app, the cache and the other app"
         );
+        let came = settled(&st, &other.id, &preview.id).await;
+        assert_eq!((came.len(), came[0].source.as_str()), (1, "repo"));
+        let other_log = std::fs::read_to_string(st.log_path(&came[0].id)).unwrap();
+        let usual = format!("==> Commit {}", &usual[..12]);
+        assert!(other_log.contains(&usual), "{other_log}");
+        assert!(st
+            .db
+            .deployment_ids_in(&uploaded.id, &preview.id)
+            .unwrap()
+            .is_empty());
         assert_eq!(
             st.db.preview_branch(&cache.id, &preview.id).unwrap(),
             Some(String::new())
@@ -2978,11 +3109,6 @@ mod tests {
         let came = settled(&st, &cache.id, &preview.id).await;
         assert_eq!((came.len(), came[0].source.as_str()), (1, "image"));
         let cache_log = st.log_path(&came[0].id);
-        assert!(st
-            .db
-            .deployment_ids_in(&other.id, &preview.id)
-            .unwrap()
-            .is_empty());
         let built = settled(&st, &svc.id, &preview.id).await;
         assert_eq!(built.len(), 1);
         let log_path = st.log_path(&built[0].id);
@@ -3020,8 +3146,13 @@ mod tests {
         assert!(said["ignored"].is_string(), "{said}");
         assert_eq!(envs(), ["pr-7", "pr-9", "production"]);
 
-        // Closed: the preview, its logs and its variables are gone;
-        // production is untouched.
+        // Closed: the preview, its logs and its variables are gone, and so is
+        // what was deployed to it by hand; production is untouched.
+        let by_hand = st
+            .db
+            .create_deployment(&uploaded.id, &preview.id, "upload", None)
+            .unwrap();
+        st.db.set_status(&by_hand.id, "active", None).unwrap();
         let said = tell(notice("closed", 7, "feature", "me/app"))
             .await
             .unwrap();
@@ -3029,6 +3160,7 @@ mod tests {
         assert_eq!(envs(), ["pr-9", "production"]);
         assert!(!log_path.exists());
         assert!(!cache_log.exists(), "what came along goes too");
+        assert!(st.db.deployment(&by_hand.id).unwrap().is_none());
         assert!(st.db.previews_in(&preview.id).unwrap().is_empty());
         assert!(st
             .db

@@ -1813,23 +1813,32 @@ pub(super) async fn preview_event(
                         }
                     };
                     with_variables(&svc.id)?;
-                    // What the app talks to comes along: the project's
-                    // services that run an image (a database, a cache) are
-                    // started here too, empty, so the preview does not
-                    // read or write production's. A service built from a
-                    // repository has pull requests of its own.
+                    // What the app talks to comes along, so the preview
+                    // does not use production's: a database or a cache
+                    // starts empty, and an app from another repository is
+                    // built from its usual branch. One that was uploaded
+                    // has no source here to build from.
                     for other in st.db.services(&svc.project_id)? {
-                        if other.id == svc.id || other.image.is_none() {
+                        if other.id == svc.id {
                             continue;
                         }
                         with_variables(&other.id)?;
+                        let source = match (&other.image, &other.repo) {
+                            (Some(_), _) => "image",
+                            (None, Some(_)) if !same_source(&svc, &other) => "repo",
+                            _ => continue,
+                        };
                         st.db.set_preview(&other.id, &env.id, "", number)?;
                         // One that cannot start does not stop the preview.
-                        let _ = start_deployment(st, &other, &env, "image", None, None);
+                        let _ = start_deployment(st, &other, &env, source, None, None);
                     }
                     env
                 }
             };
+            for other in told_through(st, &svc)? {
+                st.db.set_preview(&other.id, &env.id, branch, number)?;
+                let _ = start_deployment(st, &other, &env, "repo", None, None);
+            }
             st.db.set_preview(&svc.id, &env.id, branch, number)?;
             let dep = start_deployment(st, &svc, &env, "repo", None, None)?;
             let proj = project(st, &svc.project_id)?;
@@ -1847,14 +1856,30 @@ pub(super) async fn preview_event(
             if st.db.preview_branch(&svc.id, &env.id)?.is_none() {
                 return ignored("there is no preview of this pull request");
             }
+            let mut from_here = told_through(st, &svc)?;
+            from_here.push(svc.clone());
+            // Another repository's pull request of the same number may be
+            // previewed here too. It goes on with this app as it usually is.
+            let elsewhere = open_previews(st, &env.id)?
+                .iter()
+                .any(|other| other.id != svc.id && !same_source(&svc, other));
+            if elsewhere {
+                for app in &from_here {
+                    st.db.set_preview(&app.id, &env.id, "", number)?;
+                    let _ = start_deployment(st, app, &env, "repo", None, None);
+                }
+                return Ok(json!({ "back to its usual branch in": name }));
+            }
             let _leaving = st.leaving(&env.id);
-            remove_from_environment(st, &svc.id, &env).await?;
+            for app in &from_here {
+                remove_from_environment(st, &app.id, &env).await?;
+            }
             // With no other app previewed here, what came along goes too,
             // and then the environment itself.
-            let rest = st.db.previews_in(&env.id)?;
-            if rest.iter().all(|(_, branch)| branch.is_empty()) {
-                for (id, _) in rest {
-                    remove_from_environment(st, &id, &env).await?;
+            if open_previews(st, &env.id)?.is_empty() {
+                // Also what somebody deployed here by hand.
+                for other in st.db.services(&svc.project_id)? {
+                    remove_from_environment(st, &other.id, &env).await?;
                 }
                 drop_environment(st, &env)?;
             }
@@ -1863,6 +1888,43 @@ pub(super) async fn preview_event(
         }
         Change::Other => ignored("nothing to do for this action"),
     }
+}
+
+/// Whether two services are built from one repository.
+fn same_source(a: &Service, b: &Service) -> bool {
+    let plain = |url: &str| {
+        let url = url.trim_end_matches('/');
+        url.strip_suffix(".git").unwrap_or(url).to_ascii_lowercase()
+    };
+    match (&a.repo, &b.repo) {
+        (Some(a), Some(b)) => plain(a) == plain(b),
+        _ => false,
+    }
+}
+
+/// The other services built from this one's repository that get no notices of
+/// their own about its pull requests: they follow this one's.
+fn told_through(st: &AppState, svc: &Service) -> Result<Vec<Service>, ApiError> {
+    let mut all = st.db.services(&svc.project_id)?;
+    all.retain(|other| {
+        other.id != svc.id
+            && other.image.is_none()
+            && same_source(svc, other)
+            && !st.db.webhook_previews(&other.id)
+    });
+    Ok(all)
+}
+
+/// The services in an environment that have an open pull request there and are
+/// told themselves when it is closed. The others only came along.
+fn open_previews(st: &AppState, env_id: &str) -> Result<Vec<Service>, ApiError> {
+    let mut open = Vec::new();
+    for (id, branch) in st.db.previews_in(env_id)? {
+        if !branch.is_empty() && st.db.webhook_previews(&id) {
+            open.extend(st.db.service(&id)?);
+        }
+    }
+    Ok(open)
 }
 
 /// Take one service out of an environment: stop it there and remove its
