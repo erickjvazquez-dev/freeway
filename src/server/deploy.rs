@@ -3150,6 +3150,17 @@ mod tests {
         (uploaded.name, uploaded.repo) = ("uploaded".into(), None);
         uploaded.project_id = project.id.clone();
         st.db.insert_service(&uploaded).unwrap();
+        let mut shared = uploaded.clone();
+        (shared.id, shared.name) = (crate::server::db::new_id(), "site".into());
+        st.db.insert_service(&shared).unwrap();
+        let build = crate::server::runtime::image_tag(&shared.id, "0123456789ab");
+        for (svc, build) in [(&uploaded, "a1"), (&shared, build.as_str())] {
+            let dep = st
+                .db
+                .create_deployment(&svc.id, &prod.id, "upload", Some(build))
+                .unwrap();
+            st.db.set_status(&dep.id, "active", None).unwrap();
+        }
 
         let notice = |action: &str, number: u64, branch: &str, from: &str| {
             serde_json::to_vec(&json!({
@@ -3248,13 +3259,17 @@ mod tests {
         assert_eq!(value("A"), "<k-123>", "shared variables come along");
         assert_eq!(value("B"), "${{shared.NONE}}${{none.API_KEY}}");
         assert_eq!(value("C"), "<k-123> web:1");
-        // The cache comes along, with its variables, and so does the app
-        // from the other repository; the uploaded one cannot.
+        // The cache comes along, with its variables, and so do the app from
+        // the other repository and the uploaded one that runs an image; the
+        // one that runs in a folder would share it with production.
         assert_eq!(
             st.db.previews_in(&preview.id).unwrap().len(),
-            3,
-            "the app, the cache and the other app"
+            4,
+            "the app, the cache, the other app and the uploaded one"
         );
+        let came = settled(&st, &shared.id, &preview.id).await;
+        assert_eq!((came.len(), came[0].source.as_str()), (1, "redeploy"));
+        assert_eq!(came[0].artifact.as_deref(), Some(build.as_str()));
         let came = settled(&st, &other.id, &preview.id).await;
         assert_eq!((came.len(), came[0].source.as_str()), (1, "repo"));
         let other_log = std::fs::read_to_string(st.log_path(&came[0].id)).unwrap();

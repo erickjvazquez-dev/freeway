@@ -226,7 +226,7 @@ struct ServiceFlags {
     #[arg(long)]
     cpus: Option<f64>,
     /// How many copies to run at once, with requests shared between them
-    /// (docker runtime; 1 for a single copy).
+    /// (1 for a single copy).
     #[arg(long)]
     replicas: Option<u32>,
     /// Open this port on the server and pass plain TCP connections to the

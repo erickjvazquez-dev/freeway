@@ -1814,20 +1814,28 @@ pub(super) async fn preview_event(
                     // does not use production's: a database or a cache
                     // starts empty, and an app from another repository is
                     // built from its usual branch. One that was uploaded
-                    // has no source here to build from.
+                    // runs the build it has there.
                     for other in st.db.services(&svc.project_id)? {
                         if other.id == svc.id {
                             continue;
                         }
                         with_variables(&other.id)?;
+                        let mut build = None;
                         let source = match (&other.image, &other.repo) {
                             (Some(_), _) => "image",
                             (None, Some(_)) if !same_source(&svc, &other) => "repo",
-                            _ => continue,
+                            (None, Some(_)) => continue,
+                            (None, None) => {
+                                build = from.and_then(|from| build_to_share(st, &other, from));
+                                if build.is_none() {
+                                    continue;
+                                }
+                                "redeploy"
+                            }
                         };
                         st.db.set_preview(&other.id, &env.id, "", number)?;
                         // One that cannot start does not stop the preview.
-                        let _ = start_deployment(st, &other, &env, source, None, None);
+                        let _ = start_deployment(st, &other, &env, source, build.as_deref(), None);
                     }
                     env
                 }
@@ -1885,6 +1893,16 @@ pub(super) async fn preview_event(
         }
         Change::Other => ignored("nothing to do for this action"),
     }
+}
+
+/// The build an uploaded service runs in an environment, for another one to
+/// run as well. Only an image: each container has files of its own, while two
+/// plain processes would write to one folder, and so to each other's data.
+fn build_to_share(st: &AppState, svc: &Service, env: &Environment) -> Option<String> {
+    let live = st.db.active_for_service(&svc.id, Some(&env.id)).ok()?;
+    live.into_iter()
+        .find_map(|dep| dep.artifact)
+        .filter(|build| runtime::built_here(build))
 }
 
 /// Whether two services are built from one repository.

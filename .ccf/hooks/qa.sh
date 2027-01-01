@@ -502,14 +502,19 @@ for _ in $(seq 1 110); do
 done
 [ -n "$slept" ] && echo "  ok   a service with two copies goes to sleep" || { echo "  FAIL the idle service with two copies did not go to sleep"; fails=$((fails + 1)); }
 # Waited for by name: a bare wait would also wait for the server.
-pids=""
+pids=""; woken="$(date +%s)"
 for i in 1 2 3 4 5 6; do
   curl -s -o /dev/null --max-time 60 -w '%{http_code}' -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" >"$WORK/wake$i.code" 9>&- &
   pids="$pids $!"
 done
 wait $pids
 codes="$(for i in 1 2 3 4 5 6; do cat "$WORK/wake$i.code"; echo; done | tr '\n' ' ')"
-[ "$codes" = "200 200 200 200 200 200 " ] && echo "  ok   six requests at once wake a sleeping service with two copies, and all are answered" || { echo "  FAIL six requests at once to a sleeping service with two copies, got: $codes"; fails=$((fails + 1)); }
+[ "$codes" = "200 200 200 200 200 200 " ] && echo "  ok   six requests at once wake a sleeping service with two copies, and all are answered" || { echo "  FAIL six requests at once to a sleeping service with two copies, got: $codes after $(($(date +%s) - woken)) s"; fails=$((fails + 1))
+  # Seen once and not explained (FLAKE-7): what each part says at that moment.
+  echo "    docker answers in $( { TIMEFORMAT=%R; time docker info >/dev/null 2>&1; } 2>&1) s"
+  for c in $(copies_of_api -a); do docker inspect --format '    {{.Name}} {{.State.Status}}, started {{.State.StartedAt}}, ended {{.State.FinishedAt}}, exit {{.State.ExitCode}}' "$c"; docker logs --timestamps --tail 4 "$c" 2>&1 | sed 's/^/      /'; done
+  (cd "$WORK/api" && "$FREEWAY" status; "$FREEWAY" logs) 2>&1 | tail -25 | sed 's/^/    /'
+}
 (cd "$WORK/api" && "$FREEWAY" set --sleep-after 0 >/dev/null 2>&1) || true
 docker stop "$(copies_of_api "" | tail -1)" >/dev/null 2>&1
 bad=0; for _ in $(seq 1 6); do curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" | grep -q "greeting=hola" || bad=$((bad + 1)); done
@@ -603,6 +608,31 @@ kinds="$(of_trial | cut -d' ' -f1 | sort -u | tr '\n' ' ')"
 for _ in $(seq 1 60); do left="$(of_trial)"; [ -z "$left" ] && break; sleep 0.5; done
 [ -z "$left" ] && echo "  ok   deleting it leaves no container, volume or network" || { echo "  FAIL left after deleting it: $(echo "$left" | tr '\n' ',')"; fails=$((fails + 1)); }
 (cd "$WORK/envs" && "$FREEWAY" status 2>/dev/null | grep -qE "cache +active") && echo "  ok   and production's own still runs" || { echo "  FAIL production's service is not active after it"; fails=$((fails + 1)); }
+
+echo "QA: an uploaded service comes along into a pull request's preview"
+# The pull request's own app need not build for this: the rest of the project
+# is started first. Its branch is GitHub's public example.
+mkdir -p "$WORK/uploaded" && echo "uploaded once" >"$WORK/uploaded/index.html"
+(cd "$WORK/uploaded" && "$FREEWAY" init prev && "$FREEWAY" up \
+  && "$FREEWAY" add asked --repo https://github.com/octocat/Hello-World --branch test) >"$WORK/prev.log" 2>&1
+hook="$(cd "$WORK/uploaded" && "$FREEWAY" webhook --previews -s asked 2>>"$WORK/prev.log")"
+notice() { # the action
+  local body sum
+  body='{"action":"'$1'","number":7,"pull_request":{"head":{"ref":"test","repo":{"full_name":"o/h"}},"base":{"repo":{"full_name":"o/h"}}}}'
+  sum="$(printf %s "$body" | openssl dgst -sha256 -hmac "$(echo "$hook" | awk '/^Secret /{print $2}')" | sed 's/.*= *//')"
+  curl -s -m 60 -H "X-GitHub-Event: pull_request" -H "X-Hub-Signature-256: sha256=$sum" -H "Content-Type: application/json" \
+    --data "$body" "http://127.0.0.1:18478$(echo "$hook" | sed -n 's/^Payload URL.*address>//p')"
+}
+at() { curl -s -m 5 -H "Host: uploaded.$1prev.localhost" "http://127.0.0.1:$PROXY/"; }
+of_preview() { docker ps -a --filter name=freeway- --format '{{.Names}} {{.Networks}}' | grep -c -- '-pr-7$'; }
+said="$(notice opened)"
+for _ in $(seq 1 120); do [ "$(at pr-7.)" = "uploaded once" ] && break; sleep 0.5; done
+[ "$(at pr-7.)" = "uploaded once" ] && [ "$(of_preview)" = 1 ] && echo "  ok   it answers there, in a container of its own" || { echo "  FAIL it is not in the preview ($(of_preview) containers; $said)"; tail -12 "$WORK/prev.log"; fails=$((fails + 1)); }
+said="$(notice closed)"
+for _ in $(seq 1 60); do [ "$(of_preview)" = 0 ] && break; sleep 0.5; done
+[ "$(of_preview)" = 0 ] && [ "$(at "")" = "uploaded once" ] && echo "  ok   closing it removes that one, and production's still answers" || { echo "  FAIL after closing: $(of_preview) containers left, production says: $(at "" | head -c 200) ($said)"; fails=$((fails + 1)); }
+(cd "$WORK/uploaded" && "$FREEWAY" deploy) >"$WORK/prev.log" 2>&1 && echo "  ok   and its build is still there to deploy" || { echo "  FAIL production's build went with the preview"; tail -5 "$WORK/prev.log"; fails=$((fails + 1)); }
+(cd "$WORK/uploaded" && "$FREEWAY" delete --project --yes) >/dev/null 2>&1
 
 echo "QA: a request in progress during a deploy"
 # Where a deploy takes longer than the short request, a long one is tried. The
