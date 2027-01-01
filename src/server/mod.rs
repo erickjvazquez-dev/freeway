@@ -14,6 +14,7 @@ pub mod engine;
 mod job;
 pub mod listen;
 pub mod metrics;
+mod procs;
 pub mod proxy;
 pub mod pty;
 pub mod requests;

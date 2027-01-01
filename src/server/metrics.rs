@@ -146,10 +146,10 @@ pub async fn sample(st: &AppState, now: i64, pressure: &mut Pressure) -> usize {
             cpu_percent: usage.cpu_percent,
             memory_bytes: usage.memory_bytes,
             memory_limit_bytes: usage.memory_limit_bytes,
-            network_in_bytes: Some(usage.network_in_bytes),
-            network_out_bytes: Some(usage.network_out_bytes),
-            disk_read_bytes: Some(usage.disk_read_bytes),
-            disk_write_bytes: Some(usage.disk_write_bytes),
+            network_in_bytes: usage.network_in_bytes,
+            network_out_bytes: usage.network_out_bytes,
+            disk_read_bytes: usage.disk_read_bytes,
+            disk_write_bytes: usage.disk_write_bytes,
         };
         if st
             .db
@@ -172,10 +172,7 @@ pub async fn run_forever(st: Arc<AppState>) {
         // The proxy counts requests on either runtime.
         requests::store(&st, now);
         watch_requests(&st, now, &mut in_requests);
-        // Only containers report what they use.
-        if st.runtime.is_docker() {
-            sample(&st, now, &mut in_use).await;
-        }
+        sample(&st, now, &mut in_use).await;
     }
 }
 
@@ -410,7 +407,7 @@ mod tests {
             .unwrap();
         st.db.add_usage(&svc.id, &env.id, &point(now - 60)).unwrap();
 
-        // The test server runs plain processes, which report no usage.
+        // Nothing runs on the test server, so nothing is used.
         assert_eq!(sample(&st, now, &mut Pressure::default()).await, 0);
         let kept = st.db.usage_since(&svc.id, &env.id, 0).unwrap();
         assert_eq!(

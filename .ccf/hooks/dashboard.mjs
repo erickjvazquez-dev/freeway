@@ -87,15 +87,17 @@ try {
   await ev(`(()=>{const k=document.querySelector('input[placeholder=KEY]');k.value='XSS';document.querySelector('input[placeholder=value]').value='<img src=x onerror=window.__pwned=1>';k.form.requestSubmit()})()`);
   expect(await until("<img src=x"), "a variable holding markup is shown as text");
   expect(!(await ev("!!window.__pwned")), "that markup did not run");
-  // The usage charts. This server runs plain processes, which report no
-  // usage, so samples are written straight into its database.
+  // The usage charts, drawn from samples written straight into the database.
+  // The app's own, one a minute, are turned away until the charts are checked.
   let sqlite = null;
   try { sqlite = await import("node:sqlite"); } catch {}
   if (!sqlite) {
     console.log("  skip usage charts: this Node has no sqlite module");
   } else {
-    expect(!(await text()).includes("Usage, last hour"), "no usage card while there are no samples");
     const db = new sqlite.DatabaseSync(`${scratch}/data/freeway.db`);
+    db.exec("PRAGMA busy_timeout=5000; CREATE TRIGGER only_ours BEFORE INSERT ON usage WHEN NEW.memory_limit <> 1073741824 BEGIN SELECT RAISE(IGNORE); END; DELETE FROM usage");
+    await ev("route()"); await sleep(300);
+    expect(await until("Log of") && !(await text()).includes("Usage, last hour"), "no usage card while there are no samples");
     const svc = db.prepare("SELECT id FROM services").get().id, env = db.prepare("SELECT id FROM environments").get().id;
     const now = Math.floor(Date.now() / 1000), add = db.prepare("INSERT INTO usage(service_id,environment_id,at,cpu,memory,memory_limit,net_in,net_out) VALUES(?,?,?,?,?,?,?,?)");
     // The first ten are from before traffic was kept. From the eleventh the
@@ -146,6 +148,17 @@ try {
     expect(((await ev("document.querySelectorAll('#requests .at')[1].textContent")) || "").includes("10 ms"), "the arrow keys read a single minute's answer time");
     const rows = (await ev("[...document.querySelectorAll('#requests details tr')].map((r) => [...r.cells].slice(1).map((c) => c.textContent).join('|'))")) || [];
     expect(JSON.stringify(rows) === JSON.stringify(["Requests|4xx|5xx|Average|95% within", "10|2|1|5.0 ms|30 ms", "20|1|0|10 ms|4.1 ms", "5|0|0|4.0 ms|"]), "the same minutes are available as a table, with nothing where a time was not kept");
+  }
+  // And a sample of what the app itself uses, taken by the server.
+  if (sqlite) {
+    const db = new sqlite.DatabaseSync(`${scratch}/data/freeway.db`);
+    db.exec("PRAGMA busy_timeout=5000; DROP TRIGGER only_ours; DELETE FROM usage");
+    let real;
+    for (let i = 0; i < 150 && !real; i++) { await sleep(500); real = db.prepare("SELECT memory, memory_limit, net_in FROM usage").get(); }
+    db.close();
+    expect(real && real.memory > 1e6 && real.memory_limit > real.memory && real.net_in === null, `the server samples what a plain process uses (${JSON.stringify(real)})`);
+    await ev("route()");
+    expect(await until("Usage, last hour") && (await ev("document.querySelectorAll('#usage polyline').length")) === 2, "and the page shows it, without a chart for the network, which is not known");
   }
   // Backups. This server runs plain processes and makes none, so they are
   // written into its database and folder.

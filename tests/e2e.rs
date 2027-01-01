@@ -277,20 +277,14 @@ fn deploy_update_configure_and_stop() {
         );
     }
     s.ok(&app, &["set", "--cpus", "0"]);
-    // Usage is known for containers only; this server runs plain processes.
-    let out = s.cli(&app, &["stats"]);
-    assert!(!out.status.success());
-    // Requests are counted by the proxy, so those are said first.
-    assert!(
-        String::from_utf8_lossy(&out.stdout).starts_with("Requests   "),
-        "{}",
-        printed(&out)
-    );
-    assert!(
-        printed(&out).contains("only known for services run in containers"),
-        "{}",
-        printed(&out)
-    );
+    // What the app's processes use, after what the proxy counted.
+    let out = s.ok(&app, &["stats"]);
+    assert!(out.starts_with("Requests   "), "{out}");
+    assert!(out.contains("% of one core"), "{out}");
+    assert!(out.contains("\nMemory     "), "{out}");
+    assert!(!out.contains("\nMemory     0 MiB"), "{out}");
+    assert!(!out.contains("Network"), "not known, so not said: {out}");
+    assert_eq!(out.contains("Disk"), !cfg!(windows), "{out}");
 
     // Variables.
     let out = s.ok(&app, &["variables", "set", "GREETING=hello world", "A=1"]);
@@ -601,11 +595,10 @@ fn requests_are_counted_and_kept_across_a_restart() {
     let app = s.app("site", &[("index.html", "counted")]);
     s.ok(&app, &["init", "tally"]);
     s.ok(&app, &["up"]);
-    // What `stats` says before it gets to usage, which this runtime has none of.
+    // What `stats` says before it gets to usage.
     let stats = |s: &Server| {
-        let out = s.cli(&app, &["stats"]);
-        assert!(!out.status.success(), "usage is for containers only");
-        String::from_utf8_lossy(&out.stdout).into_owned()
+        let all = s.ok(&app, &["stats"]);
+        all.lines().next().unwrap_or_default().to_string()
     };
     // Waiting for the app to start is not a request from anyone.
     assert_eq!(stats(&s).trim_end(), "Requests   none in the last hour");
@@ -2998,6 +2991,10 @@ fn a_shell_in_a_terminal(s: &Server, app: &Path) {
         shell.until(|said| said.contains("40") && said.contains("120")),
         None
     );
+    // It opens where the build is.
+    let list = if cfg!(windows) { "dir /b" } else { "ls" };
+    shell.send(json!({ "text": format!("{list}\r") }));
+    assert_eq!(shell.until(|said| said.contains("index.html")), None);
     shell.send(json!({ "size": [31, 97] }));
     std::thread::sleep(Duration::from_millis(300));
     shell.send(json!({ "text": format!("{ask}\r") }));

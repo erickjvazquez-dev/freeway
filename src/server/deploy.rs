@@ -625,6 +625,7 @@ pub fn copy_ids(st: &AppState, dep_id: &str) -> Vec<String> {
 /// What a deployment is using now: its copies together, against their
 /// limits together. `None` where the runtime cannot tell.
 pub async fn usage_of(st: &AppState, dep_id: &str) -> Option<crate::model::Usage> {
+    let both = |a: Option<u64>, b: Option<u64>| a.zip(b).map(|(a, b)| a + b);
     let mut total: Option<crate::model::Usage> = None;
     // Any copy may be gone, the first included; the rest still count.
     for id in copy_ids(st, dep_id) {
@@ -636,10 +637,10 @@ pub async fn usage_of(st: &AppState, dep_id: &str) -> Option<crate::model::Usage
                 sum.cpu_percent += one.cpu_percent;
                 sum.memory_bytes += one.memory_bytes;
                 sum.memory_limit_bytes += one.memory_limit_bytes;
-                sum.network_in_bytes += one.network_in_bytes;
-                sum.network_out_bytes += one.network_out_bytes;
-                sum.disk_read_bytes += one.disk_read_bytes;
-                sum.disk_write_bytes += one.disk_write_bytes;
+                sum.network_in_bytes = both(sum.network_in_bytes, one.network_in_bytes);
+                sum.network_out_bytes = both(sum.network_out_bytes, one.network_out_bytes);
+                sum.disk_read_bytes = both(sum.disk_read_bytes, one.disk_read_bytes);
+                sum.disk_write_bytes = both(sum.disk_write_bytes, one.disk_write_bytes);
             }
             None => total = Some(one),
         }

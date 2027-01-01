@@ -1743,13 +1743,21 @@ fn last_hour(past: &[crate::model::UsagePoint]) -> Option<String> {
     let peak = past.iter().map(|p| p.memory_bytes).max()?;
     let busiest = past.iter().map(|p| p.cpu_percent).fold(0.0, f64::max);
     let mean = past.iter().map(|p| p.cpu_percent).sum::<f64>() / past.len() as f64;
+    let grew = |of: fn(&crate::model::UsagePoint) -> Option<u64>| {
+        let known: Vec<u64> = past.iter().filter_map(of).collect();
+        (!known.is_empty()).then(|| amount(moved(known.into_iter())))
+    };
+    let pair = |what, a, b: Option<String>, one, two| {
+        let (a, b): (String, String) = Option::zip(a, b)?;
+        Some(format!("; {what} {a} {one}, {b} {two}"))
+    };
+    let (came, went) = (grew(|p| p.network_in_bytes), grew(|p| p.network_out_bytes));
+    let (read, written) = (grew(|p| p.disk_read_bytes), grew(|p| p.disk_write_bytes));
     Some(format!(
-        "Last hour  memory peaked at {}; processor averaged {mean:.1}%, peaked at {busiest:.1}%; network {} in, {} out; disk {} read, {} written ({} samples)",
+        "Last hour  memory peaked at {}; processor averaged {mean:.1}%, peaked at {busiest:.1}%{}{} ({} samples)",
         mib(peak),
-        amount(moved(past.iter().filter_map(|p| p.network_in_bytes))),
-        amount(moved(past.iter().filter_map(|p| p.network_out_bytes))),
-        amount(moved(past.iter().filter_map(|p| p.disk_read_bytes))),
-        amount(moved(past.iter().filter_map(|p| p.disk_write_bytes))),
+        pair("network", came, went, "in", "out").unwrap_or_default(),
+        pair("disk", read, written, "read", "written").unwrap_or_default(),
         past.len()
     ))
 }
@@ -1821,8 +1829,7 @@ fn millis(us: u64) -> String {
 
 /// Show what was asked of the linked service and what it is using right now.
 pub fn stats(ctx: &Ctx) -> Result<()> {
-    // First, because the proxy counts on every runtime, and usage is only
-    // known for containers.
+    // First, because the proxy's count is there also when the app is not.
     let asked: Vec<crate::model::RequestPoint> = ctx.client.get(&format!(
         "/services/{}/requests/history{}",
         ctx.service()?,
@@ -1838,16 +1845,21 @@ pub fn stats(ctx: &Ctx) -> Result<()> {
         mib(usage.memory_bytes),
         mib(usage.memory_limit_bytes)
     );
-    say!(
-        "Network    {} in, {} out since it started",
-        amount(usage.network_in_bytes),
-        amount(usage.network_out_bytes)
-    );
-    say!(
-        "Disk       {} read, {} written since it started",
-        amount(usage.disk_read_bytes),
-        amount(usage.disk_write_bytes)
-    );
+    // What is not known is left out: no figure is not the same as none used.
+    if let Some((came, went)) = usage.network_in_bytes.zip(usage.network_out_bytes) {
+        say!(
+            "Network    {} in, {} out since it started",
+            amount(came),
+            amount(went)
+        );
+    }
+    if let Some((read, written)) = usage.disk_read_bytes.zip(usage.disk_write_bytes) {
+        say!(
+            "Disk       {} read, {} written since it started",
+            amount(read),
+            amount(written)
+        );
+    }
     let past: Vec<crate::model::UsagePoint> = ctx.client.get(&format!(
         "/services/{}/usage/history{}",
         ctx.service()?,
@@ -2149,6 +2161,15 @@ mod tests {
             disk_write_bytes: Some(mib),
         };
         assert_eq!(last_hour(&[]), None);
+        // A plain process: what is not known is not said to be nothing.
+        let plain = crate::model::UsagePoint {
+            memory_bytes: 5 << 20,
+            ..Default::default()
+        };
+        assert_eq!(
+            last_hour(&[plain]).unwrap(),
+            "Last hour  memory peaked at 5 MiB; processor averaged 0.0%, peaked at 0.0% (1 samples)"
+        );
         // Out went 700 kB, 1536 kB, then back to 800 kB after a new start:
         // 836 kB more, then all 800 kB of the new total.
         assert_eq!(

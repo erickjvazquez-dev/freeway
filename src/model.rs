@@ -151,15 +151,17 @@ pub struct Usage {
     /// The service's limit, or the machine's memory if it has none.
     pub memory_limit_bytes: u64,
     /// Received and sent over the network, and read from and written to
-    /// disk, since the containers now running were started.
-    #[serde(default)]
-    pub network_in_bytes: u64,
-    #[serde(default)]
-    pub network_out_bytes: u64,
-    #[serde(default)]
-    pub disk_read_bytes: u64,
-    #[serde(default)]
-    pub disk_write_bytes: u64,
+    /// disk, since the containers or processes now running were started.
+    /// Left out where it is not known: the network of a plain process, and
+    /// on Windows its disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_in_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_out_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_read_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_write_bytes: Option<u64>,
 }
 
 /// What a service was using at one moment.

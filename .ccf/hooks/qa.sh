@@ -368,9 +368,13 @@ lingering="$(left_by_shell)"
 [ "$lingering" = "0" ] && echo "  ok   what a shell in the running container started ends with the shell" || { echo "  FAIL $lingering command(s) left running in the app's container after the shell"; fails=$((fails + 1)); }
 running_before="$(docker inspect "$api_container" --format '{{.State.Running}} {{.RestartCount}}' 2>/dev/null)"
 [ "$running_before" = "true 0" ] && echo "  ok   the app kept running through both" || { echo "  FAIL after the shells, the app's container: '$running_before'"; fails=$((fails + 1)); }
+# The command on a schedule runs in such a container too, for a moment each
+# minute. One that a shell left would stay: only names seen every time count.
+one_off() { docker ps --filter "network=$net" --format '{{.Names}}' | grep '^freeway-run-' | sort; }
 sleep 2
-left="$(docker ps --filter "network=$net" --format '{{.Names}}' | grep -c '^freeway-run-' || true)"
-[ "$left" = 0 ] && echo "  ok   a shell that ended left no container" || { echo "  FAIL $left one-off containers left after the shell"; fails=$((fails + 1)); }
+left="$(one_off)"
+for _ in $(seq 1 10); do [ -z "$left" ] && break; sleep 1; left="$(comm -12 <(echo "$left") <(one_off))"; done
+[ -z "$left" ] && echo "  ok   a shell that ended left no container" || { echo "  FAIL one-off containers left after the shell:"; for c in $left; do docker ps --no-trunc --filter "name=$c" --format '       {{.Names}} {{.Status}} {{.Command}}'; done; fails=$((fails + 1)); }
 # A port of its own: plain TCP from outside reaches the service's container.
 (cd "$WORK/api" && "$FREEWAY" set --tcp-port 17391 >/dev/null 2>&1) || { echo "  FAIL a public port could not be set"; fails=$((fails + 1)); }
 raw=000

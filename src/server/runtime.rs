@@ -320,7 +320,7 @@ fn parse_usage(line: &str) -> Option<crate::model::Usage> {
             .as_str()
             .and_then(|both| both.split_once('/'))
             .and_then(|(a, b)| Some((size_in_bytes(a)?, size_in_bytes(b)?)))
-            .unwrap_or((0, 0))
+            .unzip()
     };
     let (network_in_bytes, network_out_bytes) = pair("NetIO");
     let (disk_read_bytes, disk_write_bytes) = pair("BlockIO");
@@ -723,11 +723,12 @@ impl Runtime {
         self.docker
     }
 
-    /// What a deployment's container is using right now. `None` for the
-    /// process runtime, and for a container that is not running.
+    /// What a deployment's container, or its processes, are using right now.
+    /// `None` if it is not running.
     pub async fn usage(&self, dep_id: &str) -> Option<crate::model::Usage> {
         if !self.docker {
-            return None;
+            let supervisor = self.procs.lock().unwrap().get(dep_id).map(|p| p.pid)?;
+            return super::procs::usage(supervisor).await;
         }
         let mut c = Command::new(&self.cli);
         c.args(["stats", "--no-stream", "--format", "{{json .}}"])
@@ -2359,18 +2360,24 @@ mod tests {
         assert_eq!(usage.memory_bytes, 788 * 1024 * 1024);
         assert_eq!(
             (usage.network_in_bytes, usage.network_out_bytes),
-            (1000, 2000)
+            (Some(1000), Some(2000))
         );
-        assert_eq!((usage.disk_read_bytes, usage.disk_write_bytes), (0, 0));
+        assert_eq!(
+            (usage.disk_read_bytes, usage.disk_write_bytes),
+            (Some(0), Some(0))
+        );
         // Without them, or with something unreadable, the rest still counts.
         let plain = parse_usage(
             r#"{"CPUPerc":"1%","MemUsage":"1MiB / 2MiB","NetIO":"n/a","BlockIO":"4.1MB / 12kB"}"#,
         )
         .unwrap();
-        assert_eq!((plain.network_in_bytes, plain.network_out_bytes), (0, 0));
+        assert_eq!(
+            (plain.network_in_bytes, plain.network_out_bytes),
+            (None, None)
+        );
         assert_eq!(
             (plain.disk_read_bytes, plain.disk_write_bytes),
-            (4_100_000, 12_000)
+            (Some(4_100_000), Some(12_000))
         );
         assert_eq!(
             usage.memory_limit_bytes,

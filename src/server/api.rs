@@ -1301,7 +1301,7 @@ async fn get_usage(
         Some(usage) => Ok(Json(usage)),
         None => Err(ApiError(
             StatusCode::CONFLICT,
-            "usage is only known for services run in containers".into(),
+            "the app is not running right now".into(),
         )),
     }
 }
