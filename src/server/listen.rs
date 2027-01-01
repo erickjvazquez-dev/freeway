@@ -136,7 +136,10 @@ mod tests {
 
     /// True once the server has closed the connection (within `within`).
     fn closed_by_server(stream: &mut TcpStream, within: Duration) -> bool {
-        stream.set_read_timeout(Some(within)).unwrap();
+        // macOS refuses this on a connection the other side has closed.
+        if stream.set_read_timeout(Some(within)).is_err() {
+            return true;
+        }
         let mut buf = [0u8; 1024];
         let started = Instant::now();
         loop {
@@ -160,13 +163,15 @@ mod tests {
         }
     }
 
+    /// The answer to one request; empty if the server closed the connection.
     fn get_once(addr: SocketAddr) -> String {
         let mut s = TcpStream::connect(addr).unwrap();
-        s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-            .unwrap();
         let mut text = String::new();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let _ = s.read_to_string(&mut text);
+        // Each step can find the connection closed already.
+        let _ = s
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .and_then(|()| s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+            .and_then(|()| s.read_to_string(&mut text));
         text
     }
 
