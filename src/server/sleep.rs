@@ -180,7 +180,17 @@ pub async fn put_to_sleep(
 /// requests are shared between the copies as soon as it is marked active, so
 /// one still starting would turn its share away. `Ok` once requests can be
 /// sent to it (also when something else woke it first).
+///
+/// A task of its own: a request is dropped where it stands when whoever made
+/// it hangs up, and the app would be left running but marked asleep.
 pub async fn wake(st: &Arc<AppState>, dep_id: &str) -> Result<(), String> {
+    let (st, dep_id) = (st.clone(), dep_id.to_string());
+    tokio::spawn(async move { wake_now(&st, &dep_id).await })
+        .await
+        .unwrap_or_else(|e| Err(format!("waking it failed: {e}")))
+}
+
+async fn wake_now(st: &Arc<AppState>, dep_id: &str) -> Result<(), String> {
     let gone = || "the service is no longer deployed here".to_string();
     let dep = st.db.deployment(dep_id).ok().flatten().ok_or_else(gone)?;
     let lock = st.deploy_lock(&dep.service_id, &dep.environment_id);

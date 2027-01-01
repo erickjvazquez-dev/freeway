@@ -12,6 +12,7 @@ pub mod disk;
 pub mod engine;
 #[cfg(windows)]
 mod job;
+pub mod limits;
 pub mod listen;
 pub mod metrics;
 mod procs;
@@ -588,13 +589,16 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     };
 
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let runtime = Runtime::new(
+    let mut runtime = Runtime::new(
         docker,
         cfg.container_cli.clone(),
         cfg.data_dir.join("volumes"),
         exit_tx,
         cfg.max_log_bytes,
     );
+    if !docker {
+        runtime.limiter = limits::Limiter::find();
+    }
     let st = Arc::new(AppState::new(cfg, db, runtime, proxy_addr.port())?);
 
     if st.db.token_count()? == 0 {
@@ -804,13 +808,15 @@ pub mod testing {
         )
         .unwrap();
         let (exits, _) = tokio::sync::mpsc::unbounded_channel();
-        let runtime = Runtime::new(
+        let mut runtime = Runtime::new(
             false,
             "docker".into(),
             cfg.data_dir.join("volumes"),
             exits,
             cfg.max_log_bytes,
         );
+        // The same on every system the tests run on.
+        runtime.limiter = limits::Limiter::Jobs;
         Arc::new(AppState::new(cfg, db, runtime, 8080).unwrap())
     }
 

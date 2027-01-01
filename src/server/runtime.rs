@@ -6,6 +6,7 @@
 //!   isolation. It needs nothing installed, which makes it right for trying
 //!   freeway out and for the test suite.
 
+use super::limits::{self, Limiter, Limits};
 use std::{
     collections::HashMap,
     io::Write,
@@ -40,6 +41,8 @@ pub struct Runtime {
     paused: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Process runtime only: deployment id to the code its app ended with.
     codes: Arc<Mutex<HashMap<String, i32>>>,
+    /// Process runtime only: what holds an app to its limits.
+    pub limiter: Limiter,
 }
 
 /// A running app of the process runtime. The server does not run the app
@@ -51,10 +54,20 @@ struct Proc {
     stdin: Option<tokio::process::ChildStdin>,
     /// Becomes true when the supervisor has exited.
     gone: tokio::sync::watch::Receiver<bool>,
+    /// The most memory it may use, in bytes, where that is enforced.
+    memory_limit: Option<u64>,
 }
 
 /// How long a stopped app gets before it is killed outright.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// How a supervisor holds its app to its limits: itself, or by starting it in
+/// a control group the server made.
+#[derive(Clone, Debug, Default)]
+pub struct Held {
+    pub limits: Limits,
+    pub group: Option<PathBuf>,
+}
 
 /// The body of `freeway supervise`: run one app, pass its exit code on, and
 /// stop it and everything it started when standard input closes.
@@ -62,13 +75,14 @@ pub async fn supervise(
     static_dir: Option<PathBuf>,
     line: Option<String>,
     pid_file: Option<PathBuf>,
+    held: Held,
 ) -> Result<i32, String> {
     let parent_gone = async {
         let mut stdin = tokio::io::stdin();
         let mut buf = [0u8; 64];
         while matches!(stdin.read(&mut buf).await, Ok(n) if n > 0) {}
     };
-    supervise_until(static_dir, line, pid_file, parent_gone).await
+    supervise_until(static_dir, line, pid_file, held, parent_gone).await
 }
 
 /// `supervise`, with the signal to stop given by the caller.
@@ -76,6 +90,7 @@ async fn supervise_until(
     static_dir: Option<PathBuf>,
     line: Option<String>,
     pid_file: Option<PathBuf>,
+    held: Held,
     parent_gone: impl std::future::Future<Output = ()>,
 ) -> Result<i32, String> {
     let mut c = match (static_dir, line) {
@@ -91,16 +106,31 @@ async fn supervise_until(
     };
     c.stdin(Stdio::null());
     #[cfg(unix)]
-    c.process_group(0);
+    {
+        c.process_group(0);
+        if let Some(group) = &held.group {
+            limits::start_in(&mut c, group)
+                .map_err(|e| format!("could not start the app within its limits: {e}"))?;
+        }
+    }
     let mut child = c
         .spawn()
         .map_err(|e| format!("could not start the app: {e}"))?;
     // Everything the app starts is in this job, and the job ends with this
     // supervisor, however it ends: no app is left running alone.
     #[cfg(windows)]
-    let job = child
-        .raw_handle()
-        .and_then(|h| super::job::Job::owning(h).ok());
+    let job = match child.raw_handle() {
+        Some(h) => match super::job::Job::limited(h, held.limits) {
+            Ok(job) => Some(job),
+            // Never on without the limits it was given.
+            Err(e) if held.limits.any() => {
+                let _ = child.kill().await;
+                return Err(format!("could not hold the app to its limits: {e}"));
+            }
+            Err(_) => None,
+        },
+        None => None,
+    };
     let pid = child.id();
     // Noted for the server: if this supervisor is killed outright it cannot
     // stop the app, and the server then stops it from this note.
@@ -503,7 +533,13 @@ impl Runtime {
             max_log_bytes,
             paused: Arc::default(),
             codes: Arc::default(),
+            limiter: Limiter::default(),
         }
+    }
+
+    /// Whether an app is held to the limits its service has.
+    pub fn limits_apply(&self) -> bool {
+        self.docker || self.limiter.why_not().is_none()
     }
 
     /// Run a command to the end with its output in the log. An error if it
@@ -727,8 +763,15 @@ impl Runtime {
     /// `None` if it is not running.
     pub async fn usage(&self, dep_id: &str) -> Option<crate::model::Usage> {
         if !self.docker {
-            let supervisor = self.procs.lock().unwrap().get(dep_id).map(|p| p.pid)?;
-            return super::procs::usage(supervisor).await;
+            let (supervisor, limit) = {
+                let found = self.procs.lock().unwrap();
+                found.get(dep_id).map(|p| (p.pid, p.memory_limit))?
+            };
+            let mut usage = super::procs::usage(supervisor).await?;
+            if let Some(limit) = limit {
+                usage.memory_limit_bytes = limit;
+            }
+            return Some(usage);
         }
         let mut c = Command::new(&self.cli);
         c.args(["stats", "--no-stream", "--format", "{{json .}}"])
@@ -1094,6 +1137,32 @@ impl Runtime {
         let pid_file = l.log.with_file_name(format!("{}.pid", l.dep_id));
         let _ = std::fs::remove_file(&pid_file);
         c.arg("--pid-file").arg(&pid_file);
+        let limits = Limits {
+            memory_mb: l.memory_mb,
+            cpu_milli: l.cpu_milli,
+        };
+        let mut group = None;
+        if limits.any() {
+            if let Some(why) = self.limiter.why_not() {
+                logline(
+                    &l.log,
+                    &format!("==> The memory and processor limits are not applied: {why}"),
+                );
+            } else {
+                group = self.limiter.group(&l.dep_id, limits)?;
+                for (flag, limit) in [
+                    ("--memory-mb", limits.memory_mb),
+                    ("--cpu-milli", limits.cpu_milli),
+                ] {
+                    if let Some(limit) = limit {
+                        c.arg(flag).arg(limit.to_string());
+                    }
+                }
+                if let Some(group) = &group {
+                    c.arg("--group").arg(group);
+                }
+            }
+        }
         c.current_dir(&l.artifact).envs(l.env.iter().cloned());
         c.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1113,6 +1182,10 @@ impl Runtime {
                 // Taken out of the child so that waiting on it does not close it.
                 stdin: child.stdin.take(),
                 gone,
+                memory_limit: limits
+                    .memory_mb
+                    .filter(|_| self.limits_apply())
+                    .map(|mb| u64::from(mb) << 20),
             },
         );
 
@@ -1126,6 +1199,11 @@ impl Runtime {
                 .unwrap()
                 .insert(dep_id.clone(), code.unwrap_or(1));
             stop_left_behind(&pid_file).await;
+            if let Some(group) = group {
+                // Before it is said to be gone: one started again under the
+                // same id makes this group anew.
+                limits::remove(group).await;
+            }
             let _ = gone_tx.send(true);
             // Still registered means nobody asked it to stop: it died on its own.
             let mut map = procs.lock().unwrap();
@@ -2594,6 +2672,7 @@ mod tests {
             None,
             Some(slow.into()),
             Some(note.clone()),
+            Held::default(),
             async move {
                 let _ = stopped.await;
             },
@@ -2623,18 +2702,22 @@ mod tests {
     #[tokio::test]
     async fn the_supervisor_passes_on_the_exit_code_of_an_app_that_ends() {
         let never = std::future::pending::<()>();
-        let code = supervise_until(None, Some("exit 3".into()), None, never).await;
+        let code = supervise_until(None, Some("exit 3".into()), None, Held::default(), never).await;
         assert_eq!(code, Ok(3));
         let never = std::future::pending::<()>();
         assert_eq!(
-            supervise_until(None, Some("exit 0".into()), None, never).await,
+            supervise_until(None, Some("exit 0".into()), None, Held::default(), never).await,
             Ok(0)
         );
-        assert!(
-            supervise_until(None, None, None, std::future::pending::<()>())
-                .await
-                .is_err()
-        );
+        assert!(supervise_until(
+            None,
+            None,
+            None,
+            Held::default(),
+            std::future::pending::<()>()
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]
@@ -2647,9 +2730,15 @@ mod tests {
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let started = std::time::Instant::now();
-        let run = tokio::spawn(supervise_until(None, Some(slow.into()), None, async move {
-            let _ = stopped.await;
-        }));
+        let run = tokio::spawn(supervise_until(
+            None,
+            Some(slow.into()),
+            None,
+            Held::default(),
+            async move {
+                let _ = stopped.await;
+            },
+        ));
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!run.is_finished(), "the app ended by itself");
         stop.send(()).unwrap();
@@ -2659,6 +2748,34 @@ mod tests {
             .unwrap();
         assert_eq!(code, Ok(1));
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn on_windows_an_app_gets_no_more_memory_than_its_limit() {
+        // Fails where the memory is refused.
+        let greedy = "powershell -NoProfile -Command \"$ErrorActionPreference='Stop'; \
+                      $a = New-Object byte[] 400MB; exit 7\"";
+        let with = |memory_mb| {
+            let limits = Limits {
+                memory_mb,
+                cpu_milli: None,
+            };
+            let held = Held {
+                limits,
+                group: None,
+            };
+            supervise_until(
+                None,
+                Some(greedy.into()),
+                None,
+                held,
+                std::future::pending::<()>(),
+            )
+        };
+        let (free, limited) = tokio::join!(with(None), with(Some(300)));
+        assert_eq!(free, Ok(7), "it gets the memory where there is no limit");
+        assert_eq!(limited, Ok(1));
     }
 
     #[cfg(windows)]
@@ -2683,12 +2800,14 @@ mod tests {
                     worker(&stopped_late)
                 )),
                 None,
+                Held::default(),
                 tokio::time::sleep(Duration::from_secs(1)),
             ),
             supervise_until(
                 None,
                 Some(worker(&ended_late)),
                 None,
+                Held::default(),
                 std::future::pending::<()>(),
             ),
         );

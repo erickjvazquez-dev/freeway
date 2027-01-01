@@ -405,7 +405,13 @@ done
 [ "$state" = "false" ] && echo "  ok   its container is stopped and kept" || { echo "  FAIL the sleeping service's container: running='$state'"; fails=$((fails + 1)); }
 woke_at=$(date +%s)
 check "a request wakes it and is answered" api.qa.localhost / "greeting=hola"
-echo "       (the waking request took about $(( $(date +%s) - woke_at )) s)"
+took=$(( $(date +%s) - woke_at )); echo "       (the waking request took about $took s)"
+# The request above gives up after 10 s; the app must wake all the same.
+if [ "$took" -ge 9 ]; then
+  sleep 10
+  echo "       slow: the app's log, and the load on the engine's machine"
+  (cd "$WORK/api" && "$FREEWAY" logs 2>&1 | tail -8 | sed 's/^/         /'); docker run --rm --network none redis:7-alpine cat /proc/loadavg 2>&1 | sed 's/^/         /'
+fi
 state="$(docker inspect "$api_container" --format '{{.State.Running}}' 2>/dev/null)"
 [ "$state" = "true" ] && echo "  ok   the same container runs again" || { echo "  FAIL after waking, the container: running='$state'"; fails=$((fails + 1)); }
 (cd "$WORK/api" && "$FREEWAY" logs 2>/dev/null | grep -q "Awake in") && echo "  ok   the log says when it slept and woke" || { echo "  FAIL no word of waking in the log"; fails=$((fails + 1)); }

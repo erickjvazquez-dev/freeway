@@ -64,6 +64,7 @@ pub fn systemd(exe: &str, user: Option<&str>, flags: &[String]) -> Result<String
          Restart=always\n\
          RestartSec=2\n\
          AmbientCapabilities=CAP_NET_BIND_SERVICE\n\
+         Delegate=cpu memory\n\
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n"
@@ -283,6 +284,7 @@ User=me
 Restart=always
 RestartSec=2
 AmbientCapabilities=CAP_NET_BIND_SERVICE
+Delegate=cpu memory
 
 [Install]
 WantedBy=multi-user.target

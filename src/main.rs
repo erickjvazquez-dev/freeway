@@ -450,6 +450,15 @@ enum Cmd {
         /// Where to note the app's process id while it runs
         #[arg(long)]
         pid_file: Option<PathBuf>,
+        /// The most memory the app may use, in MiB
+        #[arg(long)]
+        memory_mb: Option<u32>,
+        /// The most processor time it may use, in thousandths of a core
+        #[arg(long)]
+        cpu_milli: Option<u32>,
+        /// The control group that holds it to them, on Linux
+        #[arg(long)]
+        group: Option<PathBuf>,
     },
     /// Save the server address and token. With no flags, logs in to a server on this machine.
     Login {
@@ -682,10 +691,18 @@ fn main() {
             static_dir,
             shell,
             pid_file,
+            memory_mb,
+            cpu_milli,
+            group,
         } => runtime().and_then(|rt| {
+            let limits = server::limits::Limits {
+                memory_mb,
+                cpu_milli,
+            };
+            let held = server::runtime::Held { limits, group };
             let code = rt
                 .block_on(freeway::server::runtime::supervise(
-                    static_dir, shell, pid_file,
+                    static_dir, shell, pid_file, held,
                 ))
                 .map_err(anyhow::Error::msg)?;
             // Exit here, before the runtime is dropped: dropping it would wait

@@ -132,6 +132,19 @@ impl LoginLimiter {
     }
 }
 
+/// A request that changes something runs to its end, also when whoever made it
+/// hangs up. Dropped where it stands, a stop could leave an app running that
+/// is noted as gone. Output that nobody reads any more still ends what makes it.
+async fn to_its_end(req: Request, next: Next) -> Response {
+    if req.method().is_safe() {
+        return next.run(req).await;
+    }
+    tokio::spawn(next.run(req)).await.unwrap_or_else(|e| {
+        crate::warn!("a request failed: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
+}
+
 async fn auth(State(st): St, req: Request, next: Next) -> Response {
     let ip = req
         .extensions()
@@ -2579,6 +2592,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/deployments/{id}", get(get_deployment))
         .route("/deployments/{id}/logs", get(get_logs))
         .route("/deployments/{id}/redeploy", post(redeploy))
+        .layer(middleware::from_fn(to_its_end))
         .layer(DefaultBodyLimit::max(st.cfg.max_upload_mb * 1024 * 1024))
         // Outermost, so a request without a token is refused before its body is read.
         .layer(middleware::from_fn_with_state(st.clone(), auth))

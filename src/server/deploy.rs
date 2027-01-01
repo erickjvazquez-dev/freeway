@@ -632,7 +632,7 @@ pub async fn usage_of(st: &AppState, dep_id: &str) -> Option<crate::model::Usage
     let each = each.into_iter().flatten().collect();
     let service = st.db.deployment(dep_id).ok()??.service_id;
     let limited = st.db.service(&service).ok()??.memory_mb.is_some();
-    add_up(each, limited && st.runtime.is_docker())
+    add_up(each, limited && st.runtime.limits_apply())
 }
 
 /// The use of several copies together. Each has a memory limit of its own if

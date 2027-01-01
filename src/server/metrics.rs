@@ -57,9 +57,9 @@ fn watch_use(st: &AppState, dep: &Deployment, usage: &Usage, pressure: &mut Pres
     let Some(limits) = limits_of(st, &service) else {
         return;
     };
-    // Without a limit of its own a service is measured against the whole
+    // Without a limit of its own (or one that cannot be enforced) a service is measured against the whole
     // machine, which says nothing about the service.
-    if service.memory_mb.is_some() {
+    if service.memory_mb.is_some() && st.runtime.limits_apply() {
         let share = usage.memory_bytes as f64 * 100.0 / usage.memory_limit_bytes.max(1) as f64;
         let most = limits.memory_percent;
         if pressure.note(&dep.id, MEMORY_HIGH, share, most, HIGH_FOR) {

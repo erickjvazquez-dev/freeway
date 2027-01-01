@@ -1904,6 +1904,113 @@ fn a_plain_process_runs_as_several_copies() {
 }
 
 #[test]
+fn an_app_wakes_also_when_the_one_who_asked_has_left() {
+    let mut s = Server::start();
+    s.login();
+    let app = s.app("web", &[("index.html", "up at last")]);
+    s.ok(&app, &["init", "left"]);
+    s.ok(&app, &["up"]);
+    s.ok(&app, &["set", "--sleep-after", "1"]);
+    let id = active_id(&s, "left", "web");
+    for round in 0..3 {
+        assert!(stop_server(&mut s.child));
+        let db = rusqlite::Connection::open(s.data().join("freeway.db")).unwrap();
+        let noted = db.execute("UPDATE deployments SET status='asleep' WHERE id=?1", [&id]);
+        assert_eq!(noted.unwrap(), 1);
+        drop(db);
+        (s.child, s.api, s.proxy) = spawn_server(&s.data());
+        s.login();
+
+        // Asks and hangs up, at a different moment each time.
+        let mut asker =
+            std::net::TcpStream::connect(s.proxy.trim_start_matches("http://")).unwrap();
+        std::io::Write::write_all(
+            &mut asker,
+            b"GET / HTTP/1.1\r\nHost: web.left.localhost\r\n\r\n",
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(5 + 15 * round));
+        drop(asker);
+        let began = Instant::now();
+        while !s.ok(&app, &["status"]).contains("active") {
+            assert!(
+                began.elapsed() < Duration::from_secs(15),
+                "round {round}: still asleep. {}",
+                s.ok(&app, &["logs"])
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    assert_eq!(
+        s.site("web.left.localhost", "/"),
+        (200, "up at last".into())
+    );
+}
+
+#[test]
+fn a_project_is_deleted_also_when_the_one_who_asked_has_left() {
+    let s = Server::start();
+    s.login();
+    let app = s.app("web", &[("index.html", "here")]);
+    s.ok(&app, &["init", "cut"]);
+    s.ok(&app, &["up"]);
+    for name in ["two", "three", "four"] {
+        s.ok(&app, &["add", name]);
+        s.ok(&app, &["link", "cut", name]);
+        s.ok(&app, &["up"]);
+    }
+    let token = std::fs::read_to_string(s.data().join("admin-token")).unwrap();
+    let mut asker = std::net::TcpStream::connect(s.api.trim_start_matches("http://")).unwrap();
+    let request = format!(
+        "DELETE /api/v1/projects/cut HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\n\r\n",
+        token.trim()
+    );
+    std::io::Write::write_all(&mut asker, request.as_bytes()).unwrap();
+    // Stopping four apps takes longer than this.
+    std::thread::sleep(Duration::from_millis(15));
+    drop(asker);
+    let began = Instant::now();
+    while s.ok(&app, &["list"]).contains("cut") {
+        assert!(began.elapsed() < Duration::from_secs(15), "half deleted");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_plain_process_is_held_to_its_limits_or_its_log_says_why_not() {
+    let s = Server::start();
+    s.login();
+    let app = s.app("busy", &[("readme.txt", "takes all it gets")]);
+    s.ok(&app, &["init", "limits"]);
+    let round = if cfg!(windows) {
+        "for /L %i in (0,0,1) do @rem"
+    } else {
+        "while :; do :; done"
+    };
+    s.cli(&app, &["up", "--detach"]);
+    let limits = ["--memory", "256", "--cpus", "0.2"];
+    s.ok(&app, &["set", "--start", round, "--worker", "on"]);
+    s.ok(&app, &[&["set"], &limits[..]].concat());
+    s.ok(&app, &["up"]);
+    let log = s.ok(&app, &["logs"]);
+    let stats = s.ok(&app, &["stats"]);
+    let used: f64 = stats
+        .lines()
+        .find_map(|l| l.strip_prefix("Processor")?.trim().split('%').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{stats}"));
+    let applied = !log.contains("limits are not applied");
+    assert!(applied || cfg!(unix), "{log}");
+    if !applied {
+        assert!(!stats.contains("of 256 MiB"), "{stats}");
+        assert!(used > 50.0, "{stats}");
+    } else {
+        assert!(stats.contains("of 256 MiB"), "{stats}");
+        assert!((5.0..40.0).contains(&used), "{stats}");
+    }
+}
+
+#[test]
 fn health_checks_volumes_and_rollback() {
     let s = Server::start();
     s.login();
