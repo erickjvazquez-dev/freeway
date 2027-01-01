@@ -114,6 +114,9 @@ pub struct AppState {
     /// Hostname to the deployment that is asleep behind it. Changed only
     /// while `routes` is held.
     pub sleeping: RwLock<HashMap<String, String>>,
+    /// Deployments being stopped to sleep, each with what a request that
+    /// comes for it meanwhile sets off.
+    pub dozing: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// When each deployment last had a request.
     pub activity: Arc<sleep::Activity>,
     /// What the proxy has counted for each service and not yet stored.
@@ -170,6 +173,7 @@ impl AppState {
             shells: Mutex::default(),
             sizes: Mutex::default(),
             sleeping: RwLock::default(),
+            dozing: Mutex::default(),
             activity: Arc::default(),
             tallies: RwLock::default(),
             challenges: Mutex::default(),

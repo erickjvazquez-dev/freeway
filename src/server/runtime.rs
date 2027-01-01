@@ -1551,6 +1551,19 @@ impl Runtime {
             .await;
     }
 
+    /// Docker only: end an app at once that was asked to end and has not yet.
+    pub async fn end_now(&self, dep_id: &str) {
+        if self.docker {
+            let _ = Command::new(&self.cli)
+                .args(["kill", &container_name(dep_id)])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+    }
+
     /// Docker only: start a container that exists but is stopped.
     pub async fn restart_existing(&self, dep_id: &str) -> bool {
         // No longer asleep: from here on a stop is reported as before.

@@ -9,11 +9,15 @@ use super::{
     AppState,
 };
 use crate::model::{Deployment, Service};
+use futures_util::future::join_all;
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+use tokio::sync::Notify;
 
 /// How often idle services are looked for.
 const EVERY: Duration = Duration::from_secs(15);
@@ -155,11 +159,17 @@ pub async fn put_to_sleep(
     if st.db.set_status(&dep.id, "asleep", None).is_err() {
         return false;
     }
+    let asked = Arc::new(Notify::new());
+    st.dozing
+        .lock()
+        .unwrap()
+        .insert(dep.id.clone(), asked.clone());
     st.rebuild_routes();
     if !due(svc, st.activity.idle_for(port, now)) {
         // A request slipped in before the routes changed. It is being
         // answered by the app, which stays up.
         let _ = st.db.set_status(&dep.id, "active", None);
+        st.dozing.lock().unwrap().remove(&dep.id);
         st.rebuild_routes();
         return false;
     }
@@ -170,10 +180,39 @@ pub async fn put_to_sleep(
             svc.sleep_after.unwrap_or(0)
         ),
     );
-    for (id, _) in serving(st, dep) {
-        st.runtime.pause(&id).await;
-    }
+    let copies = serving(st, dep);
+    let stop = join_all(copies.iter().map(|(id, _)| st.runtime.pause(id)));
+    let end = || join_all(copies.iter().map(|(id, _)| st.runtime.end_now(id)));
+    // One with a volume may be writing, and gets all the time it may take.
+    let patient = deploy::keeps_data(st, &svc.id);
+    stopped_or_wanted(stop, &asked, !patient, end).await;
+    st.dozing.lock().unwrap().remove(&dep.id);
     true
+}
+
+/// What an app has left to end by itself once a request waits for it. Many
+/// never do: a program that is a container's first process does not get the
+/// signal unless it asks for it, and Node does not.
+const WANTED_GRACE: Duration = Duration::from_secs(1);
+
+/// Wait until an app has stopped. When it is `asked` for meanwhile and may be
+/// hurried, it is ended after a moment, so the request does not wait for all
+/// of the time an app is given.
+async fn stopped_or_wanted<T, E: Future>(
+    stop: impl Future<Output = T>,
+    asked: &Notify,
+    hurry: bool,
+    end: impl FnOnce() -> E,
+) {
+    tokio::pin!(stop);
+    tokio::select! {
+        _ = &mut stop => return,
+        () = asked.notified(), if hurry => {}
+    }
+    if tokio::time::timeout(WANTED_GRACE, &mut stop).await.is_err() {
+        end().await;
+        stop.await;
+    }
 }
 
 /// Start a sleeping deployment again and wait until every copy of it answers:
@@ -193,6 +232,9 @@ pub async fn wake(st: &Arc<AppState>, dep_id: &str) -> Result<(), String> {
 async fn wake_now(st: &Arc<AppState>, dep_id: &str) -> Result<(), String> {
     let gone = || "the service is no longer deployed here".to_string();
     let dep = st.db.deployment(dep_id).ok().flatten().ok_or_else(gone)?;
+    if let Some(asked) = st.dozing.lock().unwrap().get(dep_id) {
+        asked.notify_one();
+    }
     let lock = st.deploy_lock(&dep.service_id, &dep.environment_id);
     let _held = lock.lock().await;
     let dep = st.db.deployment(dep_id).ok().flatten().ok_or_else(gone)?;
@@ -329,6 +371,28 @@ pub async fn run_forever(st: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_app_that_will_not_end_is_ended_when_a_request_waits() {
+        // Ends 4 s after it was told to, or as soon as it is ended.
+        let run = |asked_for: bool, hurry: bool| async move {
+            let (asked, ended) = (Notify::new(), Notify::new());
+            if asked_for {
+                asked.notify_one();
+            }
+            let began = Instant::now();
+            let stop = async {
+                let _ = tokio::time::timeout(Duration::from_secs(4), ended.notified()).await;
+            };
+            stopped_or_wanted(stop, &asked, hurry, || async { ended.notify_one() }).await;
+            began.elapsed().as_millis()
+        };
+        let (wanted, unwanted, with_data) =
+            tokio::join!(run(true, true), run(false, true), run(true, false));
+        assert!((900..3000).contains(&wanted), "{wanted} ms");
+        assert!(unwanted >= 3900, "nobody waits: {unwanted} ms");
+        assert!(with_data >= 3900, "it may be writing: {with_data} ms");
+    }
 
     fn service(sleep_after: Option<u32>, tcp_port: Option<u16>) -> Service {
         Service {

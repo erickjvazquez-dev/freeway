@@ -1869,7 +1869,7 @@ async fn unpark(st: &Arc<AppState>, dep: &Deployment) {
 }
 
 /// Whether a service keeps data that its app may still have to write out.
-fn keeps_data(st: &AppState, service_id: &str) -> bool {
+pub(super) fn keeps_data(st: &AppState, service_id: &str) -> bool {
     matches!(st.db.service(service_id), Ok(Some(s)) if s.volume_path.is_some())
 }
 

@@ -525,6 +525,9 @@ codes="$(for i in 1 2 3 4 5 6; do cat "$WORK/wake$i.code"; echo; done | tr '\n' 
   for c in $(copies_of_api -a); do docker inspect --format '    {{.Name}} {{.State.Status}}, started {{.State.StartedAt}}, ended {{.State.FinishedAt}}, exit {{.State.ExitCode}}' "$c"; docker logs --timestamps --tail 4 "$c" 2>&1 | sed 's/^/      /'; done
   (cd "$WORK/api" && "$FREEWAY" status; "$FREEWAY" logs) 2>&1 | tail -25 | sed 's/^/    /'
 }
+# This app does not end when told to, and has 10 s. Who asks for it meanwhile
+# does not wait for that; for both copies in turn it was over 20 s.
+took=$(($(date +%s) - woken)); [ "$took" -lt 10 ] && echo "  ok   without waiting until an app that does not end is given up on (${took} s)" || { echo "  FAIL they waited ${took} s for the app to end"; fails=$((fails + 1)); }
 (cd "$WORK/api" && "$FREEWAY" set --sleep-after 0 >/dev/null 2>&1) || true
 docker stop "$(copies_of_api "" | tail -1)" >/dev/null 2>&1
 bad=0; for _ in $(seq 1 6); do curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" | grep -q "greeting=hola" || bad=$((bad + 1)); done
