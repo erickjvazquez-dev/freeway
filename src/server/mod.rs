@@ -15,6 +15,7 @@ mod job;
 pub mod listen;
 pub mod metrics;
 pub mod proxy;
+pub mod pty;
 pub mod requests;
 pub mod runtime;
 pub mod secrets;

@@ -9,17 +9,17 @@ use serde_json::{json, Value};
 use std::{process::Stdio, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
+pub trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
 
 /// Rows and columns.
 pub type Size = (u16, u16);
 
-/// A terminal in a container. What is written to `stream` is typed there.
+/// A terminal in a container, or beside the apps on this machine. What is
+/// written to `stream` is typed there.
 pub struct Terminal {
-    pub stream: TokioIo<hyper::upgrade::Upgraded>,
-    host: String,
-    id: String,
+    pub stream: Box<dyn Socket>,
+    pub resizer: Resizer,
 }
 
 /// Where the engine listens: `unix:///var/run/docker.sock`,
@@ -146,34 +146,44 @@ impl Terminal {
         let stream = hyper::upgrade::on(started)
             .await
             .map_err(|e| e.to_string())?;
-        let terminal = Terminal {
-            stream: TokioIo::new(stream),
-            host,
-            id,
-        };
-        terminal.resizer().set(size).await;
-        Ok(terminal)
+        let resizer = Resizer::Engine { host, id };
+        resizer.set(size).await;
+        Ok(Terminal {
+            stream: Box::new(TokioIo::new(stream)),
+            resizer,
+        })
     }
 
-    pub fn resizer(&self) -> Resizer {
-        Resizer {
-            host: self.host.clone(),
-            id: self.id.clone(),
-        }
+    /// A shell on this machine, in a folder and with these variables.
+    pub fn here(
+        folder: &std::path::Path,
+        env: &[(String, String)],
+        size: Size,
+    ) -> Result<Self, String> {
+        let (stream, screen) = super::pty::open(folder, env, size).map_err(|e| e.to_string())?;
+        Ok(Terminal {
+            stream: Box::new(stream),
+            resizer: Resizer::Here(screen),
+        })
     }
 }
 
 /// Tells a terminal its size.
-pub struct Resizer {
-    host: String,
-    id: String,
+pub enum Resizer {
+    Engine { host: String, id: String },
+    Here(std::sync::Arc<super::pty::Screen>),
 }
 
 impl Resizer {
     /// A terminal of the wrong size still works, so failing is no error.
     pub async fn set(&self, (rows, cols): Size) {
-        let path = format!("/exec/{}/resize?h={rows}&w={cols}", self.id);
-        let _ = ask(&self.host, &path, &json!({}), false).await;
+        match self {
+            Resizer::Engine { host, id } => {
+                let path = format!("/exec/{id}/resize?h={rows}&w={cols}");
+                let _ = ask(host, &path, &json!({}), false).await;
+            }
+            Resizer::Here(screen) => screen.set((rows, cols)),
+        }
     }
 }
 

@@ -125,7 +125,7 @@ freeway variables import [FILE]    set every variable of a .env file
 freeway run --local -- CMD         run a command on this computer with the service's variables, as in `freeway run --local -- npm run dev`
 freeway run -- CMD                 run one command in the live build, with its variables and volume; output shows as it is printed
 freeway connect                    the linked database's own client, signed in (psql, mysql, mongosh, redis-cli); `freeway connect < seed.sql` runs a script
-freeway shell [--running]          a shell in a new container of the live build, or with --running inside the running container, in a real terminal with the docker runtime
+freeway shell [--running]          a shell in a new container of the live build, or with --running inside the running container, in a real terminal; where apps run as plain processes, a shell in the build's folder
 freeway cron [add "0 3 * * *" -- CMD | remove ID]   commands on a schedule (UTC)
 freeway backup [schedule "0 3 * * *" --keep N | unschedule | list | restore ID | download ID FILE | upload FILE | remove ID]   back up the service's volume
 freeway activity [--all] [--limit N]   who did what, newest first

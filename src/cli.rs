@@ -1202,8 +1202,9 @@ pub fn shell(ctx: &Ctx, running: bool) -> Result<()> {
     } else {
         (
             "",
-            "A shell in a new container of the live build, with its variables and volume; \
-             not the running container (`--running` for that). Type exit to leave.",
+            "A shell in the live build, with its variables and volume: in a new container, \
+             not the running one (`--running` for that), or in the build's folder where \
+             apps run as plain processes. Type exit to leave.",
         )
     };
     if let Some(why) = open(ctx, inside, note)? {

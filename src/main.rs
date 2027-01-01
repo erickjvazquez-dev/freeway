@@ -436,6 +436,10 @@ enum Cmd {
     Server(ServerArgs),
     #[command(hide = true)]
     StaticServe { dir: PathBuf },
+    /// The shell in a terminal the server opened
+    #[cfg(windows)]
+    #[command(hide = true)]
+    ConsoleShell,
     /// Run one app for the server and stop it when the server goes away
     #[command(hide = true)]
     Supervise {
@@ -668,6 +672,11 @@ fn main() {
             rt.shutdown_timeout(std::time::Duration::from_secs(3));
             ran
         }),
+        #[cfg(windows)]
+        Cmd::ConsoleShell => match server::pty::console_shell() {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e.into()),
+        },
         Cmd::StaticServe { dir } => runtime().and_then(|rt| rt.block_on(staticserve::serve(dir))),
         Cmd::Supervise {
             static_dir,

@@ -2454,6 +2454,7 @@ fn a_pre_deploy_command_runs_before_the_new_version_and_can_stop_it() {
         assert!(out.status.success(), "{text}");
         assert!(text.contains("it is shell-kept"), "{text}");
     }
+    a_shell_in_a_terminal(&s, &app);
     // Searching the log: only the lines with the text, whole.
     let all = s.ok(&app, &["logs"]);
     // (The latest deployment here is the one its pre-deploy command stopped.)
@@ -2906,4 +2907,141 @@ fn alerts_tell_of_a_failed_deploy_and_a_crash_and_of_nothing_else() {
     assert!(s.ok(&app, &["alerts"]).contains("No alerts are set."));
     assert!(!s.cli(&app, &["up"]).status.success());
     messages(3);
+}
+
+/// What a terminal's shell has said so far, and how to type into it.
+struct Typing<'a> {
+    s: &'a Server,
+    session: String,
+    parts: std::sync::mpsc::Receiver<Value>,
+    said: String,
+}
+
+impl Typing<'_> {
+    fn open<'a>(s: &'a Server, service: &str) -> Typing<'a> {
+        let (tell, parts) = std::sync::mpsc::channel();
+        let answer = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap()
+            .post(format!(
+                "{}/api/v1/services/{service}/shell?rows=40&cols=120",
+                s.api
+            ))
+            .bearer_auth(&s.token)
+            .send()
+            .unwrap();
+        assert!(answer.status().is_success(), "{}", answer.status());
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(answer).lines() {
+                let Ok(line) = line else { return };
+                if tell.send(serde_json::from_str(&line).unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        let first: Value = parts.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(first["terminal"], true, "{first}");
+        Typing {
+            s,
+            session: first["session"].as_str().unwrap().into(),
+            parts,
+            said: String::new(),
+        }
+    }
+
+    fn send(&self, what: Value) {
+        let path = format!("/shells/{}/input", self.session);
+        assert_eq!(self.s.api("POST", &path, Some(what)).0, 200);
+    }
+
+    /// Read until what was said since the last call passes, or the shell ends;
+    /// returns its last word if it did.
+    fn until(&mut self, enough: impl Fn(&str) -> bool) -> Option<Value> {
+        self.said.clear();
+        loop {
+            let part = self.parts.recv_timeout(Duration::from_secs(20));
+            let part = part.unwrap_or_else(|e| panic!("{e}; it said {:?}", self.said));
+            if part["ok"].is_boolean() {
+                return Some(part);
+            }
+            let text = part["out"].as_str().unwrap();
+            // What a console asks the terminal it is shown in, and waits for.
+            for (asked, answer) in [("\x1b[6n", "\x1b[1;1R"), ("\x1b[c", "\x1b[?62c")] {
+                if text.contains(asked) {
+                    self.send(json!({ "text": answer }));
+                }
+            }
+            self.said.push_str(text);
+            if enough(&self.said) {
+                return None;
+            }
+        }
+    }
+}
+
+/// The shell of an app that runs as a plain process: in a terminal that knows
+/// its size, follows it, and takes what it started along when it is left.
+fn a_shell_in_a_terminal(s: &Server, app: &Path) {
+    let link = std::fs::read_to_string(app.join(".freeway.json")).unwrap();
+    let link: Value = serde_json::from_str(&link).unwrap();
+    let service = link["service"].as_str().unwrap();
+    let ask = if cfg!(windows) {
+        "mode con"
+    } else {
+        "stty size"
+    };
+    let mut shell = Typing::open(s, service);
+    shell.send(json!({ "text": format!("{ask}\r") }));
+    assert_eq!(
+        shell.until(|said| said.contains("40") && said.contains("120")),
+        None
+    );
+    shell.send(json!({ "size": [31, 97] }));
+    std::thread::sleep(Duration::from_millis(300));
+    shell.send(json!({ "text": format!("{ask}\r") }));
+    assert_eq!(
+        shell.until(|said| said.contains("31") && said.contains("97")),
+        None
+    );
+    // Ctrl+C ends what runs in it and not the shell.
+    let wait = if cfg!(windows) {
+        "ping -n 60 127.0.0.1"
+    } else {
+        "sleep 60"
+    };
+    shell.send(json!({ "text": format!("{wait}\r") }));
+    std::thread::sleep(Duration::from_millis(1000));
+    let stopped = Instant::now();
+    shell.send(json!({ "text": "\u{3}" }));
+    std::thread::sleep(Duration::from_millis(500));
+    let sum = if cfg!(windows) {
+        "set /a 6*7000"
+    } else {
+        "echo $((6*7000))"
+    };
+    shell.send(json!({ "text": format!("{sum}\r") }));
+    assert_eq!(shell.until(|said| said.contains("42000")), None);
+    let took = stopped.elapsed();
+    assert!(took < Duration::from_secs(15), "Ctrl+C took {took:?}");
+    shell.send(json!({ "text": "exit\r" }));
+    let end = shell.until(|_| false).unwrap();
+    assert_eq!(end["ok"], true, "{end}");
+
+    // Left in the middle of something: that is stopped as well.
+    let late = s.dir.path().join("late-terminal.txt");
+    let shown = late.display();
+    let slow = if cfg!(windows) {
+        format!("echo be^gun& ping -n 5 127.0.0.1 >nul& echo x> \"{shown}\"")
+    } else {
+        format!("echo be''gun; sleep 4; echo x > '{shown}'")
+    };
+    let mut shell = Typing::open(s, service);
+    shell.send(json!({ "text": format!("{slow}\r") }));
+    assert_eq!(shell.until(|said| said.contains("begun")), None);
+    shell.send(json!({ "end": true }));
+    assert!(shell.until(|_| false).is_some());
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(!late.exists(), "it went on after the terminal was left");
 }

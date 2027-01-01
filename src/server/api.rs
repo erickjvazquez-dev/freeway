@@ -1234,7 +1234,7 @@ async fn open_shell(
         deploy::plan_run(&st, &svc, &env)
     }
     .map_err(conflict)?;
-    let body = match size.filter(|_| st.runtime.is_docker()) {
+    let body = match size {
         Some(size) => match deploy::open_terminal(&st, &plan, program, size)
             .await
             .map_err(conflict)?

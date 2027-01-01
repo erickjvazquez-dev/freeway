@@ -904,6 +904,10 @@ impl Runtime {
         program: Option<&str>,
         size: super::engine::Size,
     ) -> Result<super::engine::Terminal, String> {
+        if !self.docker {
+            let folder = Path::new(&l.artifact);
+            return super::engine::Terminal::here(folder, &l.env, size);
+        }
         let container = match &l.inside {
             Some(target) => container_name(target),
             None => {
@@ -928,8 +932,12 @@ impl Runtime {
         super::engine::Terminal::open(&self.cli, &container, &mark, program, size).await
     }
 
-    /// Stop everything a terminal's shell started.
+    /// Stop everything a terminal's shell started. One on this machine ends
+    /// with its stream.
     pub async fn close_terminal(&self, l: &Launch) {
+        if !self.docker {
+            return;
+        }
         let mut c = Command::new(&self.cli);
         match &l.inside {
             Some(target) => c

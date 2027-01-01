@@ -986,7 +986,6 @@ pub async fn open_terminal(
         .await;
     let (st, plan) = (st.clone(), plan.clone());
     tokio::spawn(async move {
-        let resizer = terminal.resizer();
         let until = tokio::time::sleep(SHELL_LIMIT);
         tokio::pin!(until);
         // The start of a character whose rest has not come yet.
@@ -1011,7 +1010,7 @@ pub async fn open_terminal(
                 }
                 Ok(()) = resized.changed() => {
                     let size = *resized.borrow_and_update();
-                    resizer.set(size).await;
+                    terminal.resizer.set(size).await;
                 }
                 // Nobody looks at it any more.
                 _ = lines.closed() => break None,
@@ -1020,6 +1019,7 @@ pub async fn open_terminal(
         };
         st.shells.lock().unwrap().remove(&session);
         st.sizes.lock().unwrap().remove(&session);
+        drop(terminal);
         st.runtime.close_terminal(&plan).await;
         let _ = lines
             .send(say(
