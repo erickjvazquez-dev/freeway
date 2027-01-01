@@ -65,7 +65,7 @@ The owner's direction: deploy his own repos with Freeway, starting with `context
 - [ ] FLAKE-5 Seen once in the container QA (2026-12-31, processor at 88-100% from other work): 3 s after a crashed container answered again, neither its new output nor Freeway's own line about the restart was in the log. On a quiet machine it takes about 2 s, so it was probably late, not lost; not proven. The QA now waits up to 40 s, prints the time, fails if the output is missing or there twice, and then shows the engine's own copy.
 - [ ] FLAKE-1 Seen once on Windows (2026-12-26): after a failed deploy the old version answered 502. Not reproduced in 52 further runs; the test now prints status and logs when it happens. Find the cause if it recurs.
 - [ ] COV-1 Coverage campaign. Floor 92 (CI on Linux 94.74%, Windows 93.37%, tests and container QA together). Left: `cli.rs` and the rest of `server/runtime.rs`.
-- [ ] PERF-1 Proxy speed. Done: hyper client instead of reqwest (likely 5–10% faster, see docs/quality.md). Left: measure on a quiet machine; look at per-request allocations (URL string, header copies); the proxy does each request twice, so the ceiling is about half of direct speed.
+- [ ] PERF-1 Proxy speed. Done: hyper client instead of reqwest (likely 5–10% faster, see docs/quality.md). Tried and not taken: `mimalloc` (2026-12-31, no gain over 12 rounds on Windows, 5 MiB more memory). Left: measure on a quiet machine; look at per-request allocations (URL string, header copies); the proxy does each request twice, so the ceiling is about half of direct speed.
 
 
 

@@ -143,6 +143,22 @@ The owner's Railway project (Python, FastAPI, PyTorch; 1,836 files; a 12 GB imag
 
 Not measured: the same deploy on Railway, so there is no side-by-side time.
 
+### 2026-12-31, another memory allocator: tried and not taken
+
+The same commit (v0.1.7) with and without `mimalloc` 3.7.3 as the allocator, on
+Windows, compared with `bench-compare.mjs`, 40,000 requests per test. The first 6
+rounds looked like a gain, short of proof. So 12 new ones were run, with the bar
+set before: higher in at least 10 of 12.
+
+| Measure | First 6 rounds, median change within a round | 12 new rounds, the same | Higher in |
+|---|---|---|---|
+| proxy 64 conn, req/s | +9.8% (5 of 6) | +1.3% | 7 of 12 |
+| proxy 1 conn, req/s | +14.2% (5 of 6) | +2.5% | 6 of 12 |
+| API list, req/s | +2.0% (4 of 6) | +0.5% | 8 of 12 |
+
+The most memory a server held rose from 23–26 MiB to 29–31 MiB, in every run.
+More memory for no gain that can be shown, so it was left out. Not tried: Linux.
+
 ### 2026-12-30, counting requests in the proxy
 
 Every request now updates a few counters. Measured against the build without
