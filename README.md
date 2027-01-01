@@ -148,7 +148,7 @@ works on Linux and macOS runners, which must be able to reach the server.
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: erickjvazquez-dev/freeway@v0.1.7
+- uses: erickjvazquez-dev/freeway@v0.1.8
   with:
     server: https://freeway.example.com
     token: ${{ secrets.FREEWAY_TOKEN }}   # freeway token create ci --role deploy --project shop
