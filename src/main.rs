@@ -87,6 +87,10 @@ struct ServerArgs {
     /// includes what other programs on this machine have built. 0 leaves it alone.
     #[arg(long, env = "FREEWAY_BUILD_CACHE_GB", default_value_t = 0)]
     build_cache_gb: u64,
+    /// A folder on another disk (or a network drive) that gets a copy of every
+    /// backup, and once a day of the server's own database. It must exist.
+    #[arg(long, env = "FREEWAY_COPY_BACKUPS_TO", value_name = "FOLDER")]
+    copy_backups_to: Option<PathBuf>,
     /// Address of a proxy in front of freeway whose X-Forwarded-For and
     /// X-Forwarded-Proto are passed on to apps. Repeat it, or separate with commas.
     #[arg(long, env = "FREEWAY_TRUSTED_PROXIES", value_delimiter = ',')]
@@ -137,6 +141,9 @@ fn server_flags(a: &ServerArgs, data_dir: &std::path::Path) -> Vec<String> {
     add("--max-connections", a.max_connections.to_string());
     add("--repo-poll", a.repo_poll.to_string());
     add("--build-cache-gb", a.build_cache_gb.to_string());
+    if let Some(folder) = &a.copy_backups_to {
+        add("--copy-backups-to", folder.to_string_lossy().into_owned());
+    }
     for ip in &a.trusted_proxy {
         add("--trusted-proxy", ip.to_string());
     }
@@ -156,6 +163,9 @@ fn print_unit(mut a: ServerArgs) -> anyhow::Result<()> {
     let data_dir = std::path::absolute(a.data_dir.clone().unwrap_or_else(cli::default_data_dir))?;
     if let Some(file) = &a.acme_ca_file {
         a.acme_ca_file = Some(std::path::absolute(file)?);
+    }
+    if let Some(folder) = &a.copy_backups_to {
+        a.copy_backups_to = Some(std::path::absolute(folder)?);
     }
     // systemd keeps what a service prints; elsewhere it would be lost.
     a.log_file = match a.log_file.take() {
@@ -669,6 +679,7 @@ fn main() {
                 max_connections: a.max_connections,
                 repo_poll_secs: a.repo_poll,
                 build_cache_gb: a.build_cache_gb,
+                copy_backups_to: a.copy_backups_to,
                 tls_addr: a.tls_addr,
                 acme: server::acme::directory_url(&a.acme).map_err(anyhow::Error::msg)?,
                 keep_http: a.keep_http,
@@ -873,6 +884,7 @@ mod tests {
             ("--max-connections", "11"),
             ("--repo-poll", "12"),
             ("--build-cache-gb", "13"),
+            ("--copy-backups-to", "/mnt/other"),
             ("--log-file", "/var/log/freeway.log"),
             ("--trusted-proxy", "10.0.0.1"),
             ("--trusted-proxy", "::1"),

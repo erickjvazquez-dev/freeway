@@ -1347,6 +1347,24 @@ impl Db {
         )
     }
 
+    /// Those that can be restored, oldest first.
+    pub fn ready_backups(&self) -> R<Vec<Backup>> {
+        self.list(
+            &format!("SELECT {BACKUP} FROM backups WHERE state='ready' ORDER BY rowid"),
+            [],
+            backup_row,
+        )
+    }
+
+    /// Write this database, which is the file `own`, to a new file as it is at
+    /// one moment. Over a connection of its own, so nothing waits for it.
+    pub fn snapshot(&self, own: &Path, to: &Path) -> R<()> {
+        let reader = Connection::open_with_flags(own, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        reader.busy_timeout(std::time::Duration::from_secs(10))?;
+        reader.execute("VACUUM INTO ?1", [to.to_string_lossy()])?;
+        Ok(())
+    }
+
     /// Those a server was working on.
     pub fn busy_backups(&self) -> R<Vec<Backup>> {
         self.list(

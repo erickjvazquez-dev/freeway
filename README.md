@@ -26,7 +26,7 @@ and the command-line client. It stores everything in one SQLite file.
   `DATABASE_URL=${{postgres.DATABASE_URL}}`, or to its own as `${{KEY}}`; a reference inside what is referred to is followed.
 - **Environments** (production, staging, ...) with separate variables and deployments.
 - **Private networking** between a project's containers, by service name.
-- **Volume backups**: `freeway backup` stops the app cleanly while requests wait, copies its volume and starts it again; `freeway backup restore ID` unpacks the data into a second volume while the app runs, backs up what is there, and only then changes over; if anything fails before that, nothing has changed. It needs disk space for both. `freeway backup schedule "0 3 * * *" --keep 7` does it every night at 03:00 UTC and keeps the last seven; one that was missed because the server was off is made when it is back, and one that fails is sent to the project's alerts address. The files stay in the server's data folder, which is no help if that disk is lost: `freeway backup download ID FILE` saves one elsewhere, and `freeway backup upload FILE` takes it in again, on this server or another. It works on both runtimes, and a backup made on one can be restored on the other. On the process runtime on Windows an app is ended without being asked first, so what it had not yet written is not in the backup, and a backup with symbolic links in it can only be restored there by an account that may create them. (Postgres, MySQL and MongoDB keep their passwords in their data: after restoring into a new service, set its password variables to those of the old one.) They are not encrypted, only an admin token can fetch them, and deleting the service deletes them. No `freeway run` or scheduled command starts meanwhile; one that is already running is not stopped. Docker runtime only. All of this is in the dashboard too, on the page of a service with a volume.
+- **Volume backups**: `freeway backup` stops the app cleanly while requests wait, copies its volume and starts it again; `freeway backup restore ID` unpacks the data into a second volume while the app runs, backs up what is there, and only then changes over; if anything fails before that, nothing has changed. It needs disk space for both. `freeway backup schedule "0 3 * * *" --keep 7` does it every night at 03:00 UTC and keeps the last seven; one that was missed because the server was off is made when it is back, and one that fails is sent to the project's alerts address. The files stay in the server's data folder, which is no help if that disk is lost: start the server with `--copy-backups-to FOLDER` (see [Losing the server's disk](#losing-the-servers-disk)). `freeway backup download ID FILE` saves one by hand, and `freeway backup upload FILE` takes it in again, on this server or another. It works on both runtimes, and a backup made on one can be restored on the other. On the process runtime on Windows an app is ended without being asked first, so what it had not yet written is not in the backup, and a backup with symbolic links in it can only be restored there by an account that may create them. (Postgres, MySQL and MongoDB keep their passwords in their data: after restoring into a new service, set its password variables to those of the old one.) They are not encrypted, only an admin token can fetch them, and deleting the service deletes them (not their copies in the second folder). No `freeway run` or scheduled command starts meanwhile; one that is already running is not stopped. Docker runtime only. All of this is in the dashboard too, on the page of a service with a volume.
 - **A limit on the build cache**: Docker keeps the steps of every image build and by default does not give the space back. `freeway server --build-cache-gb 20` removes the oldest of it after each deploy, down to 20 GB; what an existing image uses is not counted. It is off unless you set it, because Docker has one build cache for the whole machine: it also removes what your other projects have cached, which they then build again. It needs a Docker that knows `docker builder prune --max-used-space`; one that does not is said in the server's output.
 - **Volumes**, **deploy logs**, **rollback** to an earlier build.
 - **Deploy on push**: a service created from a repository is deployed again when its branch gets a new commit. The server checks every minute (`--repo-poll`), so it works on a machine the git host cannot reach. `freeway set --deploy-on-push off` turns this off for one service: its commits then wait for `freeway deploy`, or are deployed when you turn it on again (previews of pull requests have their own switch). Other environments are deployed by hand until they get a branch of their own: `freeway environment staging`, then `freeway branch develop`, and from its first deploy on staging follows `develop` while production follows the service's branch; `freeway branch` lists them. With `watchPatterns` in `railway.toml`, a commit that changes none of those paths is skipped. For a deploy the moment you push, `freeway webhook` prints an address and a secret to add as a webhook on GitHub, GitLab, Gitea or Forgejo; the server must be reachable from there. A push notice is accepted only with a valid signature (HMAC-SHA256), or from GitLab with the secret itself (its field "Secret token"; its newer signing tokens are not supported, so use an HTTPS address), and its contents are not trusted: it only makes the server check the repository at once.
@@ -267,6 +267,28 @@ To undo it all: `launchctl bootout gui/$(id -u)/freeway` and delete the file, or
   soon as the container has started, or through the environment of the engine command.
   They are not on its command line. Anyone allowed to use the container engine can still
   read them with `docker inspect`; that access is equal to root on the machine.
+
+## Losing the server's disk
+
+`freeway server --copy-backups-to /mnt/other` copies every backup of a volume to a folder
+you choose, and once a day the server's own database (projects, services, variables,
+tokens), of which it keeps seven. Use another disk, a network drive, or a folder that
+another program sends elsewhere; freeway itself does not upload to S3 or the like.
+
+- The folder must exist. Freeway does not create it, so that a disk that is not mounted is
+  noticed. What is missing is copied within a minute of the folder being back, and when that
+  has failed for about five minutes every alerts address is told.
+- A backup you remove, or that made room for a newer one, is removed there too, unless the
+  folder is away at that moment. When a service is deleted its copies stay; remove them yourself.
+- The copies are not encrypted. The key of the variables, `secret.key` in the data folder, is
+  not copied, as next to the database it would protect nothing: **save it somewhere else once**.
+  Without it the variables are lost.
+- Use one folder per server.
+
+To rebuild a server: put `secret.key` and the newest `server/freeway-<day>.db`, renamed to
+`freeway.db`, into an empty data folder and start the server with it. Your tokens still work.
+Deploy each service again (builds are not copied), then for each volume
+`freeway backup upload FILE` and `freeway backup restore ID`.
 
 ## What is missing
 

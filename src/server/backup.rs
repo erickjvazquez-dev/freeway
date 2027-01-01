@@ -1,7 +1,7 @@
 //! Backups of a service's volume: made with the app stopped, so what is on
 //! disk is complete, and kept in the data folder as compressed archives.
 
-use super::{deploy, runtime, sleep, AppState};
+use super::{copies, deploy, runtime, sleep, AppState};
 use crate::{
     model::{Backup, Deployment, Environment, Service},
     schedule::Schedule,
@@ -536,6 +536,7 @@ fn forget_old(st: &AppState, svc: &Service, env: &Environment) {
         .chain(kept.iter().filter(|b| b.state == "failed").skip(MAX_FAILED));
     for old in old {
         forget(st, old);
+        copies::forget(st, &old.id);
     }
 }
 
@@ -549,6 +550,7 @@ pub fn remove(st: &AppState, backup: &Backup) -> Result<(), String> {
         _ => {}
     }
     st.db.delete_backup(&backup.id).map_err(es)?;
+    copies::forget(st, &backup.id);
     Ok(())
 }
 

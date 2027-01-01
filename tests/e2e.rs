@@ -28,7 +28,13 @@ fn spawn_server(data: &Path) -> (Child, String, String) {
 /// As `spawn_server`, with its output and errors going where `to` says.
 fn spawn_server_printing_to(data: &Path, to: fn() -> Stdio) -> (Child, String, String) {
     let _ = std::fs::remove_file(data.join("server.json"));
-    let mut child = Command::new(BIN)
+    let mut server = Command::new(BIN);
+    // A folder of this name next to the data is where backups are copied to.
+    let copies = data.with_file_name("copies");
+    if copies.is_dir() {
+        server.env("FREEWAY_COPY_BACKUPS_TO", copies);
+    }
+    let mut child = server
         .args([
             "server",
             "--api-addr",
@@ -2260,6 +2266,91 @@ fn versions_that_share_a_volume_never_run_at_the_same_time() {
 }
 
 /// Backups without a container engine: the volume is a folder.
+#[test]
+fn a_server_whose_disk_is_lost_is_rebuilt_from_the_copies() {
+    let mut s = Server::start();
+    let copies = s.data().with_file_name("copies");
+    s.login();
+    let app = locking_app(&s, "store", 0);
+    s.ok(&app, &["init", "lost"]);
+    s.ok(&app, &["add", "store"]);
+    s.ok(&app, &["link", "lost", "store"]);
+    s.ok(&app, &["set", "--volume", "/data"]);
+    s.ok(&app, &["variables", "set", "COLOUR=blue"]);
+    s.ok(&app, &["up"]);
+    let link: Value =
+        serde_json::from_str(&std::fs::read_to_string(app.join(".freeway.json")).unwrap()).unwrap();
+    let id = link["service"].as_str().unwrap().to_string();
+    let volume = |s: &Server| s.data().join("volumes").join(format!("{id}-production"));
+    std::fs::write(volume(&s).join("precious.txt"), "years of work").unwrap();
+    s.ok(&app, &["backup"]);
+
+    // Copied from the start of the server that is told to, what was there
+    // before too.
+    std::fs::create_dir(&copies).unwrap();
+    s.restart();
+    s.login();
+    let folder = copies.join("backups").join(format!("lost-store-{id}"));
+    let copy = {
+        let began = Instant::now();
+        loop {
+            let found = std::fs::read_dir(&folder).ok().and_then(|files| {
+                files
+                    .flatten()
+                    .map(|f| f.path())
+                    .find(|p| p.to_string_lossy().ends_with(".tar.gz"))
+            });
+            let database = copies.join("server").read_dir().ok().and_then(|files| {
+                files
+                    .flatten()
+                    .map(|f| f.path())
+                    .find(|p| p.extension().is_some_and(|e| e == "db"))
+            });
+            if let (Some(backup), Some(database)) = (found, database) {
+                break (backup, database);
+            }
+            assert!(began.elapsed() < Duration::from_secs(20), "nothing copied");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    // The disk is gone. What is left: the copies and the key, kept elsewhere.
+    let key = std::fs::read(s.data().join("secret.key")).unwrap();
+    assert!(stop_server(&mut s.child));
+    std::fs::rename(s.data(), s.data().with_file_name("lost")).unwrap();
+    std::fs::create_dir(s.data()).unwrap();
+    std::fs::write(s.data().join("secret.key"), key).unwrap();
+    std::fs::copy(&copy.1, s.data().join("freeway.db")).unwrap();
+    (s.child, s.api, s.proxy) = spawn_server(&s.data());
+    // The tokens are in the database, so the one in use still works.
+    let login = [
+        "login",
+        "--server",
+        s.api.as_str(),
+        "--token",
+        s.token.trim(),
+    ];
+    s.ok(&app, &login);
+    s.ok(&app, &["up"]);
+    let variables = s.ok(&app, &["variables"]);
+    assert!(variables.contains("blue"), "{variables}");
+    let said = s.ok(&app, &["backup", "upload", copy.0.to_str().unwrap()]);
+    let backup = said
+        .split_whitespace()
+        .skip_while(|w| *w != "backup")
+        .nth(1)
+        .unwrap()
+        .trim_matches(|c: char| !c.is_ascii_hexdigit())
+        .to_string();
+    s.ok(&app, &["backup", "restore", &backup]);
+    let back = ["", ".b"].iter().any(|end| {
+        let volume = s.data().join("volumes");
+        let file = volume.join(format!("{id}-production{end}/precious.txt"));
+        std::fs::read_to_string(file).is_ok_and(|text| text == "years of work")
+    });
+    assert!(back, "the data did not come back: {said}");
+}
+
 #[test]
 fn a_volume_is_backed_up_and_restored_on_the_process_runtime() {
     let s = Server::start();

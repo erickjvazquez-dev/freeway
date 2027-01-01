@@ -5,6 +5,7 @@ pub mod acme;
 pub mod alerts;
 pub mod api;
 pub mod backup;
+pub mod copies;
 pub mod cron;
 pub mod db;
 pub mod deploy;
@@ -70,6 +71,8 @@ pub struct Config {
     pub repo_poll_secs: u64,
     /// What the container engine's build cache is kept under; 0 for no limit.
     pub build_cache_gb: u64,
+    /// A folder that gets a copy of every backup and of the database.
+    pub copy_backups_to: Option<PathBuf>,
     /// Proxies in front of freeway whose `X-Forwarded-*` headers are believed.
     pub trusted_proxies: Vec<std::net::IpAddr>,
     /// Shut down when standard input closes. For supervisors and tests that
@@ -632,6 +635,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     tokio::spawn(cron::run_forever(st.clone()));
     tokio::spawn(metrics::run_forever(st.clone()));
     tokio::spawn(disk::run_forever(st.clone()));
+    tokio::spawn(copies::run_forever(st.clone()));
     tokio::spawn(tcp::run_forever(st.clone()));
     tokio::spawn(sleep::run_forever(st.clone()));
     let routes = st.clone();
@@ -761,6 +765,7 @@ pub mod testing {
             max_connections: 64,
             repo_poll_secs: 0,
             build_cache_gb: 0,
+            copy_backups_to: None,
             tls_addr: None,
             keep_http: false,
             acme: None,

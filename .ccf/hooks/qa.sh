@@ -57,9 +57,10 @@ fails=0
 
 # The server's input is a pipe this script holds open. Closing it asks the
 # server to stop by itself, which also lets a coverage build write its results.
+mkdir -p "$WORK/copies"
 start_server() {
   exec 9> >("$FREEWAY" server --data-dir "$WORK/data" --api-addr 127.0.0.1:18478 --proxy-addr 127.0.0.1:$PROXY \
-    --runtime docker --health-timeout 180 --stop-on-stdin-close >>"$WORK/server.log" 2>&1)
+    --runtime docker --health-timeout 180 --copy-backups-to "$WORK/copies" --stop-on-stdin-close >>"$WORK/server.log" 2>&1)
   SERVER=$!
 }
 stop_server() {
@@ -270,6 +271,9 @@ said="$(kept "get v") $(kept "exists later")"
 (cd "$WORK/store" && "$FREEWAY" backup restore "$backup" && "$FREEWAY" backup download "$backup" b.tar.gz) >"$WORK/restore3.log" 2>&1
 said="$(cd "$WORK/store" && tar -tzf b.tar.gz 2>&1)"
 grep -q dump.rdb <<<"$said" && echo "  ok   a backup can be downloaded" || { echo "  FAIL the download: $said"; cat "$WORK/restore3.log"; fails=$((fails + 1)); }
+# What is missing in the second folder is looked for every minute.
+for _ in $(seq 1 90); do copy="$(ls "$WORK"/copies/backups/qa-store-*/*"-$backup.tar.gz" 2>/dev/null)"; [ -n "$copy" ] && break; sleep 1; done
+[ -n "$copy" ] && cmp -s "$copy" "$WORK/store/b.tar.gz" && ls "$WORK"/copies/server/freeway-*.db >/dev/null 2>&1 && echo "  ok   and is in the second folder, with the server's database" || { echo "  FAIL the second folder holds: $(find "$WORK/copies" -type f | head -20)"; fails=$((fails + 1)); }
 kept "set v 9" >/dev/null
 said="$(cd "$WORK/store" && "$FREEWAY" backup upload b.tar.gz 2>&1)"
 backup="$(sed -n 's/^Uploaded as backup \([0-9a-f]*\).*/\1/p' <<<"$said")"
