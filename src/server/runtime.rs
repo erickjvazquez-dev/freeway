@@ -1090,7 +1090,8 @@ impl Runtime {
             );
         }
         // A note from an earlier run says nothing about this one.
-        let pid_file = l.log.with_extension("pid");
+        // Copies share a log, and each has a note of its own.
+        let pid_file = l.log.with_file_name(format!("{}.pid", l.dep_id));
         let _ = std::fs::remove_file(&pid_file);
         c.arg("--pid-file").arg(&pid_file);
         c.current_dir(&l.artifact).envs(l.env.iter().cloned());

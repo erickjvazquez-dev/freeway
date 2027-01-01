@@ -1796,6 +1796,108 @@ fn a_plain_process_that_is_asleep_is_started_by_the_next_requests() {
     assert_eq!(log.matches("==> Awake in").count(), 1, "{log}");
 }
 
+/// The process of each copy of a deployment's app, by the note its
+/// supervisor keeps, once there are `many`.
+fn copies_running(s: &Server, id: &str, many: usize) -> std::collections::BTreeMap<String, u32> {
+    let began = Instant::now();
+    loop {
+        let found: std::collections::BTreeMap<_, _> = std::fs::read_dir(s.data().join("logs"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "pid"))
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .filter(|(name, _)| name.starts_with(id))
+            .filter_map(|(name, at)| {
+                let pid = std::fs::read_to_string(at).ok()?.parse().ok()?;
+                Some((name, pid))
+            })
+            .collect();
+        if found.len() == many {
+            return found;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "{many} copies wanted, there are {found:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_plain_process_runs_as_several_copies() {
+    let mut s = Server::start();
+    s.login();
+    let app = s.app("web", &[("index.html", "one of us")]);
+    s.ok(&app, &["init", "crowd"]);
+    s.ok(&app, &["up"]);
+    s.ok(&app, &["set", "--replicas", "3"]);
+    s.ok(&app, &["up"]);
+    let id = active_id(&s, "crowd", "web");
+    let answers = |s: &Server| s.site("web.crowd.localhost", "/") == (200, "one of us".into());
+    let before = copies_running(&s, &id, 3);
+    let second = format!("{id}-r2.pid");
+    assert!(answers(&s));
+
+    // One dies: the others answer, and it is started again by itself.
+    let pid = before[&second].to_string();
+    let killed = if cfg!(windows) {
+        Command::new("taskkill").args(["/F", "/PID", &pid]).output()
+    } else {
+        Command::new("kill").args(["-9", &pid]).output()
+    };
+    assert!(killed.unwrap().status.success());
+    let began = Instant::now();
+    loop {
+        assert!(answers(&s), "a request failed while one copy was away");
+        let now = s.data().join("logs").join(&second);
+        let now = std::fs::read_to_string(now).unwrap_or_default();
+        if !now.is_empty() && now != pid {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(20), "it stayed away");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let after = copies_running(&s, &id, 3);
+    for (name, pid) in &before {
+        assert_eq!(after[name] == *pid, *name != second, "{name}");
+    }
+    let log = s.ok(&app, &["logs"]);
+    assert!(
+        log.contains("Copy 2 exited. Restarting it in 1 s (attempt 1 of 5)"),
+        "{log}"
+    );
+
+    // All of them come back with the server, and out of sleep.
+    for asleep in [false, true] {
+        assert!(stop_server(&mut s.child));
+        if asleep {
+            let db = rusqlite::Connection::open(s.data().join("freeway.db")).unwrap();
+            let noted = db.execute("UPDATE services SET sleep_after=1", []);
+            assert_eq!(noted.unwrap(), 1);
+            let noted = db.execute("UPDATE deployments SET status='asleep' WHERE id=?1", [&id]);
+            assert_eq!(noted.unwrap(), 1);
+        }
+        (s.child, s.api, s.proxy) = spawn_server(&s.data());
+        s.login();
+        if asleep {
+            copies_running(&s, &id, 0);
+            assert!(answers(&s), "the first request wakes it");
+        }
+        copies_running(&s, &id, 3);
+        let began = Instant::now();
+        while !answers(&s) {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    // Back to one, and then none is left.
+    s.ok(&app, &["set", "--replicas", "1"]);
+    s.ok(&app, &["up"]);
+    copies_running(&s, &active_id(&s, "crowd", "web"), 1);
+    copies_running(&s, &id, 0);
+}
+
 #[test]
 fn health_checks_volumes_and_rollback() {
     let s = Server::start();
@@ -2656,12 +2758,6 @@ fn a_pre_deploy_command_runs_before_the_new_version_and_can_stop_it() {
         .filter(|n| n.starts_with("run-"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
-
-    // Several copies need containers; this server runs plain processes.
-    let out = s.cli(&app, &["set", "--replicas", "3"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("docker runtime"));
-    s.ok(&app, &["set", "--replicas", "1"]);
 
     // Schedules: added, listed, checked, removed.
     assert!(s.ok(&app, &["cron"]).contains("No schedules"));

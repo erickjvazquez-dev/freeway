@@ -241,6 +241,7 @@ pub async fn start_again(st: &Arc<AppState>, dep: &Deployment, why: &str) -> Res
         woken = deploy::relaunch(st, dep, why).await;
         if let Ok(Some(now)) = st.db.deployment(&dep.id) {
             port = now.host_port.unwrap_or(port);
+            copies = serving(st, &now);
         }
     }
     if woken.is_ok() {

@@ -960,7 +960,7 @@ fn drop_environment(st: &Arc<AppState>, env: &Environment) -> Result<(), ApiErro
 // Services.
 
 /// Copy the fields a client sent onto a service. An empty value clears a field.
-fn apply(svc: &mut Service, input: ServiceInput, docker: bool) -> Result<(), ApiError> {
+fn apply(svc: &mut Service, input: ServiceInput) -> Result<(), ApiError> {
     fn field(
         target: &mut Option<String>,
         value: Option<String>,
@@ -1057,9 +1057,6 @@ fn apply(svc: &mut Service, input: ServiceInput, docker: bool) -> Result<(), Api
         svc.replicas = (n > 1).then_some(n);
     }
     if svc.replicas.is_some() {
-        if !docker {
-            return Err(bad("several copies of a service need the docker runtime"));
-        }
         // Two copies writing the same files would corrupt most data stores.
         if svc.volume_path.is_some() {
             return Err(bad(
@@ -1161,7 +1158,7 @@ async fn create_service(
         restart: None,
         created_at: db::now(),
     };
-    apply(&mut svc, input, st.runtime.is_docker())?;
+    apply(&mut svc, input)?;
     public_port_is_free(&st, &svc)?;
     st.db.insert_service(&svc)?;
     Ok(Json(svc))
@@ -1354,7 +1351,7 @@ async fn update_service(
     Json(input): Json<ServiceInput>,
 ) -> Res<Service> {
     let mut svc = service(&st, &id)?;
-    apply(&mut svc, input, st.runtime.is_docker())?;
+    apply(&mut svc, input)?;
     public_port_is_free(&st, &svc)?;
     st.db.update_service(&svc)?;
     st.rebuild_routes();
@@ -3820,9 +3817,7 @@ mod tests {
             worker: None,
             restart: None,
         };
-        let set = |svc: &mut Service, input: ServiceInput, docker: bool| {
-            apply(svc, input, docker).map_err(|e| e.1)
-        };
+        let set = |svc: &mut Service, input: ServiceInput| apply(svc, input).map_err(|e| e.1);
         let copies = |n| ServiceInput {
             replicas: Some(n),
             tcp_port: None,
@@ -3844,13 +3839,13 @@ mod tests {
             ..Default::default()
         };
         let mut from_repo = blank();
-        assert!(set(&mut from_repo, pushes(false), true).is_err());
+        assert!(set(&mut from_repo, pushes(false)).is_err());
         from_repo.repo = Some("https://example.com/r.git".into());
-        set(&mut from_repo, pushes(false), true).unwrap();
+        set(&mut from_repo, pushes(false)).unwrap();
         assert_eq!(from_repo.deploy_on_push, Some(false));
-        set(&mut from_repo, copies(1), true).unwrap();
+        set(&mut from_repo, copies(1)).unwrap();
         assert_eq!(from_repo.deploy_on_push, Some(false), "left alone");
-        set(&mut from_repo, pushes(true), true).unwrap();
+        set(&mut from_repo, pushes(true)).unwrap();
         assert_eq!(from_repo.deploy_on_push, None);
 
         // Sleep when idle: minutes, zero for never, on either runtime.
@@ -3859,56 +3854,49 @@ mod tests {
             ..Default::default()
         };
         let mut svc = blank();
-        set(&mut svc, sleep(15), true).unwrap();
+        set(&mut svc, sleep(15)).unwrap();
         assert_eq!(svc.sleep_after, Some(15));
-        set(&mut svc, ServiceInput::default(), true).unwrap();
+        set(&mut svc, ServiceInput::default()).unwrap();
         assert_eq!(svc.sleep_after, Some(15), "other settings leave it alone");
-        set(&mut svc, sleep(10080), true).unwrap();
-        assert!(set(&mut svc, sleep(10081), true)
+        set(&mut svc, sleep(10080)).unwrap();
+        assert!(set(&mut svc, sleep(10081))
             .unwrap_err()
             .contains("at most 10080"));
-        set(&mut svc, sleep(0), true).unwrap();
+        set(&mut svc, sleep(0)).unwrap();
         assert_eq!(svc.sleep_after, None);
         let mut plain = blank();
-        set(&mut plain, sleep(5), false).unwrap();
+        set(&mut plain, sleep(5)).unwrap();
         assert_eq!(plain.sleep_after, Some(5));
         // Turning it off is always allowed.
-        set(&mut blank(), sleep(0), false).unwrap();
+        set(&mut blank(), sleep(0)).unwrap();
 
         let mut svc = blank();
-        set(&mut svc, copies(3), true).unwrap();
+        set(&mut svc, copies(3)).unwrap();
         assert_eq!(svc.replicas, Some(3));
         // Other settings leave it alone; 1 and 0 both mean a single copy.
-        set(&mut svc, ServiceInput::default(), true).unwrap();
+        set(&mut svc, ServiceInput::default()).unwrap();
         assert_eq!(svc.replicas, Some(3));
-        set(&mut svc, copies(1), true).unwrap();
+        set(&mut svc, copies(1)).unwrap();
         assert_eq!(svc.replicas, None);
-        set(&mut svc, copies(16), true).unwrap();
-        set(&mut svc, copies(0), true).unwrap();
+        set(&mut svc, copies(16)).unwrap();
+        set(&mut svc, copies(0)).unwrap();
         assert_eq!(svc.replicas, None);
-        assert!(set(&mut svc, copies(17), true)
+        assert!(set(&mut svc, copies(17))
             .unwrap_err()
             .contains("at most 16"));
 
-        // Not without containers, and not with a volume, whichever comes first.
-        assert!(set(&mut blank(), copies(2), false)
-            .unwrap_err()
-            .contains("docker runtime"));
-        set(&mut blank(), copies(1), false).unwrap();
+        // On either runtime, but not with a volume, whichever comes first.
+        set(&mut blank(), copies(2)).unwrap();
         let volume = || ServiceInput {
             volume_path: Some("/data".into()),
             ..Default::default()
         };
         let mut svc = blank();
-        set(&mut svc, copies(2), true).unwrap();
-        assert!(set(&mut svc, volume(), true)
-            .unwrap_err()
-            .contains("one copy"));
+        set(&mut svc, copies(2)).unwrap();
+        assert!(set(&mut svc, volume()).unwrap_err().contains("one copy"));
         let mut svc = blank();
-        set(&mut svc, volume(), true).unwrap();
-        assert!(set(&mut svc, copies(2), true)
-            .unwrap_err()
-            .contains("one copy"));
+        set(&mut svc, volume()).unwrap();
+        assert!(set(&mut svc, copies(2)).unwrap_err().contains("one copy"));
     }
 
     #[tokio::test]

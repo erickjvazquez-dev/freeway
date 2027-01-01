@@ -625,27 +625,33 @@ pub fn copy_ids(st: &AppState, dep_id: &str) -> Vec<String> {
 /// What a deployment is using now: its copies together, against their
 /// limits together. `None` where the runtime cannot tell.
 pub async fn usage_of(st: &AppState, dep_id: &str) -> Option<crate::model::Usage> {
+    // All at once: each is watched for a second. Any copy may be gone, the
+    // first included; the rest still count.
+    let ids = copy_ids(st, dep_id);
+    let each = futures_util::future::join_all(ids.iter().map(|id| st.runtime.usage(id))).await;
+    let each = each.into_iter().flatten().collect();
+    let service = st.db.deployment(dep_id).ok()??.service_id;
+    let limited = st.db.service(&service).ok()??.memory_mb.is_some();
+    add_up(each, limited && st.runtime.is_docker())
+}
+
+/// The use of several copies together. Each has a memory limit of its own if
+/// `limited`; else all of them share the machine's memory, which counts once.
+fn add_up(each: Vec<crate::model::Usage>, limited: bool) -> Option<crate::model::Usage> {
     let both = |a: Option<u64>, b: Option<u64>| a.zip(b).map(|(a, b)| a + b);
-    let mut total: Option<crate::model::Usage> = None;
-    // Any copy may be gone, the first included; the rest still count.
-    for id in copy_ids(st, dep_id) {
-        let Some(one) = st.runtime.usage(&id).await else {
-            continue;
-        };
-        match total.as_mut() {
-            Some(sum) => {
-                sum.cpu_percent += one.cpu_percent;
-                sum.memory_bytes += one.memory_bytes;
-                sum.memory_limit_bytes += one.memory_limit_bytes;
-                sum.network_in_bytes = both(sum.network_in_bytes, one.network_in_bytes);
-                sum.network_out_bytes = both(sum.network_out_bytes, one.network_out_bytes);
-                sum.disk_read_bytes = both(sum.disk_read_bytes, one.disk_read_bytes);
-                sum.disk_write_bytes = both(sum.disk_write_bytes, one.disk_write_bytes);
-            }
-            None => total = Some(one),
-        }
-    }
-    total
+    each.into_iter().reduce(|a, b| crate::model::Usage {
+        cpu_percent: a.cpu_percent + b.cpu_percent,
+        memory_bytes: a.memory_bytes + b.memory_bytes,
+        memory_limit_bytes: if limited {
+            a.memory_limit_bytes + b.memory_limit_bytes
+        } else {
+            a.memory_limit_bytes.max(b.memory_limit_bytes)
+        },
+        network_in_bytes: both(a.network_in_bytes, b.network_in_bytes),
+        network_out_bytes: both(a.network_out_bytes, b.network_out_bytes),
+        disk_read_bytes: both(a.disk_read_bytes, b.disk_read_bytes),
+        disk_write_bytes: both(a.disk_write_bytes, b.disk_write_bytes),
+    })
 }
 
 /// Stop a deployment's app, every copy of it.
@@ -2077,6 +2083,96 @@ impl Restarts {
 /// What to do about an active deployment whose app exited on its own:
 /// start it again after a wait, or mark it crashed once it has exited too often.
 pub fn app_exited(st: &Arc<AppState>, restarts: &mut Restarts, dep_id: String) {
+    // The engine has started a container again itself by now, and given up.
+    if !st.runtime.is_docker() {
+        if let Some((parent, n)) = copy_in_service(st, &dep_id) {
+            if let Some((wait, attempt)) = restarts.next(&dep_id, std::time::Instant::now()) {
+                let secs = wait.as_secs();
+                logline(
+                    &st.log_path(&parent),
+                    &format!("==> Copy {n} exited. Restarting it in {secs} s (attempt {attempt} of {MAX_RESTARTS})."),
+                );
+                let st = st.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    restart_copy(&st, &parent, n).await;
+                });
+                return;
+            }
+        }
+    }
+    keeps_exiting(st, restarts, dep_id);
+}
+
+/// The deployment and number of a copy, if it is one of several of a live
+/// deployment and has not been taken out of service. The first is number 1.
+fn copy_in_service(st: &AppState, id: &str) -> Option<(String, u32)> {
+    let (parent, n) = copy_of(id).unwrap_or((id, 1));
+    let dep = st.db.deployment(parent).ok()??;
+    let copies = st.db.copies(parent).ok()?;
+    let there = if n == 1 {
+        !copies.is_empty() && !first_is_out(&dep, &copies)
+    } else {
+        copies.iter().any(|(m, _)| *m == n)
+    };
+    (dep.status == "active" && there).then(|| (parent.to_string(), n))
+}
+
+/// Start one copy of a live deployment again, on a new port. The others go
+/// on answering meanwhile.
+async fn restart_copy(st: &Arc<AppState>, parent: &str, n: u32) {
+    let id = if n == 1 {
+        parent.to_string()
+    } else {
+        copy_id(parent, n)
+    };
+    // It may have been replaced, stopped or put to sleep while waiting.
+    if copy_in_service(st, &id).is_none() {
+        return;
+    }
+    let Ok(Some(dep)) = st.db.deployment(parent) else {
+        return;
+    };
+    let old = st.db.copies(parent).unwrap_or_default();
+    // It may be the one that answers on the deployment's port, once the
+    // first is out of service.
+    let leads = n == 1
+        || old
+            .iter()
+            .any(|(m, p)| *m == n && Some(*p) == dep.host_port);
+    let started = async {
+        let (svc, proj, env, artifact) = parts_of(st, &dep)?;
+        let log = st.log_path(parent);
+        let port = if n == 1 {
+            launch(st, &dep, &svc, &proj, &env, &artifact).await?
+        } else {
+            start_copy(st, &dep, &svc, &proj, &env, &artifact, &log, n)
+                .await?
+                .1
+        };
+        if leads {
+            st.db.set_port(parent, port).map_err(es)?;
+        }
+        Ok::<_, String>(())
+    };
+    if let Err(e) = started.await {
+        logline(
+            &st.log_path(parent),
+            &format!("==> Could not restart copy {n}: {e}"),
+        );
+        keeps_exiting(st, &mut Restarts::default(), id);
+        return;
+    }
+    if !matches!(st.db.deployment(parent), Ok(Some(d)) if d.status == "active") {
+        // Replaced or stopped in the meantime: do not leave it running.
+        stop_copies(st, parent).await;
+    }
+    st.rebuild_routes();
+}
+
+/// An app, or one of its copies, that is not started again any more, or the
+/// only one there is.
+fn keeps_exiting(st: &Arc<AppState>, restarts: &mut Restarts, dep_id: String) {
     // One of several copies keeps stopping: it alone is taken out of
     // service, and the others go on answering.
     if let Some((parent, n)) = copy_of(&dep_id) {
@@ -2214,11 +2310,11 @@ pub fn app_exited(st: &Arc<AppState>, restarts: &mut Restarts, dep_id: String) {
     });
 }
 
-pub(super) async fn relaunch(
-    st: &Arc<AppState>,
+/// What is needed to start a deployment's build once more.
+fn parts_of(
+    st: &AppState,
     dep: &Deployment,
-    why: &str,
-) -> Result<(), String> {
+) -> Result<(Service, Project, Environment, String), String> {
     let svc = st
         .db
         .service(&dep.service_id)
@@ -2235,9 +2331,28 @@ pub(super) async fn relaunch(
         .map_err(es)?
         .ok_or("environment gone")?;
     let artifact = dep.artifact.clone().ok_or("no artifact")?;
-    logline(&st.log_path(&dep.id), why);
+    Ok((svc, proj, env, artifact))
+}
+
+/// Start a deployment's app again, with every copy it had.
+pub(super) async fn relaunch(
+    st: &Arc<AppState>,
+    dep: &Deployment,
+    why: &str,
+) -> Result<(), String> {
+    let (svc, proj, env, artifact) = parts_of(st, dep)?;
+    let log = st.log_path(&dep.id);
+    logline(&log, why);
+    let copies = st.db.copies(&dep.id).map_err(es)?;
     let port = launch(st, dep, &svc, &proj, &env, &artifact).await?;
-    st.db.set_port(&dep.id, port).map_err(es)
+    st.db.set_port(&dep.id, port).map_err(es)?;
+    for (n, _) in copies {
+        if let Err(e) = start_copy(st, dep, &svc, &proj, &env, &artifact, &log, n).await {
+            stop_copies(st, &dep.id).await;
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2679,6 +2794,26 @@ mod tests {
         assert!(!port_was_taken(&dir.path().join("missing.log"), 0));
     }
 
+    #[test]
+    fn copies_without_a_limit_share_the_machine_s_memory() {
+        let one = |used, disk| crate::model::Usage {
+            cpu_percent: 10.0,
+            memory_bytes: used,
+            memory_limit_bytes: 100,
+            network_in_bytes: Some(1),
+            disk_read_bytes: disk,
+            ..Default::default()
+        };
+        let all = add_up(vec![one(5, Some(1)), one(6, Some(2))], true).unwrap();
+        assert_eq!((all.memory_bytes, all.memory_limit_bytes), (11, 200));
+        assert_eq!((all.cpu_percent, all.network_in_bytes), (20.0, Some(2)));
+        assert_eq!(all.disk_read_bytes, Some(3));
+        let all = add_up(vec![one(5, Some(1)), one(6, None)], false).unwrap();
+        assert_eq!((all.memory_bytes, all.memory_limit_bytes), (11, 100));
+        assert_eq!(all.disk_read_bytes, None, "one of them is not known");
+        assert!(add_up(Vec::new(), false).is_none());
+    }
+
     #[tokio::test]
     async fn a_copy_that_keeps_stopping_is_dropped_and_the_rest_keep_serving() {
         assert_eq!(copy_of("abc123-r2"), Some(("abc123", 2)));
@@ -2703,8 +2838,18 @@ mod tests {
         st.db.set_port(&dep.id, 4000).unwrap();
         st.db.add_copy(&dep.id, 2, 4002).unwrap();
         st.db.add_copy(&dep.id, 3, 4003).unwrap();
-        let mut restarts = Restarts::default();
+        // Each was started again as often as it may be.
+        let worn = |ids: &[String]| {
+            let mut restarts = Restarts::default();
+            for id in ids {
+                while restarts.seen.get(id).map_or(0, |(n, _)| *n) < MAX_RESTARTS {
+                    restarts.next(id, std::time::Instant::now());
+                }
+            }
+            restarts
+        };
         let copy = |n: u32| format!("{}-r{n}", dep.id);
+        let mut restarts = worn(&[copy(2)]);
 
         // Not live yet: nothing is touched.
         app_exited(&st, &mut restarts, copy(2));
@@ -2759,7 +2904,11 @@ mod tests {
         // The first copy keeps stopping as well: copy 3 takes its place and
         // the deployment stays live. Said again, nothing more happens.
         for _ in 0..2 {
-            app_exited(&st, &mut Restarts::default(), dep.id.clone());
+            app_exited(
+                &st,
+                &mut worn(std::slice::from_ref(&dep.id)),
+                dep.id.clone(),
+            );
         }
         let now = st.db.deployment(&dep.id).unwrap().unwrap();
         assert_eq!((now.status.as_str(), now.host_port), ("active", Some(4003)));
@@ -2787,7 +2936,7 @@ mod tests {
             "{log}"
         );
         // And when the last one goes too, the deployment is marked crashed.
-        app_exited(&st, &mut Restarts::default(), copy_id(&dep.id, 3));
+        app_exited(&st, &mut worn(&[copy(3)]), copy(3));
         let now = st.db.deployment(&dep.id).unwrap().unwrap();
         assert_eq!(now.status, "crashed");
         assert!(routed().is_empty());
@@ -2803,6 +2952,23 @@ mod tests {
         app_exited(&st, &mut restarts, "nothing-r2".into());
         assert_eq!(st.db.copies(&dep.id).unwrap(), [(3, 4003)]);
         assert_eq!(std::fs::read_to_string(st.log_path(&dep.id)).unwrap(), log);
+
+        // A plain process that exits is started again first. This one has no
+        // build to start, so it goes out of service, and the rest stays.
+        app_exited(&st, &mut Restarts::default(), copy(3));
+        assert_eq!(st.db.copies(&dep.id).unwrap(), [(3, 4003)], "not yet");
+        let began = Instant::now();
+        while !st.db.copies(&dep.id).unwrap().is_empty() {
+            assert!(began.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(st.db.deployment(&dep.id).unwrap().unwrap().status, "active");
+        let log = std::fs::read_to_string(st.log_path(&dep.id)).unwrap();
+        assert!(
+            log.contains("Copy 3 exited. Restarting it in 1 s (attempt 1 of 5)"),
+            "{log}"
+        );
+        assert!(log.contains("Could not restart copy 3"), "{log}");
     }
 
     /// A new repository with one commit and nothing freeway knows how to run;
