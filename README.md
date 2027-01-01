@@ -277,7 +277,8 @@ another program sends elsewhere; freeway itself does not upload to S3 or the lik
 
 - The folder must exist. Freeway does not create it, so that a disk that is not mounted is
   noticed. What is missing is copied within a minute of the folder being back, and when that
-  has failed for about five minutes every alerts address is told.
+  has failed for about five minutes, or the folder has not answered for as long, every alerts
+  address is told.
 - A backup you remove, or that made room for a newer one, is removed there too, unless the
   folder is away at that moment. When a service is deleted its copies stay; remove them yourself.
 - The copies are not encrypted. The key of the variables, `secret.key` in the data folder, is

@@ -8,7 +8,10 @@ use crate::{model::Backup, schedule::utc};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -16,6 +19,7 @@ use std::{
 const DATABASES_KEPT: usize = 7;
 /// So many rounds in a row have to fail before an alert is sent.
 const PATIENCE: u32 = 5;
+const MINUTE: Duration = Duration::from_secs(60);
 
 fn es(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -60,18 +64,38 @@ fn place(st: &AppState, to: &Path, backup: &Backup) -> Option<PathBuf> {
     )
 }
 
+/// Counts every step, so that a large copy can be told from a folder that has
+/// stopped answering.
+#[derive(Default)]
+struct Steps(AtomicU64);
+
+/// A file that counts what is written to it.
+struct Counted<'a>(std::fs::File, &'a Steps);
+
+impl std::io::Write for Counted<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.1 .0.fetch_add(1, Relaxed);
+        self.0.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 /// Copy a file so that it is there as a whole or not at all, readable for
 /// this user only.
-fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+fn copy(from: &Path, to: &Path, steps: &Steps) -> std::io::Result<()> {
     let part = to.with_extension("part");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut source = std::fs::File::open(from)?;
-    let done = options.open(&part).and_then(|mut file| {
+    let done = options.open(&part).and_then(|file| {
+        let mut file = Counted(file, steps);
         std::io::copy(&mut source, &mut file)?;
-        file.sync_all()?;
+        file.0.sync_all()?;
         drop(file);
         std::fs::rename(&part, to)
     });
@@ -83,7 +107,7 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Copy what is not there yet. Returns what was copied; one that fails does
 /// not hold up the others.
-fn round(st: &AppState, to: &Path, now: i64) -> Result<Vec<String>, String> {
+fn round(st: &AppState, to: &Path, now: i64, steps: &Steps) -> Result<Vec<String>, String> {
     // Never made here: where a disk should be mounted and is not, the copies
     // would fill the disk they are to be safe from.
     if !to.is_dir() {
@@ -100,7 +124,7 @@ fn round(st: &AppState, to: &Path, now: i64) -> Result<Vec<String>, String> {
             continue;
         };
         let folder = target.parent().unwrap_or(to);
-        match std::fs::create_dir_all(folder).and_then(|()| copy(&from, &target)) {
+        match std::fs::create_dir_all(folder).and_then(|()| copy(&from, &target, steps)) {
             Ok(()) => made.push(format!("backup {}", backup.id)),
             Err(e) => {
                 trouble.get_or_insert(format!("backup {}: {e}", backup.id));
@@ -111,7 +135,7 @@ fn round(st: &AppState, to: &Path, now: i64) -> Result<Vec<String>, String> {
             let _ = std::fs::remove_file(&target);
         }
     }
-    match database(st, to, now) {
+    match database(st, to, now, steps) {
         Ok(true) => made.push("the server's database".into()),
         Ok(false) => {}
         Err(e) => {
@@ -124,7 +148,7 @@ fn round(st: &AppState, to: &Path, now: i64) -> Result<Vec<String>, String> {
 /// Copy the server's database, once a day, and forget the oldest copies.
 /// Returns whether one was made. The key its variables are encrypted with is
 /// not copied: next to the database it would protect nothing.
-fn database(st: &AppState, to: &Path, now: i64) -> Result<bool, String> {
+fn database(st: &AppState, to: &Path, now: i64, steps: &Steps) -> Result<bool, String> {
     let folder = to.join("server");
     let day = utc(now).split('T').next().unwrap_or_default().to_string();
     let target = folder.join(format!("freeway-{day}.db"));
@@ -138,7 +162,7 @@ fn database(st: &AppState, to: &Path, now: i64) -> Result<bool, String> {
         .db
         .snapshot(&st.cfg.data_dir.join("freeway.db"), &snapshot)
         .map_err(es)
-        .and_then(|()| copy(&snapshot, &target).map_err(es));
+        .and_then(|()| copy(&snapshot, &target, steps).map_err(es));
     let _ = std::fs::remove_file(&snapshot);
     done?;
     let mut all: Vec<PathBuf> = std::fs::read_dir(&folder)
@@ -224,42 +248,79 @@ fn news(failed: &mut u32, ok: bool) -> News {
     }
 }
 
+/// Wait for work on another thread, which cannot be called off. `stuck` is
+/// called each time `every` has passed without a step.
+async fn attend<T>(
+    mut work: tokio::task::JoinHandle<Result<T, String>>,
+    steps: &Steps,
+    every: Duration,
+    mut stuck: impl FnMut(),
+) -> Result<T, String> {
+    let mut before = steps.0.load(Relaxed);
+    loop {
+        if let Ok(done) = tokio::time::timeout(every, &mut work).await {
+            return done.unwrap_or_else(|e| Err(es(e)));
+        }
+        let now = steps.0.load(Relaxed);
+        if now == before {
+            stuck();
+        }
+        before = now;
+    }
+}
+
+/// Say how a round went, where that is news.
+fn tell(st: &Arc<AppState>, failed: &mut u32, trouble: Option<&str>) {
+    let line = match trouble {
+        None => "backups are copied to their second folder again".to_string(),
+        Some(why) => format!("backups are not copied to their second folder: {why}"),
+    };
+    match news(failed, trouble.is_none()) {
+        News::Nothing => {}
+        News::Trouble => crate::warn!("warning: {line}. It is tried again every minute."),
+        News::Alert => {
+            crate::warn!("warning: {line}");
+            alerts::tell_everyone(st, "backup copies failing", &line);
+        }
+        News::Recovered => {
+            crate::note!("{line}");
+            alerts::tell_everyone(st, "backup copies recovered", &line);
+        }
+    }
+}
+
 pub async fn run_forever(st: Arc<AppState>) {
     let Some(to) = st.cfg.copy_backups_to.clone() else {
         return;
     };
-    if same_disk(&to, &st.cfg.data_dir) {
-        crate::warn!(
+    // On a thread of its own: a folder that does not answer holds it for ever.
+    let (folder, data) = (to.clone(), st.cfg.data_dir.clone());
+    std::thread::spawn(move || {
+        if same_disk(&folder, &data) {
+            crate::warn!(
             "warning: {} is on the same disk as the data folder (or its disk is not mounted), so the copies of backups there do not survive the loss of that disk",
-            to.display()
+            folder.display()
         );
-    }
+        }
+    });
     let mut failed = 0;
     loop {
-        let (state, folder) = (st.clone(), to.clone());
-        let done = tokio::task::spawn_blocking(move || round(&state, &folder, db::now()))
-            .await
-            .unwrap_or_else(|e| Err(es(e)));
+        let steps = Arc::new(Steps::default());
+        let (state, folder, counted) = (st.clone(), to.clone(), steps.clone());
+        let work = tokio::task::spawn_blocking(move || round(&state, &folder, db::now(), &counted));
+        let done = attend(work, &steps, MINUTE, || {
+            tell(
+                &st,
+                &mut failed,
+                Some(&format!("{} does not answer", to.display())),
+            );
+        })
+        .await;
         for what in done.iter().flatten() {
             crate::note!("Copied {what} to {}", to.display());
         }
-        let line = match &done {
-            Ok(_) => "backups are copied to their second folder again".to_string(),
-            Err(why) => format!("backups are not copied to their second folder: {why}"),
-        };
-        match news(&mut failed, done.is_ok()) {
-            News::Nothing => {}
-            News::Trouble => crate::warn!("warning: {line}. It is tried again every minute."),
-            News::Alert => {
-                crate::warn!("warning: {line}");
-                alerts::tell_everyone(&st, "backup copies failing", &line);
-            }
-            News::Recovered => {
-                crate::note!("{line}");
-                alerts::tell_everyone(&st, "backup copies recovered", &line);
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tell(&st, &mut failed, done.as_ref().err().map(String::as_str));
+        tokio::time::sleep(MINUTE).await;
     }
 }
 
@@ -304,8 +365,16 @@ mod tests {
             .add_backup(&svc.id, &env.id, "by hand", "running")
             .unwrap();
 
-        assert_eq!(round(&st, to.path(), NOON).unwrap().len(), 3);
-        assert_eq!(round(&st, to.path(), NOON).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            round(&st, to.path(), NOON, &Steps::default())
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            round(&st, to.path(), NOON, &Steps::default()).unwrap(),
+            Vec::<String>::new()
+        );
         let folder = to.path().join(format!("backups/shop-db-{}", svc.id));
         assert_eq!(files(&folder).len(), 2);
         let copies = copied(to.path()).unwrap();
@@ -333,7 +402,7 @@ mod tests {
         // With the service deleted, by mistake perhaps, its copies stay.
         backup::remove_all_in(&st, &svc.id, &env.id);
         st.db.delete_service(&svc.id).unwrap();
-        round(&st, to.path(), NOON).unwrap();
+        round(&st, to.path(), NOON, &Steps::default()).unwrap();
         assert!(copied(to.path()).unwrap().contains_key(&second.id));
     }
 
@@ -342,7 +411,7 @@ mod tests {
         let (dir, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let st = testing::state(dir.path());
         for day in 0..9 {
-            round(&st, to.path(), NOON + day * 86_400).unwrap();
+            round(&st, to.path(), NOON + day * 86_400, &Steps::default()).unwrap();
         }
         let kept = files(&to.path().join("server"));
         assert_eq!(kept.len(), DATABASES_KEPT);
@@ -354,7 +423,7 @@ mod tests {
         let (dir, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let st = testing::state(dir.path());
         let away = to.path().join("unplugged");
-        assert!(round(&st, &away, NOON)
+        assert!(round(&st, &away, NOON, &Steps::default())
             .unwrap_err()
             .contains("is not there"));
         assert!(!away.exists());
@@ -366,10 +435,52 @@ mod tests {
         let b = made(&st, &svc.id, &env.id, "one");
         std::fs::create_dir(to.path().join("backups")).unwrap();
         std::fs::write(to.path().join(format!("backups/shop-db-{}", svc.id)), "").unwrap();
-        assert!(round(&st, to.path(), NOON).unwrap_err().contains(&b.id));
+        assert!(round(&st, to.path(), NOON, &Steps::default())
+            .unwrap_err()
+            .contains(&b.id));
         assert_eq!(files(&to.path().join("server")).len(), 1);
 
         assert!(same_disk(dir.path(), dir.path()));
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_stops_answering_is_noticed_and_a_slow_one_is_not() {
+        let every = Duration::from_millis(200);
+        let run = |stepping: bool| async move {
+            let steps = Arc::new(Steps::default());
+            let counted = steps.clone();
+            let work = tokio::task::spawn_blocking(move || {
+                for _ in 0..60 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    if stepping {
+                        counted.0.fetch_add(1, Relaxed);
+                    }
+                }
+                Ok(7)
+            });
+            let mut stuck = 0;
+            let done = attend(work, &steps, every, || stuck += 1).await;
+            assert_eq!(done, Ok(7), "it is waited for all the same");
+            stuck
+        };
+        assert!(run(false).await >= 3);
+        assert_eq!(run(true).await, 0);
+
+        // Writing counts as a step.
+        let dir = tempfile::tempdir().unwrap();
+        let (from, steps) = (dir.path().join("a"), Steps::default());
+        std::fs::write(&from, "some data").unwrap();
+        copy(&from, &dir.path().join("b"), &steps).unwrap();
+        assert!(steps.0.load(Relaxed) > 0);
+
+        // Said to the server's output once, and counted for the alert.
+        let (st, mut failed) = (testing::state(dir.path()), 0);
+        for _ in 0..PATIENCE {
+            tell(&st, &mut failed, Some("it does not answer"));
+        }
+        assert_eq!(failed, PATIENCE);
+        tell(&st, &mut failed, None);
+        assert_eq!(failed, 0);
     }
 
     #[test]
