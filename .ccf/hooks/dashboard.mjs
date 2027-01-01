@@ -158,7 +158,10 @@ try {
     db.close();
     expect(real && real.memory > 1e6 && real.memory_limit > real.memory && real.net_in === null, `the server samples what a plain process uses (${JSON.stringify(real)})`);
     await ev("route()");
-    expect(await until("Usage, last hour") && (await ev("document.querySelectorAll('#usage polyline').length")) === 2, "and the page shows it, without a chart for the network, which is not known");
+    // The charts drawn before have a third one: wait for the page to be drawn again.
+    let charts;
+    for (let i = 0; i < 50 && charts !== 2; i++) { await sleep(100); charts = await ev("document.querySelectorAll('#usage polyline').length"); }
+    expect(charts === 2 && (await text()).includes("Usage, last hour"), "and the page shows it, without a chart for the network, which is not known");
   }
   // Backups. This server runs plain processes and makes none, so they are
   // written into its database and folder.
