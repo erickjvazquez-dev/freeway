@@ -128,6 +128,47 @@ sudo systemctl start docker
 served 60 && ok "the site is served once the engine is up" || { fail "the site is not served"; (cd "$WORK/site" && "$FREEWAY" status); sudo journalctl -u "$UNIT" -n 40 --no-pager; }
 [ "$(containers)" = "$before" ] && ok "by the same container" || fail "the containers changed: before [$before] after [$(containers)]"
 
+echo "UNIT QA: plain processes and their limits"
+(cd "$WORK/site" && "$FREEWAY" delete --project --yes) >/dev/null 2>&1 || fail "the project could not be deleted"
+sudo systemctl stop "$UNIT"
+"$FREEWAY" server --data-dir "$WORK/plain" --api-addr "127.0.0.1:$API" --proxy-addr "127.0.0.1:$PROXY" \
+  --runtime process --print-unit >"$WORK/$UNIT.service" || fail "--print-unit for plain processes"
+sudo cp "$WORK/$UNIT.service" "$INSTALLED" && sudo systemctl daemon-reload && sudo systemctl start "$UNIT"
+for _ in $(seq 1 100); do [ -f "$WORK/plain/server.json" ] && break; sleep 0.2; done
+"$FREEWAY" login --data-dir "$WORK/plain" >/dev/null || fail "login to the server of plain processes"
+group="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$UNIT")"
+app() { # name, start command: with 64 MiB and a quarter of a core
+  mkdir -p "$WORK/$1" && echo x >"$WORK/$1/readme.txt"
+  (cd "$WORK/$1" && { "$FREEWAY" link plain || "$FREEWAY" init plain; "$FREEWAY" add "$1" --start "$2" --worker on --memory 64 --cpus 0.25
+    "$FREEWAY" link plain "$1" && "$FREEWAY" up --detach; }) >"$WORK/$1.log" 2>&1
+}
+share() { # what the busy app uses of a core, in percent, over 4 s
+  local file from to
+  file="$(ls "$group"/app-*/cpu.max | while read -r m; do d="$(dirname "$m")"; grep -q "^nr_throttled [1-9]" "$d/cpu.stat" && echo "$d/cpu.stat"; done | head -1)"
+  [ -n "$file" ] || { echo none; return; }
+  from="$(sed -n 's/^usage_usec //p' "$file")"; sleep 4; to="$(sed -n 's/^usage_usec //p' "$file")"
+  echo $(((to - from) / 40000))
+}
+limited() { # when
+  local used=none
+  for _ in $(seq 1 40); do used="$(share)"; [ "$used" != none ] && break; sleep 0.5; done
+  [ "$used" != none ] && [ "$used" -ge 15 ] && [ "$used" -le 30 ] && ok "$1 an app that never rests gets its quarter of a core ($used%)" \
+    || { fail "$1 the busy app uses $used% of a core"; ls -l "$group"; tail -15 "$WORK/busy.log"; (cd "$WORK/busy" && "$FREEWAY" logs | tail -8); }
+}
+app busy 'while :; do :; done'
+limited "under the unit"
+app greedy 'x=$(head -c 200000000 /dev/zero | tr "\0" x); echo "has ${#x}"; sleep 600'
+killed=0
+for _ in $(seq 1 60); do killed="$(sed -n 's/^oom_kill //p' "$group/memory.events")"; [ "${killed:-0}" -gt 0 ] && break; sleep 0.5; done
+[ "${killed:-0}" -gt 0 ] && ok "one that takes more memory than its limit is stopped by the kernel" || { fail "nothing was stopped for its memory"; (cd "$WORK/greedy" && "$FREEWAY" logs | tail -8); }
+(cd "$WORK/greedy" && "$FREEWAY" logs) | grep -q "has 200000000" && fail "the app got all the memory it asked for"
+[ "$(systemctl is-active "$UNIT")" = active ] && ok "and the server is not stopped with it" || fail "the server is $(systemctl is-active "$UNIT")"
+(cd "$WORK/greedy" && "$FREEWAY" delete --yes) >/dev/null 2>&1
+old="$(main_pid)"; kill -9 "$old"
+for _ in $(seq 1 60); do new="$(main_pid)"; [ "$new" != "$old" ] && [ "$new" != 0 ] && break; sleep 0.5; done
+limited "after the server was killed"
+(cd "$WORK/busy" && "$FREEWAY" delete --project --yes) >/dev/null 2>&1
+
 if [ "$fails" -eq 0 ]; then
   echo "UNIT QA: GREEN"
 else
