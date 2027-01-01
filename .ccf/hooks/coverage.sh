@@ -17,7 +17,11 @@ if [ "${COVERAGE_QA:-1}" = "1" ] && docker info >/dev/null 2>&1; then
   cargo llvm-cov clean --workspace >/dev/null 2>&1
   out="$(mktemp)"
   cargo test --quiet >"$out" 2>&1 || { tail -40 "$out"; echo "COVERAGE: tests failed"; exit 1; }
-  QA_NO_BUILD=1 QA_REQUIRE=1 ./.ccf/hooks/qa.sh >"$out" 2>&1 || { tail -40 "$out"; echo "COVERAGE: container QA failed"; exit 1; }
+  QA_NO_BUILD=1 QA_REQUIRE=1 ./.ccf/hooks/qa.sh >"$out" 2>&1 || {
+    # What failed first: it can be far from the end.
+    tail -40 "$out"; echo "FAILED CHECKS:"; grep -A3 "FAIL" "$out"
+    echo "COVERAGE: container QA failed"; exit 1
+  }
   grep "QA: note" "$out"
   rm -f "$out"
   cargo llvm-cov report --summary-only --fail-under-lines "$floor" 2>&1 | summary "tests and container QA"; rc=${PIPESTATUS[0]}

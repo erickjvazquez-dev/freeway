@@ -96,8 +96,11 @@ try {
   } else {
     const db = new sqlite.DatabaseSync(`${scratch}/data/freeway.db`);
     db.exec("PRAGMA busy_timeout=5000; CREATE TRIGGER only_ours BEFORE INSERT ON usage WHEN NEW.memory_limit <> 1073741824 BEGIN SELECT RAISE(IGNORE); END; DELETE FROM usage");
-    await ev("route()"); await sleep(300);
-    expect(await until("Log of") && !(await text()).includes("Usage, last hour"), "no usage card while there are no samples");
+    await ev("route()");
+    // A sample taken before this may have been on the page.
+    let stale = true;
+    for (let i = 0; i < 50 && stale; i++) { await sleep(100); stale = !(await text()).includes("Log of") || (await text()).includes("Usage, last hour"); }
+    expect(!stale, "no usage card while there are no samples");
     const svc = db.prepare("SELECT id FROM services").get().id, env = db.prepare("SELECT id FROM environments").get().id;
     const now = Math.floor(Date.now() / 1000), add = db.prepare("INSERT INTO usage(service_id,environment_id,at,cpu,memory,memory_limit,net_in,net_out) VALUES(?,?,?,?,?,?,?,?)");
     // The first ten are from before traffic was kept. From the eleventh the
@@ -161,7 +164,7 @@ try {
     // The charts drawn before have a third one: wait for the page to be drawn again.
     let charts;
     for (let i = 0; i < 50 && charts !== 2; i++) { await sleep(100); charts = await ev("document.querySelectorAll('#usage polyline').length"); }
-    expect(charts === 2 && (await text()).includes("Usage, last hour"), "and the page shows it, without a chart for the network, which is not known");
+    expect(charts === 2 && (await text()).includes("Usage, last hour"), `and the page shows it, without a chart for the network, which is not known (${charts} charts)`);
   }
   // Backups. This server runs plain processes and makes none, so they are
   // written into its database and folder.
