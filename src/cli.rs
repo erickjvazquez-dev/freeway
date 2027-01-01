@@ -534,13 +534,26 @@ pub fn init(name: Option<String>) -> Result<()> {
 }
 
 pub fn list() -> Result<()> {
-    let client = Client::load()?;
+    list_from(&Client::load()?)
+}
+
+fn list_from(client: &Client) -> Result<()> {
     let projects: Vec<Project> = client.get("/projects")?;
     if projects.is_empty() {
         say!("No projects yet. Create one with `freeway init`.");
     }
     for p in projects {
-        let detail: ProjectDetail = client.get(&format!("/projects/{}", p.id))?;
+        let detail: ProjectDetail = match client.get(&format!("/projects/{}", p.id)) {
+            Ok(detail) => detail,
+            Err(e) => {
+                // One that was deleted since the list was made is left out.
+                let now: Vec<Project> = client.get("/projects")?;
+                if now.iter().any(|left| left.id == p.id) {
+                    return Err(e);
+                }
+                continue;
+            }
+        };
         say!("{}", p.name);
         for s in detail.services {
             let state = s
@@ -2043,6 +2056,32 @@ pub fn delete(ctx: &Ctx, whole_project: bool, yes: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_deleted_while_projects_are_listed_is_left_out() {
+        use std::io::{Read, Write};
+        // Answers each request with the next of these.
+        fn server_of(answers: Vec<(u16, &'static str)>) -> super::Client {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for (status, body) in answers {
+                    let (mut asker, _) = listener.accept().unwrap();
+                    let _ = asker.read(&mut [0; 4096]).unwrap();
+                    let length = body.len();
+                    write!(asker, "HTTP/1.1 {status} X\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}").unwrap();
+                }
+            });
+            super::Client::new(&base, "t").unwrap()
+        }
+        const ONE: &str = r#"[{"id":"a","name":"shop","created_at":1}]"#;
+        const GONE: &str = r#"{"error":"project not found"}"#;
+        let deleted = server_of(vec![(200, ONE), (404, GONE), (200, "[]")]);
+        super::list_from(&deleted).unwrap();
+        // One that is still there is not left out without a word.
+        let trouble = server_of(vec![(200, ONE), (500, GONE), (200, ONE)]);
+        assert!(super::list_from(&trouble).is_err());
+    }
 
     #[test]
     fn a_length_of_time_is_minutes_hours_or_days() {
