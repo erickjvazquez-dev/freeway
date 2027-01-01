@@ -62,7 +62,7 @@
 "use strict";
 const view = document.getElementById("view"), crumbs = document.getElementById("crumbs"), errorBox = document.getElementById("error");
 let token = sessionStorage.getItem("freeway-token") || "";
-let timer = null, watching = 0, envName = "production", logFind = {};
+let timer = null, watching = 0, left = new AbortController(), envName = "production", logFind = {};
 
 // Build an element. Text is always set as text, never parsed as HTML.
 function el(tag, props, ...kids) {
@@ -76,17 +76,17 @@ function el(tag, props, ...kids) {
 function show(...kids) { view.replaceChildren(...kids.flat().filter(k => k != null && k !== false)); }
 function fail(e) { errorBox.textContent = e ? String(e.message || e) : ""; }
 // A file is sent as it is, anything else as JSON.
-async function ask(method, path, body) {
+async function ask(method, path, body, signal) {
   const file = body instanceof Blob;
   const res = await fetch("/api/v1" + path, {
-    method, headers: { Authorization: "Bearer " + token, ...(body && !file ? { "Content-Type": "application/json" } : {}) },
+    method, signal, headers: { Authorization: "Bearer " + token, ...(body && !file ? { "Content-Type": "application/json" } : {}) },
     body: body && !file ? JSON.stringify(body) : body,
   });
   if (res.status === 401) { signOut(); throw new Error("That token was not accepted."); }
   if (!res.ok) throw Object.assign(new Error((await res.json().catch(() => ({}))).error || "Request failed (" + res.status + ")"), { status: res.status });
   return res;
 }
-async function api(method, path, body) { return (await ask(method, path, body)).json().catch(() => ({})); }
+async function api(method, path, body, signal) { return (await ask(method, path, body, signal)).json().catch(() => ({})); }
 // What this token may not see is null, and the rest of the page is still shown.
 const ifAllowed = (asked) => asked.catch((e) => { if (e.status === 403) return null; throw e; });
 const q = () => "?environment=" + encodeURIComponent(envName);
@@ -309,7 +309,10 @@ function alertsCard(id) {
   return [el("h2", null, "Alerts"), box];
 }
 function when(ts) { return ts ? new Date(ts * 1000).toLocaleString() : ""; }
-function stopTimer() { watching++; if (timer) { clearInterval(timer); timer = null; } }
+// Leaving a page (or drawing it again) ends the request that follows its log.
+// Left open, a few of those use up the connections a browser makes to one
+// server, and every other request waits for them.
+function stopTimer() { watching++; left.abort(); left = new AbortController(); if (timer) { clearInterval(timer); timer = null; } }
 function signOut() { token = ""; sessionStorage.removeItem("freeway-token"); location.hash = ""; route(); }
 document.getElementById("signout").addEventListener("click", signOut);
 
@@ -329,7 +332,8 @@ function loginView() {
 
 async function projectsView() {
   crumbs.textContent = "Projects";
-  const projects = await api("GET", "/projects");
+  const turn = watching, projects = await api("GET", "/projects");
+  if (turn !== watching) return; // another page was asked for since
   const name = el("input", { placeholder: "new-project-name", "aria-label": "New project name" });
   show(
     el("form", { class: "row", onsubmit: act(async () => { await api("POST", "/projects", { name: name.value.trim() }); route(); }) },
@@ -342,7 +346,8 @@ async function projectsView() {
 }
 
 async function projectView(id) {
-  const d = await api("GET", "/projects/" + id + q());
+  const turn = watching, d = await api("GET", "/projects/" + id + q());
+  if (turn !== watching) return;
   crumbs.replaceChildren(el("a", { href: "#/" }, "Projects"), " / " + d.project.name);
   const envSel = el("select", { "aria-label": "Environment", onchange: () => { envName = envSel.value; route(); } },
     d.environments.map(e => el("option", { value: e.name, selected: e.name === envName }, e.name)));
@@ -408,7 +413,7 @@ async function activityCard(id) {
 }
 
 async function serviceView(id) {
-  const s = await api("GET", "/services/" + id + q());
+  const turn = watching, s = await api("GET", "/services/" + id + q());
   const [vars, deps, proj, usage, asked, built] = await Promise.all([
     ifAllowed(api("GET", "/services/" + id + "/variables" + q())),
     api("GET", "/services/" + id + "/deployments" + q()),
@@ -417,6 +422,7 @@ async function serviceView(id) {
     api("GET", "/services/" + id + "/requests/history" + q()).catch(() => []),
     s.service.repo ? api("GET", "/services/" + id + "/branches") : [],
   ]);
+  if (turn !== watching) return;
   const from = built.find((b) => b.environment === envName);
   crumbs.replaceChildren(el("a", { href: "#/" }, "Projects"), " / ", el("a", { href: "#/p/" + proj.project.id }, proj.project.name), " / " + s.service.name + " (" + envName + ")");
   const svc = s.service, shown = deps[0];
@@ -509,11 +515,11 @@ async function serviceView(id) {
   // The log is followed with one request held open by the server until there
   // is something new, so a line shows as it is written. Leaving the page (or
   // drawing it again) changes `watching`, which ends this follower.
-  const mine = ++watching;
+  const mine = ++watching, { signal } = left;
   let offset = 0, last = shown.status;
   const read = async (wait) => {
     const held = wait ? "&wait=" + wait + "&seen=" + encodeURIComponent(last) : "";
-    const chunk = await api("GET", "/deployments/" + shown.id + "/logs?offset=" + offset + held);
+    const chunk = await api("GET", "/deployments/" + shown.id + "/logs?offset=" + offset + held, undefined, signal);
     if (mine !== watching) return false;
     if (chunk.data) {
       const stick = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 20;
@@ -545,12 +551,12 @@ async function route() {
   stopTimer(); fail();
   document.getElementById("signout").hidden = !token;
   if (!token) return loginView();
-  const [, kind, id] = location.hash.split("/");
+  const [, kind, id] = location.hash.split("/"), turn = watching;
   try {
     if (kind === "p" && id) await projectView(id);
     else if (kind === "s" && id) await serviceView(id);
     else await projectsView();
-  } catch (e) { fail(e); }
+  } catch (e) { if (turn === watching || !token) fail(e); }
 }
 window.addEventListener("hashchange", route);
 route();

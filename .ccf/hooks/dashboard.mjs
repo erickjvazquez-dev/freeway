@@ -68,6 +68,17 @@ try {
   await sleep(3500);
   const during = (await asked()) - before;
   expect(during <= 1, `a quiet log is not asked for over and over (${during} requests in 3.5 s; polling made 2 or more)`);
+  // Each drawing of the page follows the log. One left open by each would use
+  // up the few connections a browser makes to a server, and the page would hang.
+  // For its first 20 s the browser lets equal requests share one connection,
+  // so the hang only shows after that.
+  for (let i = 0; i < 12; i++) await ev("route()");
+  await sleep(21000);
+  const from = Date.now();
+  await ev("route()");
+  const slowest = Date.now() - from;
+  expect(slowest < 3000, `the page is drawn again at once after many times before (it took ${slowest} ms)`);
+  expect(await until("a line written while the page is open"), "and still follows the log");
   // Searching the log: only matching lines, in any case, also as new ones come.
   const box = () => ev("document.querySelector('pre').textContent");
   const find = (what) => ev(`(()=>{const i=document.querySelector('input[type=search]');i.value=${JSON.stringify(what)};i.dispatchEvent(new Event('input'))})()`);
@@ -164,7 +175,8 @@ try {
     // The charts drawn before have a third one: wait for the page to be drawn again.
     let charts;
     for (let i = 0; i < 50 && charts !== 2; i++) { await sleep(100); charts = await ev("document.querySelectorAll('#usage polyline').length"); }
-    expect(charts === 2 && (await text()).includes("Usage, last hour"), `and the page shows it, without a chart for the network, which is not known (${charts} charts)`);
+    expect(charts === 2 && (await text()).includes("Usage, last hour"), `and the page shows it, without a chart for the network, which is not known (${charts} charts${charts === 2 ? "" : "; the page says: " + (await ev("document.getElementById('error').textContent")) + "; the browser: " + problems.join("; ")})`);
+    expect(problems.length === 0, "no script errors so far" + (problems.length ? ": " + problems.join("; ") : ""));
   }
   // Backups. This server runs plain processes and makes none, so they are
   // written into its database and folder.
