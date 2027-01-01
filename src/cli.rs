@@ -1441,6 +1441,12 @@ pub fn cron_list(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// How long something still lasts, rounded up to the minute: two hours are
+/// two hours, also a second after they began.
+fn time_left(seconds: i64) -> String {
+    ago((seconds + 59) / 60 * 60)
+}
+
 fn ago(seconds: i64) -> String {
     match seconds.max(0) {
         s if s < 120 => format!("{s} s"),
@@ -1879,7 +1885,7 @@ fn token_line(t: &TokenInfo, now: i64) -> String {
     let only = t.project.as_ref().map(|p| format!("  (project {p} only)"));
     let ends = t.expires_at.map(|at| match at - now {
         left if left <= 0 => "  (expired)".to_string(),
-        left => format!("  (expires in {})", ago(left)),
+        left => format!("  (expires in {})", time_left(left)),
     });
     format!(
         "{}  {:<7} {:<16} {}{}{}",
@@ -1923,7 +1929,7 @@ pub fn token_create(
         let _: Value = Client::load()?.delete(&format!("/tokens/{}", made.id))?;
         bail!("this server is too old to make a token that expires, so none was made; update it first");
     }
-    let ends = left.map(|s| format!(", expires in {}", ago(s)));
+    let ends = left.map(|s| format!(", expires in {}", time_left(s)));
     say!(
         "Created token {} ({}, {}{}{}). It is shown only this once:",
         made.name,
@@ -2067,6 +2073,9 @@ mod tests {
             line.ends_with("ci  (project shop only)  (expires in 3 days)"),
             "{line}"
         );
+        // A second later it is not "2 days" yet.
+        assert!(token_line(&t, 1001).ends_with("(expires in 3 days)"));
+        assert_eq!(time_left(7199), "2 h");
         t.expires_at = Some(1000);
         assert!(token_line(&t, 1000).ends_with("(expired)"));
     }
