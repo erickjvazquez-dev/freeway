@@ -54,12 +54,18 @@ pub fn upstream_client() -> Upstream {
         .build(connector)
 }
 
-/// Send an ordinary request to the app and pass its answer back.
 /// Marks an answer made up here because no connection to the app could be
 /// opened: nothing was sent, so the request can safely go elsewhere.
 #[derive(Clone)]
 struct NotReached;
 
+/// Marks an answer made up here because the connection broke before the app
+/// answered, as when it is killed. It may have acted on the request already,
+/// so only one that changes nothing can go elsewhere.
+#[derive(Clone)]
+struct Lost;
+
+/// Send an ordinary request to the app and pass its answer back.
 async fn forward(
     st: &AppState,
     method: axum::http::Method,
@@ -102,7 +108,13 @@ async fn forward(
             answer.extensions_mut().insert(NotReached);
             answer
         }
-        _ => bad_gateway(),
+        Ok(Err(_)) => {
+            let mut answer = bad_gateway();
+            answer.extensions_mut().insert(Lost);
+            answer
+        }
+        // It is still working on it, as far as anyone knows.
+        Err(_) => bad_gateway(),
     }
 }
 
@@ -344,8 +356,10 @@ async fn answer(
         None => parts.headers.contains_key(header::TRANSFER_ENCODING),
     };
     if upgrade.is_none() {
-        // A request without a body can be sent again to another copy if the
-        // one chosen turns out to be gone.
+        // A request without a body can be sent again to another copy, once, if
+        // the one chosen turns out to be gone; or if it goes while answering,
+        // where the request only reads.
+        let reads = parts.method.is_safe();
         let again = (pool.is_some() && !has_body)
             .then(|| (parts.method.clone(), headers.clone(), length.clone()));
         let answer = forward(
@@ -361,10 +375,15 @@ async fn answer(
         let Some(pool) = &pool else {
             return answer;
         };
-        if answer.extensions().get::<NotReached>().is_none() {
+        let lost = answer.extensions().get::<Lost>().is_some();
+        if !lost && answer.extensions().get::<NotReached>().is_none() {
             return answer;
         }
+        // It is asked whether it is there before its next turn.
         pool.note(port, false);
+        if lost && !reads {
+            return answer;
+        }
         let Some((method, headers, length)) = again else {
             return answer;
         };
@@ -802,6 +821,62 @@ mod tests {
         assert!(!pool.trusted(b) && pool.trusted(a));
         // With none open the first is tried, and the request fails as usual.
         assert_eq!(first_open(&crate::server::Pool::new(vec![b])).await, b);
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_goes_while_answering_costs_no_request_that_only_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::server::testing::state(dir.path());
+        let (a, _a) = named("a").await;
+        // Takes a request and is gone without a word, as one that is killed.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dying = listener.local_addr().unwrap().port();
+        let got = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = got.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = [0; 1024];
+                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut head).await;
+                if n.is_ok_and(|n| n > 0) {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+        st.routes.write().unwrap().insert("many.test".into(), a);
+        let pool = |ports: Vec<u16>| {
+            let pool = Arc::new(crate::server::Pool::new(ports));
+            st.pools.write().unwrap().insert(a, pool.clone());
+            pool
+        };
+        let ask = |method: &'static str| {
+            let st = st.clone();
+            async move {
+                let req = Request::builder()
+                    .method(method)
+                    .uri("/")
+                    .header("host", "many.test")
+                    .body(Body::empty())
+                    .unwrap();
+                let (status, _, body) = through(&st, req).await;
+                (status, body)
+            }
+        };
+        let met = || got.load(std::sync::atomic::Ordering::SeqCst);
+
+        let both = pool(vec![dying, a]);
+        assert_eq!(ask("GET").await, (StatusCode::OK, "a".to_string()));
+        assert_eq!(met(), 1, "the other copy was asked first");
+        assert!(!both.trusted(dying), "it is looked at before its next turn");
+
+        // One that may have changed something is not sent twice.
+        pool(vec![dying, a]);
+        assert_eq!(ask("POST").await.0, StatusCode::BAD_GATEWAY);
+        assert_eq!(met(), 2);
+
+        // With no other copy it fails, and is not tried over and over.
+        pool(vec![dying]);
+        assert_eq!(ask("GET").await.0, StatusCode::BAD_GATEWAY);
+        assert_eq!(met(), 3);
     }
 
     #[tokio::test]
