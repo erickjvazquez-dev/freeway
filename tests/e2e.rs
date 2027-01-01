@@ -1777,6 +1777,11 @@ fn a_plain_process_that_is_asleep_is_started_by_the_next_requests() {
     // A new server leaves it asleep.
     let status = s.ok(&app, &["status"]);
     assert!(status.contains("asleep"), "{status}");
+    // Nor does a deploy of the service elsewhere take its build away.
+    let other = s.app("elsewhere", &[("index.html", "staging")]);
+    std::fs::copy(app.join(".freeway.json"), other.join(".freeway.json")).unwrap();
+    s.ok(&other, &["environment", "staging"]);
+    s.ok(&other, &["up"]);
     // Several requests at once wake it once, and all of them are answered.
     let answers: Vec<(u16, String)> = std::thread::scope(|all| {
         let ask = || s.site("web.naps.localhost", "/");

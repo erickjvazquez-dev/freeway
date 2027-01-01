@@ -1084,20 +1084,20 @@ impl Db {
             .map(|_| ())
     }
 
-    /// The builds of this service that must stay on disk: those a waiting or
-    /// running deployment uses, and the `keep_old` most recently replaced
+    /// The builds of this service that must stay on disk: those a waiting,
+    /// running or sleeping deployment uses, and the `keep_old` most recently replaced
     /// ones, so that a deployment can be rolled back.
     pub fn artifacts_to_keep(&self, service_id: &str, keep_old: usize) -> R<Vec<String>> {
         let mut keep: Vec<String> = self.list(
             "SELECT DISTINCT artifact FROM deployments WHERE service_id=? AND artifact IS NOT NULL
-             AND status IN ('queued','building','deploying','active')",
+             AND status IN ('queued','building','deploying','active','asleep')",
             [service_id],
             |r| r.get(0),
         )?;
         // Only builds that went live count: a failed build is not worth going back to.
         let old: Vec<String> = self.list(
             "SELECT artifact FROM deployments WHERE service_id=? AND artifact IS NOT NULL
-             AND status IN ('removed','finished') GROUP BY artifact ORDER BY MAX(rowid) DESC LIMIT ?",
+             AND status IN ('removed','finished','crashed') GROUP BY artifact ORDER BY MAX(rowid) DESC LIMIT ?",
             params![service_id, keep_old as i64],
             |r| r.get(0),
         )?;
