@@ -125,6 +125,7 @@ JSON
 cat >"$WORK/api/server.js" <<'JS'
 const http = require("http");
 console.log("boot " + process.pid + " " + Date.now());
+process.on("SIGTERM", () => setTimeout(() => { console.log("saved before the end"); process.exit(0); }, 700));
 http.createServer((req, res) => {
   if (req.url === "/health") return res.end("ok");
   if (req.url.startsWith("/slow/")) return setTimeout(() => res.end("slow answer"), 1000 * req.url.slice(6));
@@ -528,6 +529,10 @@ codes="$(for i in 1 2 3 4 5 6; do cat "$WORK/wake$i.code"; echo; done | tr '\n' 
 # This app does not end when told to, and has 10 s. Who asks for it meanwhile
 # does not wait for that; for both copies in turn it was over 20 s.
 took=$(($(date +%s) - woken)); [ "$took" -lt 10 ] && echo "  ok   without waiting until an app that does not end is given up on (${took} s)" || { echo "  FAIL they waited ${took} s for the app to end"; fails=$((fails + 1)); }
+# Started by `npm start` in a shell: both copies are told, and wait for no more
+# than they need.
+saved="$(cd "$WORK/api" && "$FREEWAY" logs 2>&1 | grep -c "saved before the end")"
+[ "$saved" -ge 2 ] && echo "  ok   an app is told when it has to end, and can save first" || { echo "  FAIL $saved of 2 copies saved before they ended"; fails=$((fails + 1)); }
 (cd "$WORK/api" && "$FREEWAY" set --sleep-after 0 >/dev/null 2>&1) || true
 docker stop "$(copies_of_api "" | tail -1)" >/dev/null 2>&1
 bad=0; for _ in $(seq 1 6); do curl -s --max-time 10 -H "Host: api.qa.localhost" "http://127.0.0.1:$PROXY/" | grep -q "greeting=hola" || bad=$((bad + 1)); done

@@ -368,6 +368,23 @@ fn one_line(s: &str) -> bool {
     !s.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0))
 }
 
+/// What a shell runs to start an app in a container, with the app's command
+/// as its `$0`. A shell in front of an app keeps the signal to end for itself,
+/// and a container's first process does not even get it unless it asks for it:
+/// such an app was never told, and killed when its time was up. This one tells
+/// every process in the container, as systemd does, and waits for them to end.
+/// An app that ends by itself ends the container with its own code.
+pub const START: &str = concat!(
+    "trap 'told=1; kill -TERM -1' TERM; ",
+    "sh -c \"$0\" & app=$!; wait $app; code=$?; [ -n \"$told\" ] || exit $code; ",
+    "busy() { for p in /proc/[0-9]*; do ",
+    "case $p in /proc/1|/proc/$$) continue;; esac; ",
+    "while read -r key state rest; do ",
+    "[ \"$key\" = State: ] && { [ \"$state\" = Z ] || return 0; break; }; ",
+    "done 2>/dev/null < $p/status; done; return 1; }; ",
+    "while busy; do sleep 0.1 || sleep 1; done; exit $code",
+);
+
 fn render(
     base: &str,
     prepare: &str,
@@ -384,7 +401,12 @@ fn render(
     for e in env {
         d.push_str(&format!("ENV {e}\n"));
     }
-    d.push_str(&format!("CMD {start}\n"));
+    // Some images name another signal, which the shell does not pass on.
+    let shell = serde_json::json!(["sh", "-c", START]);
+    let app = serde_json::json!([start]);
+    d.push_str(&format!(
+        "STOPSIGNAL SIGTERM\nENTRYPOINT {shell}\nCMD {app}\n"
+    ));
     d
 }
 
@@ -759,7 +781,7 @@ mod tests {
         assert_eq!(p.start.as_deref(), Some("npm start"));
         let df = p.dockerfile.unwrap();
         assert!(df.contains("RUN npm ci\nRUN npm run build\n"));
-        assert!(df.ends_with("CMD npm start\n"));
+        assert!(df.ends_with("\nCMD [\"npm start\"]\n"), "{df}");
     }
 
     #[test]

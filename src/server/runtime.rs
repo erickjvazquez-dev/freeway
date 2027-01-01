@@ -502,6 +502,17 @@ async fn signal_group(signal: &str, group: &str) {
         .await;
 }
 
+/// As `in_image`, for an app that is to be told when it has to end.
+fn app_in_image(c: &mut Command, image: &str, command: Option<&str>) {
+    if let Some(command) = command {
+        c.args(["--stop-signal", "SIGTERM"]);
+        in_image(c, image, Some(crate::detect::START));
+        c.arg(command);
+    } else {
+        in_image(c, image, None);
+    }
+}
+
 /// The last part of an engine's `run`: the image, and the command to run in
 /// it. That takes the place of the image's own entry point, as on Railway: one
 /// that is a program and not a script would take the command for its options.
@@ -1107,7 +1118,7 @@ impl Runtime {
             &format!("127.0.0.1:{}:{}", l.host_port, l.internal_port),
         ]);
         let env_file = with_settings(&mut c, &l)?;
-        in_image(&mut c, &l.artifact, l.start.as_deref());
+        app_in_image(&mut c, &l.artifact, l.start.as_deref());
         let started = self
             .run_logged(c, &l.log, "container start", Duration::from_secs(300))
             .await;
@@ -2163,6 +2174,25 @@ mod tests {
         assert_eq!(
             said(Some("run it")),
             ["--entrypoint", "sh", "app:1", "-c", "run it"]
+        );
+    }
+
+    #[test]
+    fn an_app_is_started_by_a_shell_that_tells_it_to_end() {
+        let said = |command| {
+            let mut c = Command::new("docker");
+            app_in_image(&mut c, "app:1", command);
+            let args = c.as_std().get_args();
+            args.map(|a| a.to_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said(None), ["app:1"]);
+        let args = said(Some("run it"));
+        assert_eq!(args[..2], ["--stop-signal", "SIGTERM"]);
+        let start = crate::detect::START;
+        assert_eq!(
+            args[2..],
+            ["--entrypoint", "sh", "app:1", "-c", start, "run it"]
         );
     }
 
